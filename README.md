@@ -74,14 +74,16 @@ local-llm-monitor/
 ## Agent skills
 
 Project-scoped skills for AI-assisted work on this repo, installed with the
-[skills CLI](https://skills.sh) and pinned in `skills-lock.json`:
+[skills CLI](https://skills.sh), pinned in `skills-lock.json`, and living in
+the gitignored `.agents/skills/`. Update everything with `npx skills update`.
 
-- **`impeccable`** — from `pbakaus/impeccable@impeccable` (v4.13.16):
-  frontend design craft for the dashboard UI — audit, critique, polish,
-  simplify, animate, or redesign (layout, typography, color, motion,
-  accessibility, edge cases).
+### `impeccable` — frontend design craft
 
-Install (project-local, lands in `.agents/skills/`, gitignored):
+From `pbakaus/impeccable@impeccable` (v4.13.16): audit, critique, polish,
+simplify, animate, or redesign the dashboard UI — layout, typography, color,
+motion, accessibility, edge cases.
+
+Install (project-local):
 
 ```sh
 npx skills add pbakaus/impeccable@impeccable
@@ -98,7 +100,32 @@ It writes the shared `.impeccable/config.json` plus harness manifests; local
 consent stays in the gitignored `.impeccable/config.local.json`. Check wiring
 with `impeccable hooks status`, disable with `impeccable hooks off`.
 
-Update pinned skills with `npx skills update`.
+### Matt Pocock engineering skills — pack
+
+From `mattpocock/skills` — 27 stable skills in the engineering and productivity
+groups:
+
+- **engineering:** ask-matt, code-review, codebase-design, diagnosing-bugs,
+  domain-modeling, grill-with-docs, implement, implement-spec,
+  improve-codebase-architecture, pr, prototype, research, retro,
+  setup-matt-pocock-skills, tdd, to-spec, to-tickets, triage, wayfinder, wizard
+- **productivity:** grill-me, grilling, handoff, teach, to-questionnaire,
+  wait-what, writing-for-agents
+
+Install the stable set (the picker also offers WIP `in-progress/` and
+course-specific `misc/` skills; excluded here):
+
+```sh
+npx skills add mattpocock/skills -s '*' -y \
+  --exclude claude-handoff --exclude ea --exclude loop-me --exclude perfect-docs \
+  --exclude setup-ts-deep-modules --exclude software-factory --exclude writing-beats \
+  --exclude writing-fragments --exclude writing-shape --exclude git-guardrails-claude-code \
+  --exclude migrate-to-shoehorn --exclude scaffold-exercises
+```
+
+Per-repo configuration lives in `AGENTS.md` and `docs/agents/` (issue tracker,
+triage labels, domain-doc rules); regenerate it with `setup-matt-pocock-skills`
+if you switch trackers.
 
 ## Vocabulary
 
