@@ -196,6 +196,20 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "rust-magic-linter": {
+      "commit": "69d67fc254dc927c420041b274b83069315853d6",
+      "computedHash": "7f3c8dfc79e9ebe78f98e6f599e499c38382b9f57f1955f6c2e94251d1918d5b",
+      "skillPath": "skills/rust-magic-linter/SKILL.md",
+      "source": "vicnaum/rust-magic-linter",
+      "sourceType": "github"
+    },
+    "rust-skills": {
+      "commit": "0e94a9e517cb2539bfd30694f5d785f610c27374",
+      "computedHash": "eb4cf75480d31d48bd1ff4f4ac7d9eabe19b50e294d3166fc558b9d8adf526c4",
+      "skillPath": "SKILL.md",
+      "source": "leonardomso/rust-skills",
+      "sourceType": "github"
+    },
     "setup-matt-pocock-skills": {
       "commit": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
       "computedHash": "9374516d587925001361f819bf849fbd023255deaf8b0b33d1e26fc2f1b50d05",

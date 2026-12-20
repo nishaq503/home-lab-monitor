@@ -121,6 +121,8 @@ npx skills add trailofbits/skills@modern-python
 npx skills add openai/skills@gh-fix-ci
 npx skills add wshobson/agents@block-no-verify-hook
 npx skills add DietrichGebert/ponytail -s '*' -y
+npx skills add leonardomso/rust-skills@rust-skills
+npx skills add vicnaum/rust-magic-linter@rust-magic-linter
 
 # one-time setup
 .agents/skills/impeccable/scripts/impeccable hooks on
@@ -228,4 +230,22 @@ npx skills add j178/prek@prek
 npx skills add trailofbits/skills@modern-python
 npx skills add openai/skills@gh-fix-ci
 npx skills add wshobson/agents@block-no-verify-hook
+```
+
+### Rust skills
+
+From `leonardomso/rust-skills@rust-skills` and
+`vicnaum/rust-magic-linter@rust-magic-linter`: Rust rules for writing,
+reviewing, and refactoring `.rs` code (borrow checker, lifetimes, Send/Sync,
+public API design, async and unsafe guidance), plus strict Clippy lint
+configurations that turn AI coding mistakes — `unwrap()`, silencing warnings
+with `#[allow()]`, leftover debug code — into compiler errors, with
+minimal/standard/maximum presets. Worth having before the desktop app's Rust
+core lands (issue #13).
+
+Install (project-local):
+
+```sh
+npx skills add leonardomso/rust-skills@rust-skills
+npx skills add vicnaum/rust-magic-linter@rust-magic-linter
 ```
