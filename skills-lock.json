@@ -7,6 +7,13 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "block-no-verify-hook": {
+      "commit": "ec7a90c03fcb6a453bf79e14de611b23d04c1c53",
+      "computedHash": "d56185bf5d4b82e239276de4a7b311d296e9769be7de51406af7e1d74a19fa38",
+      "skillPath": "plugins/block-no-verify/skills/block-no-verify-hook/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
     "code-review": {
       "commit": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
       "computedHash": "1bcd7a01fbe7aac807def8ae9248b2c30ee8ccf0c4b66971de1b2f44eb8fcd9f",
@@ -33,6 +40,13 @@
       "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
       "skillPath": "skills/engineering/domain-modeling/SKILL.md",
       "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "gh-fix-ci": {
+      "commit": "49f948faa9258a0c61caceaf225e179651397431",
+      "computedHash": "c937071ab3bf10c67ce9ca4152f318de0d9fbb5a24e2652a7e7d5a760bbc31be",
+      "skillPath": "skills/.curated/gh-fix-ci/SKILL.md",
+      "source": "openai/skills",
       "sourceType": "github"
     },
     "grill-me": {
@@ -91,11 +105,25 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "modern-python": {
+      "commit": "c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5",
+      "computedHash": "6f78e1948cc291dfc71672a87f83a02de3cec01545ed289312ce432d129ec00b",
+      "skillPath": "plugins/modern-python/skills/modern-python/SKILL.md",
+      "source": "trailofbits/skills",
+      "sourceType": "github"
+    },
     "pr": {
       "commit": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
       "computedHash": "a66195583d0f9323004cdd4da169f93449071f29023671f3e31a916e740f6861",
       "skillPath": "skills/engineering/pr/SKILL.md",
       "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "prek": {
+      "commit": "841c38a755fa24d3cf3567c0917a59e954f8480a",
+      "computedHash": "5599eb178172bd1717e30542e4a8cbd143897542df6371e7187abef8f6bd2d26",
+      "skillPath": "skills/prek/SKILL.md",
+      "source": "j178/prek",
       "sourceType": "github"
     },
     "prototype": {
