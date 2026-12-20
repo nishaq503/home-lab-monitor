@@ -62,7 +62,7 @@ function renderChart(container, spec) {
     container.innerHTML = '<div class="empty">no data yet</div>';
     return;
   }
-  const W = 600, H = spec.height || 150;
+  const W = Math.max(320, Math.round(container.clientWidth) || 600), H = spec.height || 150;
   const PL = 52, PR = 10, PT = 8, PB = 18;
 
   let t0 = Infinity, t1 = -Infinity;
@@ -89,7 +89,7 @@ function renderChart(container, spec) {
   }
   if (spec.yMax != null) vmax = spec.yMax;
   if (vmax <= vmin) vmax = vmin + 1;
-  vmax *= 1.06;
+  if (spec.yMax == null) vmax *= 1.06;
 
   const X = (t) => PL + ((t - t0) / (t1 - t0)) * (W - PL - PR);
   const Y = (v) => H - PB - ((v - vmin) / (vmax - vmin)) * (H - PB - PT);
@@ -343,8 +343,10 @@ function renderCharts() {
       { name: "conversation (slot 0)", color: PAL.c4, points: col("slot_ctx") },
     ],
   });
+  const cacheVals = [...col("cache_pct"), ...col("expert_hit_pct")].map((p) => p[1]).filter((v) => v != null);
+  const cacheFloor = cacheVals.length ? Math.max(0, Math.floor((Math.min(...cacheVals) - 5) / 10) * 10) : 0;
   renderChart($("ch-cache"), {
-    yMax: 100, unit: "%",
+    yMin: cacheFloor, yMax: 100, unit: "%",
     series: [
       { name: "prefix-cache hit", color: PAL.c3, points: col("cache_pct") },
       { name: "expert hit (vram tier)", color: PAL.c6, points: col("expert_hit_pct") },
@@ -488,3 +490,9 @@ setInterval(loadSnapshot, 1500);
 setInterval(loadHistory, 10000);
 setInterval(loadTurns, 5000);
 setInterval(loadDb, 15000);
+
+let resizeRaf = 0;
+window.addEventListener("resize", () => {
+  cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(renderCharts);
+});
