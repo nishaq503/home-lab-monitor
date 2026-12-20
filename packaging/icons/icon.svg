@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- home-lab-monitor app icon: the dashboard pulse line on dashboard dark.
+       Pulse geometry is the 16x16 favicon path (local_llm_monitor/web/index.html) scaled 28x;
+       colors are the dashboard palette tokens bg #0f1115, border #262b36, accent #5cc8ff. -->
+  <rect x="3" y="3" width="506" height="506" rx="112" fill="#0f1115" stroke="#262b36" stroke-width="6"/>
+  <path d="M60 256h84l56-140 84 280 56-140h112" fill="none" stroke="#5cc8ff" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
