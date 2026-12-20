@@ -22,7 +22,7 @@ class Config:
 
 def parse_args(argv: list[str] | None = None) -> Config:
     p = argparse.ArgumentParser(
-        prog="local-llm-monitor",
+        prog="home-lab-monitor",
         description="Poll a local Basalt server and serve a performance dashboard.",
     )
     p.add_argument("--basalt-url", default="http://127.0.0.1:8080", help="base URL of the Basalt server (default: %(default)s)")

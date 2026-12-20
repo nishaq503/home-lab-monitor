@@ -1,6 +1,6 @@
 # Freezing the stdlib Python backend — feasibility + footprint (ticket #3)
 
-**Question:** can the stdlib-only `local_llm_monitor` package (`requires-python >= 3.15`, zero runtime
+**Question:** can the stdlib-only `home_lab_monitor` package (`requires-python >= 3.15`, zero runtime
 deps; `sqlite3` + `urllib`/`http.server` + threads + `signal`) be frozen into a distributable desktop
 executable, and does the frozen footprint fit the lean budget (≲200 MB RAM idle, installer ≲30 MB)?
 
@@ -69,13 +69,13 @@ the reachable modules — trivial for a stdlib-only app).
 
 ## 4. Measured idle footprint (Linux; Basalt deliberately down = worst-case polling)
 
-| Process                                | RSS                                               | PSS     |
-| -------------------------------------- | ------------------------------------------------- | ------- |
-| unfrozen `python -m local_llm_monitor` | 35.5 MB                                           | —       |
-| PyInstaller onedir                     | 34.2 MB                                           | 46.6 MB |
-| PyInstaller onefile                    | ~36.6 MB (2 MB bootstrap parent + ~34.5 MB child) | —       |
-| Nuitka standalone                      | ~40.9 MB                                          | —       |
-| Nuitka onefile                         | ~52.9 MB (12.3 MB parent + 40.6 MB child)         | —       |
+| Process                               | RSS                                               | PSS     |
+| ------------------------------------- | ------------------------------------------------- | ------- |
+| unfrozen `python -m home_lab_monitor` | 35.5 MB                                           | —       |
+| PyInstaller onedir                    | 34.2 MB                                           | 46.6 MB |
+| PyInstaller onefile                   | ~36.6 MB (2 MB bootstrap parent + ~34.5 MB child) | —       |
+| Nuitka standalone                     | ~40.9 MB                                          | —       |
+| Nuitka onefile                        | ~52.9 MB (12.3 MB parent + 40.6 MB child)         | —       |
 
 Freezing overhead ≈ **0–6 MB RSS** over the unfrozen baseline. All modes: dashboard served
 (HTTP 200), collector thread survived Basalt being down, **clean exit on SIGTERM, no orphans**,
@@ -113,8 +113,8 @@ onefile first-HTTP ≈0.3 s after launch. Backend idle footprint fits the 200 MB
   must not rely on it (#5).
 - **⚠ Default DB path breaks when frozen (measured).** `config.py` computes
   `PROJECT_ROOT = Path(__file__).resolve().parents[1]`. Probe build: with `sys._MEIPASS` =
-  `dist/probe/_internal`, the frozen `local_llm_monitor.config.__file__` was the **build-time source
-  path** (`/tmp/wf-.../local_llm_monitor/config.py`), so `PROJECT_ROOT` pointed at the source tree.
+  `dist/probe/_internal`, the frozen `home_lab_monitor.config.__file__` was the **build-time source
+  path** (`/tmp/wf-.../home_lab_monitor/config.py`), so `PROJECT_ROOT` pointed at the source tree.
   On a user machine that path doesn't exist → `mkdir`/`connect` fails → **crash at startup**.
   The frozen entry must pass an explicit `--db` (per-OS user-data dir: `~/.local/share`,
   `%APPDATA%`, `~/Library/Application Support`). Feeds #8 (packaging) and #9 (config surface).
@@ -122,7 +122,7 @@ onefile first-HTTP ≈0.3 s after launch. Backend idle footprint fits the 200 MB
   here; also draws AV heuristics and leaves extraction debris if killed hard). For a _resident_
   app, **onedir is the better default**; onefile only wins on download size.
 - **Nuitka packaging gotchas** — the package must be discoverable at _compile_ time
-  (`--include-package=local_llm_monitor` or run from the package root); a runtime `sys.path` hack in
+  (`--include-package=home_lab_monitor` or run from the package root); a runtime `sys.path` hack in
   the entry script makes Nuitka compile nothing and fail at runtime with `ModuleNotFoundError`
   (hit and fixed during testing). PyInstaller handles the same layout via `--paths` without complaint.
 

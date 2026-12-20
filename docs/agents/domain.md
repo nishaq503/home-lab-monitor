@@ -19,7 +19,7 @@ Single-context repo:
 ├── docs/adr/
 │   ├── 0001-example-decision.md
 │   └── 0002-another-decision.md
-└── local_llm_monitor/
+└── home_lab_monitor/
 ```
 
 ## Use the glossary's vocabulary

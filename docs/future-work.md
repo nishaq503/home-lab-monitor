@@ -4,9 +4,9 @@
   while Basalt serves:
 
   ```ini
-  # ~/.config/systemd/user/local-llm-monitor.service
+  # ~/.config/systemd/user/home-lab-monitor.service
   [Unit]
-  Description=local-llm-monitor dashboard
+  Description=home-lab-monitor dashboard
   After=network.target
 
   [Service]
@@ -18,7 +18,7 @@
   WantedBy=default.target
   ```
 
-  then `systemctl --user enable --now local-llm-monitor`.
+  then `systemctl --user enable --now home-lab-monitor`.
 
 - **Counter resets** — Basalt's cumulative counters restart when Basalt
   restarts; charts of raw counters dip. Store per-tick deltas or detect

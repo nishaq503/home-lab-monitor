@@ -1,12 +1,12 @@
 # Rewrite-backend estimate: Rust/Go port of the monitor backend
 
-Ticket [#4](https://github.com/nishaq503/local-llm-monitor/issues/4) · branch `research/rewrite-backend-estimate` · 2026-12-20
+Ticket [#4](https://github.com/nishaq503/home-lab-monitor/issues/4) · branch `research/rewrite-backend-estimate` · 2026-12-20
 
 ## Verdict
 
 The backend is a small, fully-enumerable port surface: **837 lines of Python** (29.5 KB) across five modules, talking to exactly three external contracts (Basalt's HTTP surface, the SQLite file, the JSON HTTP API). A mechanical port is **~7–9 person-days in Go, ~9–12 in Rust** including a parity harness and build-matrix CI. Measured footprint of both candidates is an order of magnitude below the frozen-Python path (live Python monitor: ~49 MB RSS; Go rewrite probe: ~12 MB; Rust rewrite probe: ~7 MB). Both fit the lean budget (≲200 MB, ~0% idle CPU) with huge margin; the shell's system WebView dominates real app memory either way. **Go is the easier mechanical port and build matrix; Rust is the leaner idle process.** Final pick belongs to ticket #6.
 
-Measured from `main` @ a153ef3 (sizes: `du -b local_llm_monitor/*.py`):
+Measured from `main` @ a153ef3 (sizes: `du -b home_lab_monitor/*.py`):
 
 | Module            | Lines   | Bytes                 | Does                                                                                               | Depends on                                  |
 | ----------------- | ------- | --------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------- |
@@ -101,11 +101,11 @@ Matrix difficulty: Go-backend ≪ Rust ≪ Go-under-Wails (Wails forces per-OS b
 
 Method (2026-12-20, Arch x64): two probe programs mirroring the backend's steady state — open SQLite, WAL + NORMAL, create schema, insert 1000 tick rows, idle at 1 Hz. Go probe links `modernc.org/sqlite`; Rust probe links `rusqlite(bundled)` + `ureq` + `serde_json` + `regex` (the real candidate set). `VmRSS` from `/proc/<pid>/status` after 6 s idle; binaries stripped release builds.
 
-|                        | Frozen Python (baseline, ticket #3)                                                                                                        | Go rewrite                                                            | Rust rewrite             |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- | ------------------------ |
-| Disk (backend payload) | frozen CPython + stdlib: est. 30–60 MB _(#3 owns the number)_                                                                              | **6.5 MB** single binary                                              | **8.6 MB** single binary |
-| Idle RSS               | **~49 MB measured** — live `python -m local_llm_monitor` on this machine (`VmRSS`/`VmHWM` 49,884 kB); frozen build lands in the same range | **11.7 MB** (Go runtime GC headroom; tunable via `GOGC`/`GOMEMLIMIT`) | **7.4 MB** (no GC heap)  |
-| Idle CPU               | ~0 (1 Hz sleep)                                                                                                                            | ~0 (same)                                                             | ~0 (same)                |
+|                        | Frozen Python (baseline, ticket #3)                                                                                                       | Go rewrite                                                            | Rust rewrite             |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------ |
+| Disk (backend payload) | frozen CPython + stdlib: est. 30–60 MB _(#3 owns the number)_                                                                             | **6.5 MB** single binary                                              | **8.6 MB** single binary |
+| Idle RSS               | **~49 MB measured** — live `python -m home_lab_monitor` on this machine (`VmRSS`/`VmHWM` 49,884 kB); frozen build lands in the same range | **11.7 MB** (Go runtime GC headroom; tunable via `GOGC`/`GOMEMLIMIT`) | **7.4 MB** (no GC heap)  |
+| Idle CPU               | ~0 (1 Hz sleep)                                                                                                                           | ~0 (same)                                                             | ~0 (same)                |
 
 Caveats: probes exclude the HTTP serving and shell layers, which add little per-language; the real app's memory is dominated by the system WebView (WebView2 / WKWebView / WebKitGTK) identically for either choice. All three paths clear ≲200 MB and ≲30 MB installer easily; the rewrite's win is ~40 MB of resident RAM and a single self-contained binary versus a frozen-interpreter bundle.
 

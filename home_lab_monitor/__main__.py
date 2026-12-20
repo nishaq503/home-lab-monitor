@@ -1,4 +1,4 @@
-"""Entry point: ``python -m local_llm_monitor`` (via ./run.sh)."""
+"""Entry point: ``python -m home_lab_monitor`` (via ./run.sh)."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ def main(argv: list[str] | None = None) -> None:
     collector.start()
     httpd = make_server(cfg, store, collector)
 
-    print(f"local-llm-monitor: dashboard at http://{cfg.host}:{cfg.port}", flush=True)
+    print(f"home-lab-monitor: dashboard at http://{cfg.host}:{cfg.port}", flush=True)
     print(
-        f"local-llm-monitor: Basalt {cfg.basalt_url} · tick {cfg.tick_s:g}s · db {cfg.db_path}",
+        f"home-lab-monitor: Basalt {cfg.basalt_url} · tick {cfg.tick_s:g}s · db {cfg.db_path}",
         flush=True,
     )
 
@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         collector.stop()
         httpd.server_close()
-        print("local-llm-monitor: stopped", flush=True)
+        print("home-lab-monitor: stopped", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 "use strict";
-/* local-llm-monitor dashboard. No dependencies: fetch + hand-rolled SVG charts. */
+/* home-lab-monitor dashboard. No dependencies: fetch + hand-rolled SVG charts. */
 
 const $ = (id) => document.getElementById(id);
 

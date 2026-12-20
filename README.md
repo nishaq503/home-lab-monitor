@@ -1,4 +1,4 @@
-# local-llm-monitor
+# home-lab-monitor
 
 [![CI](https://github.com/nishaq503/home-lab-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/nishaq503/home-lab-monitor/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.15-4B8BBE?logo=python&logoColor=white)
@@ -22,7 +22,7 @@ Prerequisites: [uv](https://docs.astral.sh/uv/) (fetches Python 3.15 on the
 first run) and Basalt up on `http://127.0.0.1:8080`.
 
 ```sh
-./run.sh                 # or: uv run python -m local_llm_monitor
+./run.sh                 # or: uv run python -m home_lab_monitor
 ```
 
 Flags: `--basalt-url URL` (default `http://127.0.0.1:8080`), `--port N`
@@ -64,7 +64,7 @@ rows: close enough to decide with, and labelled an estimate.
 ```
 home-lab-monitor/
 ├── pyproject.toml            # uv project, Python >= 3.15, zero runtime deps; ruff/ty in dev group
-├── run.sh                    # uv run python -m local_llm_monitor
+├── run.sh                    # uv run python -m home_lab_monitor
 ├── .pre-commit-config.yaml   # prek hooks: ruff, ty, Biome, Prettier, shellcheck, shfmt
 ├── biome.json                # Biome: JS format (160 col) + recommended lint rules
 ├── .prettierrc.json          # Prettier: HTML/CSS/MD/JSON/YAML format (160 col)
@@ -74,7 +74,7 @@ home-lab-monitor/
 ├── docs/
 │   ├── local-llm.md          # the Basalt serving runbook (moved here 2026-12-20)
 │   └── future-work.md
-└── local_llm_monitor/
+└── home_lab_monitor/
     ├── __main__.py           # entry point, signal handling
     ├── config.py             # CLI flags + defaults
     ├── collector.py          # Basalt polling thread (prometheus parse, status, slots, monitor ring)

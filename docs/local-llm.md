@@ -4,7 +4,7 @@ How to run the Qwen4-35B-A3B 4-bit (NVFP4) model as a local OpenAI-compatible
 agent API on this machine (RTX 5080 Laptop 16 GB, Ultra 9 275HX, 125 GiB RAM,
 Arch, CUDA 13.5). Decided 2026-12-19 after comparing the three NVFP4 files
 (NVIDIA, RadixArk, Basalt) and two engines (vLLM, Basalt); see "Why not vLLM"
-at the bottom. Moved 2026-12-20 into the `local-llm-monitor` project — next
+at the bottom. Moved 2026-12-20 into the `home-lab-monitor` project — next
 to the dashboard that watches this server (see "Monitoring" below).
 
 **Stack:** [Basalt](https://github.com/jesdga95/basalt) v0.10.0 +
@@ -195,7 +195,7 @@ Basalt's shape (top-level `reasoning_effort`, `"none"` off). Images ride
 
 ## Monitoring
 
-The `local-llm-monitor` project (`~/Projects/home-lab-monitor`) runs a
+The `home-lab-monitor` project (`~/Projects/home-lab-monitor`) runs a
 dashboard for this server: `./run.sh` → http://127.0.0.1:8090. It polls
 Basalt once a second (`/metrics?format=prometheus`, `/v1/status`, `/slots`,
 `/api/monitor`) and persists every sample to SQLite (`data/monitor.db`) —

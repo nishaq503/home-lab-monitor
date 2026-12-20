@@ -1,4 +1,4 @@
-# local-llm-monitor
+# home-lab-monitor
 
 The monitoring context: records and serves time-series metrics from local LLM **Engines** — Basalt alone today, with multi-**Node** aggregation as the north star.
 

@@ -1,6 +1,6 @@
 # Desktop stack: Tauri v2 shell, Rust core backend
 
-The local-llm-monitor desktop app must be a resident tray app for Linux/macOS/Windows inside a lean budget (≲200 MB idle RAM, ≲30 MB installer), distributed unsigned via GitHub Releases, WebView-only. After surveying four shell frameworks and weighing two backend paths (map ticket #6, resolved 2026-12-20): **Tauri v2 with the monitor backend ported to Rust as the app core**. The existing stdlib Python backend retires behind a parity gate; the Rust core keeps serving the dashboard in-process on 127.0.0.1:8090.
+The home-lab-monitor desktop app must be a resident tray app for Linux/macOS/Windows inside a lean budget (≲200 MB idle RAM, ≲30 MB installer), distributed unsigned via GitHub Releases, WebView-only. After surveying four shell frameworks and weighing two backend paths (map ticket #6, resolved 2026-12-20): **Tauri v2 with the monitor backend ported to Rust as the app core**. The existing stdlib Python backend retires behind a parity gate; the Rust core keeps serving the dashboard in-process on 127.0.0.1:8090.
 
 ## Considered Options
 

@@ -35,7 +35,7 @@ _CONTENT_TYPES = {
 
 
 class MonitorHandler(BaseHTTPRequestHandler):
-    server_version = "local-llm-monitor/0.1"
+    server_version = "home-lab-monitor/0.1"
     protocol_version = "HTTP/1.1"
     store: Store
     collector: Collector

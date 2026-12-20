@@ -1,9 +1,9 @@
 # Desktop shell framework survey — resident WebView monitor
 
-Ticket: [#2 — Survey desktop shell frameworks for a resident WebView monitor](https://github.com/nishaq503/local-llm-monitor/issues/2)
+Ticket: [#2 — Survey desktop shell frameworks for a resident WebView monitor](https://github.com/nishaq503/home-lab-monitor/issues/2)
 Date: 2026-12-20 · Branch: `research/shell-framework-survey` (throwaway, never merged)
 
-**Question.** Which shell should host the existing dependency-free HTML/JS/SVG dashboard (`local_llm_monitor/web/`) in a native window on Linux/macOS/Windows, given the settled budget — ≲200 MB RAM idle, ~0% idle CPU, installer ≲30 MB — and a resident tray form factor (monitoring continues while the window is closed)?
+**Question.** Which shell should host the existing dependency-free HTML/JS/SVG dashboard (`home_lab_monitor/web/`) in a native window on Linux/macOS/Windows, given the settled budget — ≲200 MB RAM idle, ~0% idle CPU, installer ≲30 MB — and a resident tray form factor (monitoring continues while the window is closed)?
 
 **Candidates.** Tauri, Wails, pywebview + frozen Python, Neutralino. Electron is ruled out by the budget; that ruling is documented below with numbers rather than surveyed.
 

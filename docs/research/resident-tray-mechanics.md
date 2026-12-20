@@ -135,7 +135,7 @@ which is exactly what a tray app needs.
 `~/.config/systemd/user/`, `WantedBy=default.target`, started by the per-user
 manager `user@UID.service` at login
 ([user@.service(5)](https://www.freedesktop.org/software/systemd/man/257/user@.service.html);
-`systemctl --user enable --now local-llm-monitor.service`). `loginctl enable-linger`
+`systemctl --user enable --now home-lab-monitor.service`). `loginctl enable-linger`
 would start it at boot without login — not wanted for a tray app (a tray icon needs
 a desktop session anyway); linger matters only for the headless-collector variant.
 Trade-offs vs XDG autostart:
@@ -316,8 +316,8 @@ window destroy. Wails v3's tray menu even ships a checkbox-item idiom used for a
 **Already handled by the current code — the tray app inherits it.**
 `Collector.run()` catches every per-tick exception, sets `basalt_up = False` and
 `last_error`, and keeps retrying every tick; `/api/snapshot` exposes
-`up`/`error`/`last_ok_at` ([collector.py](../local_llm_monitor/collector.py),
-[server.py](../local_llm_monitor/server.py)). Connection-refused fails fast, so a
+`up`/`error`/`last_ok_at` ([collector.py](../home_lab_monitor/collector.py),
+[server.py](../home_lab_monitor/server.py)). Connection-refused fails fast, so a
 down Basalt costs ~nothing per tick. Tray-app requirements on top:
 
 - Start the app **regardless** of Basalt reachability; never block or exit on it.
@@ -327,7 +327,7 @@ down Basalt costs ~nothing per tick. Tray-app requirements on top:
 
 ## 5. Coexistence with the CLI/headless mode
 
-`python -m local_llm_monitor` (via `run.sh`) must keep working unchanged; the
+`python -m home_lab_monitor` (via `run.sh`) must keep working unchanged; the
 desktop app is additive. Mechanics to respect:
 
 - **Port 8090 is the de-facto instance lock.** The monitor binds
@@ -339,7 +339,7 @@ desktop app is additive. Mechanics to respect:
     collector/server. This also gives single-instance behaviour for free against
     the CLI, which the D-Bus/mutex locks cannot see.
 - **SQLite shared DB**: WAL mode, `busy_timeout` 10s, one writer per process
-  ([store.py](../local_llm_monitor/store.py)). Two collectors writing at 1 Hz would
+  ([store.py](../home_lab_monitor/store.py)). Two collectors writing at 1 Hz would
   mostly survive the busy timeout but duplicate/gap ticks and waste work. The
   port-probe rule above keeps it to exactly one writer; headless users who keep
   running the CLI simply keep the history flowing (the future-work.md motivation).
@@ -362,5 +362,5 @@ single_instance*.go, autostart_manager.go, autostart_linux.go) + wails.io docs
 pywebview API docs + changelog + instance.py + official pystray example, pystray
 usage/FAQ/setup.py, Apple SMAppService/LSUIElement docs, freedesktop XDG autostart
 spec, user@.service(5) man page, Microsoft Run/RunOnce key docs.
-Local: `local_llm_monitor/collector.py`, `server.py`, `store.py`, `config.py`,
+Local: `home_lab_monitor/collector.py`, `server.py`, `store.py`, `config.py`,
 `docs/future-work.md`.

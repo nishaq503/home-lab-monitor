@@ -3,7 +3,7 @@ revision = 5
 requires-python = ">=3.15"
 
 [[package]]
-name = "local-llm-monitor"
+name = "home-lab-monitor"
 version = "0.1.0"
 source = { virtual = "." }
 
