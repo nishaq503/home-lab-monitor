@@ -1,6 +1,6 @@
 # local-llm-monitor
 
-The monitoring context: records and serves time-series metrics from a local Basalt inference server.
+The monitoring context: records and serves time-series metrics from local LLM **Engines** — Basalt alone today, with multi-**Node** aggregation as the north star.
 
 ## Language
 
@@ -17,3 +17,15 @@ Manual deletion of **Tick** and **Turn** rows older than a chosen date, with a p
 
 **Elastic ceiling**:
 The upper bound of Basalt's KV pool, which moves as the expert cache and the KV pool trade VRAM.
+
+**Engine**:
+A local LLM runtime that serves models and exposes its own metrics. Basalt is the **Engine** the monitor collects from today.
+_Avoid_: model
+
+**Node**:
+One machine running an **Engine**, monitored as a single unit. Today's monitor covers exactly one **Node**.
+_Avoid_: device, host
+
+**Hub**:
+A central view aggregating per-**Node** stats across monitored **Nodes**. The multi-device north star; today's dashboard is single-**Node**.
+_Avoid_: dashboard
