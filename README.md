@@ -106,6 +106,26 @@ Project-scoped skills for AI-assisted work on this repo, installed with the
 [skills CLI](https://skills.sh), pinned in `skills-lock.json`, and living in
 the gitignored `.agents/skills/`. Update everything with `npx skills update`.
 
+### TLDR
+
+```sh
+# install the packs
+npx skills add pbakaus/impeccable@impeccable
+npx skills add mattpocock/skills -s '*' -y \
+  --exclude claude-handoff --exclude ea --exclude loop-me --exclude perfect-docs \
+  --exclude setup-ts-deep-modules --exclude software-factory --exclude writing-beats \
+  --exclude writing-fragments --exclude writing-shape --exclude git-guardrails-claude-code \
+  --exclude migrate-to-shoehorn --exclude scaffold-exercises
+npx skills add j178/prek@prek
+npx skills add trailofbits/skills@modern-python
+npx skills add openai/skills@gh-fix-ci
+npx skills add wshobson/agents@block-no-verify-hook
+npx skills add DietrichGebert/ponytail -s '*' -y
+
+# one-time setup
+.agents/skills/impeccable/scripts/impeccable hooks on
+```
+
 ### `impeccable` — frontend design craft
 
 From `pbakaus/impeccable@impeccable` (v4.13.16): audit, critique, polish,
@@ -155,6 +175,38 @@ npx skills add mattpocock/skills -s '*' -y \
 Per-repo configuration lives in `AGENTS.md` and `docs/agents/` (issue tracker,
 triage labels, domain-doc rules); regenerate it with `setup-matt-pocock-skills`
 if you switch trackers.
+
+### Ponytail — least-code discipline
+
+From `DietrichGebert/ponytail`: a "lazy senior dev" ruleset — solve the whole
+task with the least new code. Seven skills:
+
+- **ponytail** — the core discipline: the smallest change that fully solves
+  the task; levels `lite` / `full` (default) / `ultra`.
+- **ponytail-review** — review a change: logic, safety, load behavior, tests,
+  speed, and whether every line is needed; reads the connected code, not just
+  the diff.
+- **ponytail-audit** — one-shot repo-wide audit: bugs, security holes, slow
+  paths, risky untested code, what to delete/merge/split; ranked findings.
+- **ponytail-debt** — debt ledger of every `shortcut:` comment the ruleset
+  deferred; one-shot.
+- **ponytail-gain** — measured savings (code, cost, speed) from the pack's
+  benchmark; one-shot.
+- **ponytail-help** — quick reference for levels, skills, and commands.
+- **ponytail-task-to-pr** — task → branch → code → tests → PR, then up to 10
+  review rounds; pushes to GitHub, so invoke it by name only.
+
+Install (project-local):
+
+```sh
+npx skills add DietrichGebert/ponytail -s '*' -y
+```
+
+Skills-only, like the other packs: the pack's always-on `AGENTS.md` ruleset is
+not copied — this repo's own `AGENTS.md` keeps that file. Per-turn injection
+and level switching need a user-level harness plugin instead (see the pack's
+INSTALL.md, e.g. `omp plugin install ponytail@ponytail`); none of that lives
+in this repo.
 
 ### DevOps & tooling skills
 
