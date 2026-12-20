@@ -2,5 +2,7 @@
 name = "local-llm-monitor"
 version = "0.1.0"
 description = "Performance dashboard for the local Basalt LLM server (Qwen4-35B-A3B NVFP4)"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.15"
 dependencies = []
