@@ -11,6 +11,7 @@ fresh connections (WAL mode allows concurrent readers).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import threading
@@ -21,62 +22,141 @@ from typing import Any
 # Tick columns in schema order. ts (unix seconds, REAL) is the primary key.
 TICK_COLUMNS: list[str] = [
     # live speeds (tok/s)
-    "prefill_tok_s", "decode_tok_s", "slot_tok_s",
+    "prefill_tok_s",
+    "decode_tok_s",
+    "slot_tok_s",
     # context / KV
-    "kv_used", "kv_capacity", "kv_peak", "max_context", "slot_ctx", "slot_reused",
+    "kv_used",
+    "kv_capacity",
+    "kv_peak",
+    "max_context",
+    "slot_ctx",
+    "slot_reused",
     "cache_pct",
     # VRAM
-    "gpu_used", "gpu_total", "gpu_peak", "gpu_experts", "gpu_kv", "gpu_other",
-    "gpu_util", "gpu_temp", "gpu_power",
+    "gpu_used",
+    "gpu_total",
+    "gpu_peak",
+    "gpu_experts",
+    "gpu_kv",
+    "gpu_other",
+    "gpu_util",
+    "gpu_temp",
+    "gpu_power",
     # system RAM
-    "ram_used", "ram_total", "ram_experts", "ram_page_cache", "ram_other",
+    "ram_used",
+    "ram_total",
+    "ram_experts",
+    "ram_page_cache",
+    "ram_other",
     # expert tiers
-    "look_vram", "look_ram", "look_ssd", "look_peer", "expert_hit_pct", "expert_slots",
+    "look_vram",
+    "look_ram",
+    "look_ssd",
+    "look_peer",
+    "expert_hit_pct",
+    "expert_slots",
     # health counters (cumulative unless *_now)
-    "preemptions_total", "preempted_now",
-    "kv_refused_admit", "kv_refused_grow",
-    "queue_refused_full", "queue_refused_timeout",
-    "running", "waiting", "slots",
-    "conv_parked", "conv_bytes", "conv_restores", "conv_evictions",
+    "preemptions_total",
+    "preempted_now",
+    "kv_refused_admit",
+    "kv_refused_grow",
+    "queue_refused_full",
+    "queue_refused_timeout",
+    "running",
+    "waiting",
+    "slots",
+    "conv_parked",
+    "conv_bytes",
+    "conv_restores",
+    "conv_evictions",
     # speculative decoding + token totals
-    "draft_total", "draft_accepted", "draft_acc_pct",
-    "prompt_tokens_total", "generation_tokens_total",
+    "draft_total",
+    "draft_accepted",
+    "draft_acc_pct",
+    "prompt_tokens_total",
+    "generation_tokens_total",
     # state
-    "model_state", "uptime_s", "requests_total", "in_flight",
+    "model_state",
+    "uptime_s",
+    "requests_total",
+    "in_flight",
 ]
 
 _REAL = {
-    "prefill_tok_s", "decode_tok_s", "slot_tok_s", "cache_pct",
-    "gpu_util", "gpu_temp", "gpu_power", "expert_hit_pct", "draft_acc_pct", "uptime_s",
+    "prefill_tok_s",
+    "decode_tok_s",
+    "slot_tok_s",
+    "cache_pct",
+    "gpu_util",
+    "gpu_temp",
+    "gpu_power",
+    "expert_hit_pct",
+    "draft_acc_pct",
+    "uptime_s",
 }
 _TEXT = {"model_state"}
 
 # Turn columns; id (Basalt's request id) is the primary key.
 TURN_COLUMNS: list[str] = [
-    "id", "started_at", "finished_at", "state", "http_status", "path", "stream", "error",
-    "prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens",
-    "prompt_n", "cache_n", "prompt_ms", "prompt_per_second",
-    "predicted_n", "predicted_ms", "predicted_per_second",
-    "wallclock_s", "first_token_s", "draft_n", "draft_n_accepted",
+    "id",
+    "started_at",
+    "finished_at",
+    "state",
+    "http_status",
+    "path",
+    "stream",
+    "error",
+    "prompt_tokens",
+    "cached_tokens",
+    "completion_tokens",
+    "reasoning_tokens",
+    "prompt_n",
+    "cache_n",
+    "prompt_ms",
+    "prompt_per_second",
+    "predicted_n",
+    "predicted_ms",
+    "predicted_per_second",
+    "wallclock_s",
+    "first_token_s",
+    "draft_n",
+    "draft_n_accepted",
 ]
 
 # Columns returned by /api/history (the chart payload).
 HISTORY_COLUMNS: list[str] = [
-    "prefill_tok_s", "decode_tok_s", "slot_tok_s",
-    "kv_used", "kv_capacity", "slot_ctx", "cache_pct",
-    "gpu_used", "gpu_total", "gpu_experts", "gpu_kv", "gpu_other",
-    "gpu_util", "gpu_temp", "gpu_power",
-    "ram_used", "ram_total", "ram_experts", "ram_page_cache", "ram_other",
-    "expert_hit_pct", "expert_slots", "conv_bytes", "running", "waiting",
+    "prefill_tok_s",
+    "decode_tok_s",
+    "slot_tok_s",
+    "kv_used",
+    "kv_capacity",
+    "slot_ctx",
+    "cache_pct",
+    "gpu_used",
+    "gpu_total",
+    "gpu_experts",
+    "gpu_kv",
+    "gpu_other",
+    "gpu_util",
+    "gpu_temp",
+    "gpu_power",
+    "ram_used",
+    "ram_total",
+    "ram_experts",
+    "ram_page_cache",
+    "ram_other",
+    "expert_hit_pct",
+    "expert_slots",
+    "conv_bytes",
+    "running",
+    "waiting",
     "draft_acc_pct",
 ]
 
 
 def _schema() -> str:
-    tick_cols = ",\n".join(
-        f"    {c} {'TEXT' if c in _TEXT else 'REAL' if c in _REAL else 'INTEGER'}"
-        for c in TICK_COLUMNS
-    )
+    tick_cols = ",\n".join(f"    {c} {'TEXT' if c in _TEXT else 'REAL' if c in _REAL else 'INTEGER'}" for c in TICK_COLUMNS)
     return f"""
 CREATE TABLE IF NOT EXISTS ticks (
     ts REAL PRIMARY KEY,
@@ -119,10 +199,8 @@ def _db_bytes(path: str) -> int:
     """
     total = 0
     for suffix in ("", "-wal", "-shm"):
-        try:
+        with contextlib.suppress(OSError):
             total += os.path.getsize(path + suffix)
-        except OSError:
-            pass
     return total
 
 
@@ -143,10 +221,7 @@ class Store:
 
     def record_tick(self, tick: dict[str, Any]) -> None:
         cols = ["ts", *TICK_COLUMNS]
-        sql = (
-            f"INSERT OR REPLACE INTO ticks ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' for _ in cols)})"
-        )
+        sql = f"INSERT OR REPLACE INTO ticks ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})"
         row = [tick.get("ts", time.time()), *[tick.get(c) for c in TICK_COLUMNS]]
         with self._lock:
             self._write.execute(sql, row)
@@ -156,14 +231,9 @@ class Store:
         rows = [r for r in rows if r.get("id")]
         if not rows:
             return
-        sql = (
-            f"INSERT OR REPLACE INTO turns ({', '.join(TURN_COLUMNS)}) "
-            f"VALUES ({', '.join('?' for _ in TURN_COLUMNS)})"
-        )
+        sql = f"INSERT OR REPLACE INTO turns ({', '.join(TURN_COLUMNS)}) VALUES ({', '.join('?' for _ in TURN_COLUMNS)})"
         with self._lock:
-            self._write.executemany(
-                sql, [[r.get(c) for c in TURN_COLUMNS] for r in rows]
-            )
+            self._write.executemany(sql, [[r.get(c) for c in TURN_COLUMNS] for r in rows])
             self._write.commit()
 
     # ----------------------------------------------------------------- reads
@@ -181,9 +251,7 @@ class Store:
         return dict(rows[0]) if rows else None
 
     def turns(self, limit: int = 100) -> list[dict[str, Any]]:
-        rows = self._query(
-            "SELECT * FROM turns ORDER BY started_at DESC LIMIT ?", (limit,)
-        )
+        rows = self._query("SELECT * FROM turns ORDER BY started_at DESC LIMIT ?", (limit,))
         return [dict(r) for r in rows]
 
     def history(self, window_s: float | None, max_points: int = 600) -> dict[str, Any]:
@@ -196,10 +264,7 @@ class Store:
         since = now - span
         bucket = max(1.0, span / max_points)
         aggs = ", ".join(f"AVG({c}) AS {c}" for c in HISTORY_COLUMNS)
-        sql = (
-            f"SELECT CAST(ts / ? AS INTEGER) * ? AS t, {aggs} "
-            "FROM ticks WHERE ts >= ? GROUP BY t ORDER BY t"
-        )
+        sql = f"SELECT CAST(ts / ? AS INTEGER) * ? AS t, {aggs} FROM ticks WHERE ts >= ? GROUP BY t ORDER BY t"
         rows = self._query(sql, (bucket, bucket, since))
         points = []
         for r in rows:
@@ -213,9 +278,7 @@ class Store:
     def db_info(self) -> dict[str, Any]:
         size = _db_bytes(self.path)
         t = self._query("SELECT COUNT(*) AS n, MIN(ts) AS lo, MAX(ts) AS hi FROM ticks")[0]
-        u = self._query(
-            "SELECT COUNT(*) AS n, MIN(started_at) AS lo, MAX(started_at) AS hi FROM turns"
-        )[0]
+        u = self._query("SELECT COUNT(*) AS n, MIN(started_at) AS lo, MAX(started_at) AS hi FROM turns")[0]
         los = [x for x in (t["lo"], u["lo"]) if x is not None]
         his = [x for x in (t["hi"], u["hi"]) if x is not None]
         return {
@@ -235,12 +298,8 @@ class Store:
         good enough to decide whether to prune, and clearly an estimate.
         """
         ticks_n = self._query("SELECT COUNT(*) AS n FROM ticks WHERE ts < ?", (before,))[0]["n"]
-        turns_n = self._query(
-            "SELECT COUNT(*) AS n FROM turns WHERE started_at < ?", (before,)
-        )[0]["n"]
-        total = self._query(
-            "SELECT (SELECT COUNT(*) FROM ticks) + (SELECT COUNT(*) FROM turns) AS n"
-        )[0]["n"]
+        turns_n = self._query("SELECT COUNT(*) AS n FROM turns WHERE started_at < ?", (before,))[0]["n"]
+        total = self._query("SELECT (SELECT COUNT(*) FROM ticks) + (SELECT COUNT(*) FROM turns) AS n")[0]["n"]
         size = _db_bytes(self.path)
         est = int(size * (ticks_n + turns_n) / total) if total else 0
         return {
@@ -257,9 +316,7 @@ class Store:
         bytes_before = _db_bytes(self.path)
         with self._lock:
             ticks_n = self._write.execute("DELETE FROM ticks WHERE ts < ?", (before,)).rowcount
-            turns_n = self._write.execute(
-                "DELETE FROM turns WHERE started_at < ?", (before,)
-            ).rowcount
+            turns_n = self._write.execute("DELETE FROM turns WHERE started_at < ?", (before,)).rowcount
             self._write.commit()
             self._write.execute("VACUUM")
         bytes_after = _db_bytes(self.path)

@@ -19,6 +19,7 @@
   ```
 
   then `systemctl --user enable --now local-llm-monitor`.
+
 - **Own git repo** — `git init` here; `.gitignore` already excludes `data/`
   and `.venv/`; commit `uv.lock` when uv generates it.
 - **Counter resets** — Basalt's cumulative counters restart when Basalt
@@ -34,3 +35,8 @@
   panels would need histogram parsing.
 - **Conversation-cache disk tier** — `basalt_conversation_disk_*` metrics
   appear when `--conversation-cache-disk-mib` is enabled; not collected.
+- **Branch protection on main** — CI runs the hooks on every push and PR but
+  nothing _requires_ them green yet; enable protection (required status check
+  on the `prek` job) via repo settings or
+  `gh api -X PUT repos/nishaq503/local-llm-monitor/branches/main/protection`
+  when moving to a PR-based flow.

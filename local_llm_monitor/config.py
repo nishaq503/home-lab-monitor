@@ -25,15 +25,11 @@ def parse_args(argv: list[str] | None = None) -> Config:
         prog="local-llm-monitor",
         description="Poll a local Basalt server and serve a performance dashboard.",
     )
-    p.add_argument("--basalt-url", default="http://127.0.0.1:8080",
-                   help="base URL of the Basalt server (default: %(default)s)")
-    p.add_argument("--host", default="127.0.0.1",
-                   help="interface to bind the dashboard on (default: %(default)s; keep it local)")
+    p.add_argument("--basalt-url", default="http://127.0.0.1:8080", help="base URL of the Basalt server (default: %(default)s)")
+    p.add_argument("--host", default="127.0.0.1", help="interface to bind the dashboard on (default: %(default)s; keep it local)")
     p.add_argument("--port", type=int, default=8090, help="dashboard port (default: %(default)s)")
-    p.add_argument("--tick", type=float, default=1.0,
-                   help="seconds between Basalt polls (default: %(default)s)")
-    p.add_argument("--db", default=None,
-                   help=f"SQLite path (default: {DEFAULT_DB})")
+    p.add_argument("--tick", type=float, default=1.0, help="seconds between Basalt polls (default: %(default)s)")
+    p.add_argument("--db", default=None, help=f"SQLite path (default: {DEFAULT_DB})")
     a = p.parse_args(argv)
     db = Path(a.db).expanduser() if a.db else DEFAULT_DB
     return Config(

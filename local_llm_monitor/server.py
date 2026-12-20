@@ -41,7 +41,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
     collector: Collector
     cfg: Config
 
-    def log_message(self, fmt, *args) -> None:  # keep stdout clean
+    def log_message(self, format: str, *args: Any) -> None:  # keep stdout clean
         pass
 
     # ------------------------------------------------------------- helpers
@@ -87,12 +87,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         try:
             if u.path == "/api/snapshot":
-                self._json({
-                    "now": time.time(),
-                    "monitor": self.collector.snapshot(),
-                    "tick": self.store.latest_tick(),
-                    "db": self.store.db_info(),
-                })
+                self._json(
+                    {
+                        "now": time.time(),
+                        "monitor": self.collector.snapshot(),
+                        "tick": self.store.latest_tick(),
+                        "db": self.store.db_info(),
+                    }
+                )
             elif u.path == "/api/history":
                 raw = q.get("window", ["3600"])[0]
                 window = float(raw)

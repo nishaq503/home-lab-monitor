@@ -20,9 +20,7 @@ from typing import Any
 from .config import Config
 from .store import Store
 
-_PROM_LINE = re.compile(
-    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+("[^"]*"|\'[^\']*\'|[^\s]+)\s*$'
-)
+_PROM_LINE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+("[^"]*"|\'[^\']*\'|[^\s]+)\s*$')
 _PROM_LABEL = re.compile(r'(\w+)="([^"]*)"')
 
 
@@ -63,7 +61,7 @@ class _Metrics:
 
     def by_label(self, name: str, label: str) -> dict[str, float]:
         rows = self._s.get(name)
-        return {l.get(label, ""): v for l, v in rows} if rows else {}
+        return {labels.get(label, ""): v for labels, v in rows} if rows else {}
 
 
 def _derive_state(status: dict[str, Any], slot: dict[str, Any] | None) -> str:

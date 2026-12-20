@@ -1,0 +1,47 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        language: system
+        entry: uv run ruff format
+        types_or: [python]
+      - id: ruff-check
+        name: ruff check
+        language: system
+        entry: uv run ruff check
+        types_or: [python]
+      - id: ty-check
+        name: ty check
+        language: system
+        entry: uv run ty check
+        types_or: [python]
+        pass_filenames: false
+      - id: biome-format
+        name: biome format
+        language: node
+        additional_dependencies: ["@biomejs/biome@2.6.11"]
+        entry: biome format --write
+        types_or: [javascript]
+      - id: biome-lint
+        name: biome lint
+        language: node
+        additional_dependencies: ["@biomejs/biome@2.6.11"]
+        entry: biome lint
+        types_or: [javascript]
+      - id: prettier
+        name: prettier
+        language: node
+        additional_dependencies: ["prettier@3.10.3"]
+        entry: prettier --write
+        types_or: [html, css, markdown, json, yaml]
+      - id: shellcheck
+        name: shellcheck
+        language: system
+        entry: shellcheck
+        types: [shell]
+      - id: shfmt
+        name: shfmt
+        language: system
+        entry: shfmt -w
+        types: [shell]

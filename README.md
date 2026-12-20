@@ -39,7 +39,7 @@ no auth).
   state. This is the flat per-turn timeline on the dashboard — Basalt
   records no conversation id, so turns are ordered, not grouped.
 
-Basalt keeps no time-series storage of its own, so `data/monitor.db` *is*
+Basalt keeps no time-series storage of its own, so `data/monitor.db` _is_
 the history. Ticks stop when Basalt is unreachable (no fake zeros); the
 turn harvest is best-effort.
 
@@ -56,8 +56,12 @@ rows: close enough to decide with, and labelled an estimate.
 
 ```
 local-llm-monitor/
-├── pyproject.toml            # uv project, Python >= 3.15, zero dependencies
+├── pyproject.toml            # uv project, Python >= 3.15, zero runtime deps; ruff/ty in dev group
 ├── run.sh                    # uv run python -m local_llm_monitor
+├── .pre-commit-config.yaml   # prek hooks: ruff, ty, Biome, Prettier, shellcheck, shfmt
+├── biome.json                # Biome: JS format (160 col) + recommended lint rules
+├── .prettierrc.json          # Prettier: HTML/CSS/MD/JSON/YAML format (160 col)
+├── .github/workflows/ci.yml  # CI: runs the same hooks on push and PRs
 ├── GLOSSARY.md              # domain vocabulary: tick, turn, prune, elastic ceiling
 ├── data/monitor.db           # SQLite (gitignored), WAL mode
 ├── docs/
@@ -71,6 +75,23 @@ local-llm-monitor/
     ├── server.py             # stdlib http.server: dashboard page + JSON API
     └── web/                  # index.html, app.js, style.css — vanilla JS, hand-rolled SVG charts
 ```
+
+## Development
+
+Hooks run through [prek](https://prek.j178.dev), a fast pre-commit-compatible
+runner. One-time setup:
+
+```sh
+uv tool install prek   # the hook runner
+prek install           # wire the git hook
+```
+
+Every `git commit` then runs them: formatters (`ruff format`, Biome, Prettier,
+`shfmt`) auto-fix and re-stage; checkers (`ruff check`, `ty`, Biome lint,
+shellcheck) fail the commit. Python tools are pinned in `uv.lock` — invoke
+them with `uv run`. Line width is **160** repo-wide. CI runs the same hooks
+(`prek run --all-files`) on every push and pull request; a manual full check
+is the same command.
 
 ## Agent skills
 
@@ -127,3 +148,25 @@ npx skills add mattpocock/skills -s '*' -y \
 Per-repo configuration lives in `AGENTS.md` and `docs/agents/` (issue tracker,
 triage labels, domain-doc rules); regenerate it with `setup-matt-pocock-skills`
 if you switch trackers.
+
+### DevOps & tooling skills
+
+- **prek** (`j178/prek@prek`) — the hook runner's own guidance: config
+  formats, languages, migrating from pre-commit.
+- **modern-python** (`trailofbits/skills@modern-python`) — uv/ruff/ty
+  conventions for this repo's Python toolchain.
+- **gh-fix-ci** (`openai/skills@gh-fix-ci`) — debug and fix failing GitHub
+  Actions checks with `gh`.
+- **block-no-verify-hook** (`wshobson/agents@block-no-verify-hook`) —
+  PreToolUse guard that stops agents bypassing the hooks with `--no-verify`;
+  wired in `.claude/settings.json` (machine-local) and `.codex/hooks.json`
+  (shared).
+
+Install:
+
+```sh
+npx skills add j178/prek@prek
+npx skills add trailofbits/skills@modern-python
+npx skills add openai/skills@gh-fix-ci
+npx skills add wshobson/agents@block-no-verify-hook
+```

@@ -16,15 +16,15 @@ built-in DFlash 2 + vision tower) — same NVFP4 format family as
 
 ## Prerequisites (all verified on this machine, 2026-12-19)
 
-| Requirement | This machine |
-|---|---|
-| NVIDIA driver R580+ (replies-repeat-forever bug fixed in 615.71.09) | 620.85.02 ✓ |
-| CUDA 13 toolkit / cuBLAS (Basalt loads cuBLAS at run time) | /opt/cuda, 13.5 ✓ |
-| glibc ≥ 2.38, AVX2 | 2.44 ✓, ✓ |
-| FFmpeg 6–9 (video input) | 9.1 ✓ |
-| `uv` (makes the server's Python env; downloads the pack) | ✓ |
-| RAM for spilled experts + n-gram table (~25–35 GiB above baseline) | 125 GiB ✓ |
-| Disk for release (103 MB) + pack (34.4 GB) | 3.1 TB free ✓ |
+| Requirement                                                         | This machine      |
+| ------------------------------------------------------------------- | ----------------- |
+| NVIDIA driver R580+ (replies-repeat-forever bug fixed in 615.71.09) | 620.85.02 ✓       |
+| CUDA 13 toolkit / cuBLAS (Basalt loads cuBLAS at run time)          | /opt/cuda, 13.5 ✓ |
+| glibc ≥ 2.38, AVX2                                                  | 2.44 ✓, ✓         |
+| FFmpeg 6–9 (video input)                                            | 9.1 ✓             |
+| `uv` (makes the server's Python env; downloads the pack)            | ✓                 |
+| RAM for spilled experts + n-gram table (~25–35 GiB above baseline)  | 125 GiB ✓         |
+| Disk for release (103 MB) + pack (34.4 GB)                          | 3.1 TB free ✓     |
 
 ## Step 0 — Free the VRAM
 
@@ -36,7 +36,7 @@ stop studio itself; a killed-but-not-stopped model respawns.
 This omp session was served by that same llama-server (alias
 `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`) when this step was written;
 stopping it cut the chat off until the model was restarted in studio. As of
-2026-12-20 the session is served by Basalt itself, so stopping *Basalt* cuts
+2026-12-20 the session is served by Basalt itself, so stopping _Basalt_ cuts
 the chat off instead. Do this step **last**, from another terminal, after
 the notes below are written down.
 ::::
@@ -80,13 +80,15 @@ Write `basalt_config.json` in the Basalt folder:
 ```json
 {
   "version": 2,
-  "models": [{
-    "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
-    "alias": "qwen4",
-    "gpu": "0",
-    "kv": "int8",
-    "max-context": 262144
-  }],
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 262144
+    }
+  ],
   "engine": {
     "ple-io": "ram",
     "vision": "dynamic"
@@ -150,20 +152,20 @@ holds the `unsloth` provider (studio's OpenAI-compatible endpoint on
 alongside it:
 
 ```yaml
-  basalt:
-    baseUrl: http://127.0.0.1:8080/v1
-    api: openai-completions
-    auth: none
-    models:
-      - id: qwen4
-        name: Qwen4-35B-A3B NVFP4 (Basalt)
-        reasoning: true
-        thinking:
-          mode: effort
-          efforts: [low, medium, high, xhigh, max]
-        input: [text, image]
-        contextWindow: 262144
-        maxTokens: 32768
+basalt:
+  baseUrl: http://127.0.0.1:8080/v1
+  api: openai-completions
+  auth: none
+  models:
+    - id: qwen4
+      name: Qwen4-35B-A3B NVFP4 (Basalt)
+      reasoning: true
+      thinking:
+        mode: effort
+        efforts: [low, medium, high, xhigh, max]
+      input: [text, image]
+      contextWindow: 262144
+      maxTokens: 32768
 ```
 
 `maxTokens` is the per-response output ceiling omp stamps on every request to
@@ -215,14 +217,14 @@ machine stats and `last_timings`; `/slots` for live per-slot state;
 
 ## Tuning knobs
 
-| Knob | Effect |
-|---|---|
-| `max-running: N` (1–64) | parallel agent slots; default 1. Each slot reaches the full context; the KV pool grows with conversations. See [Running multiple agents](#running-multiple-agents-parallel-slots). |
-| `kv: "nvfp4"` | ~40% less KV than int8 (7.0 vs 11.8 KB/token); costs +0.004–0.008 KLD. Try after int8 is stable. |
-| `idle-sleep` / `idle-unload` (seconds) | free VRAM when idle — useful if the studio server must coexist on this GPU later. |
-| `--drafter mtp` / `--spec 0` | drafting variants; `--spec 0` off. DFlash 2 is much faster on structured output, slightly slower on prose. |
-| `expert-profile-save` | persists the learned expert placement between starts. |
-| `stall-seconds` | raise if prompt layers read experts from SSD (only relevant with `ple-io direct`). |
+| Knob                                   | Effect                                                                                                                                                                             |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `max-running: N` (1–64)                | parallel agent slots; default 1. Each slot reaches the full context; the KV pool grows with conversations. See [Running multiple agents](#running-multiple-agents-parallel-slots). |
+| `kv: "nvfp4"`                          | ~40% less KV than int8 (7.0 vs 11.8 KB/token); costs +0.004–0.008 KLD. Try after int8 is stable.                                                                                   |
+| `idle-sleep` / `idle-unload` (seconds) | free VRAM when idle — useful if the studio server must coexist on this GPU later.                                                                                                  |
+| `--drafter mtp` / `--spec 0`           | drafting variants; `--spec 0` off. DFlash 2 is much faster on structured output, slightly slower on prose.                                                                         |
+| `expert-profile-save`                  | persists the learned expert placement between starts.                                                                                                                              |
+| `stall-seconds`                        | raise if prompt layers read experts from SSD (only relevant with `ple-io direct`).                                                                                                 |
 
 ## Running multiple agents (parallel slots)
 
@@ -309,7 +311,7 @@ hot-expert cache, so the ~26.4 GiB of GPU-resident remainder streams over
 PCIe every token (est. 30–80 tok/s on this card), and video support is
 unconfirmed. Basalt is purpose-built for sm_120 with adaptive expert spilling
 to RAM — the measured ~334 tok/s on the same card class is 4–10× that. If
-multi-user/agent *serving* ever becomes the goal, revisit vLLM or SGLang with
+multi-user/agent _serving_ ever becomes the goal, revisit vLLM or SGLang with
 RadixArk's file (newer drafter, calibrated scales); the vLLM recipe lives in
 the scout research of 2026-12-19 (recipes.vllm.ai/Qwen/Qwen4-35B-A3B.md is the
 upstream starting point).
