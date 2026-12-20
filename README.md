@@ -71,6 +71,24 @@ local-llm-monitor/
     └── web/                  # index.html, app.js, style.css — vanilla JS, hand-rolled SVG charts
 ```
 
+## Agent skills
+
+Project-scoped skills for AI-assisted work on this repo, installed with the
+[skills CLI](https://skills.sh) and pinned in `skills-lock.json`:
+
+- **`impeccable`** — from `pbakaus/impeccable@impeccable` (v4.13.16):
+  frontend design craft for the dashboard UI — audit, critique, polish,
+  simplify, animate, or redesign (layout, typography, color, motion,
+  accessibility, edge cases).
+
+Install (project-local, lands in `.agents/skills/`, gitignored):
+
+```sh
+npx skills add pbakaus/impeccable@impeccable
+```
+
+Update pinned skills with `npx skills update`.
+
 ## Vocabulary
 
 - **tick** — one persisted gauge sample, once per second while Basalt answers.
