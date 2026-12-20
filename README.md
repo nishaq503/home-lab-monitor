@@ -7,7 +7,7 @@ Performance dashboard for the local **Basalt** server running
 
 One stdlib-only Python process (zero dependencies): it polls Basalt once a
 second, persists every sample to SQLite, and serves a live dashboard on
-**http://127.0.0.1:8090**.
+**http://127.0.0.1:8090**. Domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md).
 
 ## Run
 
@@ -58,6 +58,7 @@ rows: close enough to decide with, and labelled an estimate.
 local-llm-monitor/
 ├── pyproject.toml            # uv project, Python >= 3.15, zero dependencies
 ├── run.sh                    # uv run python -m local_llm_monitor
+├── GLOSSARY.md              # domain vocabulary: tick, turn, prune, elastic ceiling
 ├── data/monitor.db           # SQLite (gitignored), WAL mode
 ├── docs/
 │   ├── local-llm.md          # the Basalt serving runbook (moved here 2026-12-20)
@@ -126,14 +127,3 @@ npx skills add mattpocock/skills -s '*' -y \
 Per-repo configuration lives in `AGENTS.md` and `docs/agents/` (issue tracker,
 triage labels, domain-doc rules); regenerate it with `setup-matt-pocock-skills`
 if you switch trackers.
-
-## Vocabulary
-
-- **tick** — one persisted gauge sample, once per second while Basalt answers.
-- **turn** — one Basalt request (an `/api/monitor` record); in an agent
-  conversation each API request is one turn.
-- **prune** — manual deletion of rows older than a chosen date, with a
-  pre-confirmed reclaim estimate, followed by VACUUM.
-- **elastic ceiling** — Basalt's KV-pool capacity gauge
-  (`basalt_kv_cache_capacity_tokens`), which moves as the expert cache and
-  the KV pool trade VRAM.

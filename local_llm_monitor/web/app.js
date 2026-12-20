@@ -380,7 +380,7 @@ function renderLatency() {
 function renderDb(db) {
   const span = db.oldest_ts && db.newest_ts ? dur(db.newest_ts - db.oldest_ts) : "–";
   $("db-info").innerHTML =
-    `db <b>${mib(db.file_bytes)} MiB</b> · ${int(db.ticks)} samples · ${int(db.turns)} turns · spans ${span}`;
+    `db <b>${mib(db.file_bytes)} MiB</b> · ${int(db.ticks)} ticks · ${int(db.turns)} turns · spans ${span}`;
 }
 
 const WINDOWS = [["5m", 300], ["15m", 900], ["1h", 3600], ["6h", 21600], ["24h", 86400], ["all", 0]];
@@ -407,7 +407,7 @@ $("prune-estimate").onclick = async () => {
     const e = await jpost("/api/prune/estimate", { before });
     lastEstimate = e;
     out.textContent =
-      `≈ ${int(e.ticks)} samples + ${int(e.turns)} turns before ${d}` +
+      `≈ ${int(e.ticks)} ticks + ${int(e.turns)} turns before ${d}` +
       ` — reclaims ≈ ${mib(e.est_bytes_reclaimed)} MiB of ${mib(e.file_bytes)} MiB` +
       ` (estimate; includes VACUUM)`;
     $("prune-go").hidden = e.ticks + e.turns === 0;
@@ -420,13 +420,13 @@ $("prune-go").onclick = async () => {
   if (!lastEstimate) return;
   const d = $("prune-date").value;
   const msg =
-    `Delete ${int(lastEstimate.ticks)} samples and ${int(lastEstimate.turns)} turns` +
+    `Delete ${int(lastEstimate.ticks)} ticks and ${int(lastEstimate.turns)} turns` +
     ` started before ${d}, then VACUUM? This cannot be undone.`;
   if (!confirm(msg)) return;
   try {
     const r = await jpost("/api/prune", { before: lastEstimate.before });
     $("prune-est-text").textContent =
-      `pruned ${int(r.deleted_ticks)} samples + ${int(r.deleted_turns)} turns;` +
+      `pruned ${int(r.deleted_ticks)} ticks + ${int(r.deleted_turns)} turns;` +
       ` ${mib(r.bytes_before)} → ${mib(r.bytes_after)} MiB`;
     lastEstimate = null;
     $("prune-go").hidden = true;
