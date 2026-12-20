@@ -20,8 +20,6 @@
 
   then `systemctl --user enable --now local-llm-monitor`.
 
-- **Own git repo** — `git init` here; `.gitignore` already excludes `data/`
-  and `.venv/`; commit `uv.lock` when uv generates it.
 - **Counter resets** — Basalt's cumulative counters restart when Basalt
   restarts; charts of raw counters dip. Store per-tick deltas or detect
   resets and rebaseline.
