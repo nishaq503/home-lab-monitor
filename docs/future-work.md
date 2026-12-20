@@ -45,12 +45,32 @@
 - **Harness CI gating** — baseline/diff is a manual command
   (`uv run python -m tests.parity baseline`). Trigger: when the second port
   slice lands, wire `unittest discover` plus a diff-against-baseline into CI.
-- **Monitor CLI flag coupling** — the capture runner passes the Python-era
-  flags (`--basalt-url/--db/--port/--tick`); the Rust config surface may add
-  or rename (`--node-name`, `--engine`, `--cors-origin`). Trigger: when the
-  Rust config ticket lands — adapt the flag injection in
-  `tests/parity/capture.py` if the names drift.
+- **Monitor CLI flag coupling** — the Rust config loader (ticket #15)
+  pins the flag surface: Python-era names kept (`--basalt-url`, `--db`,
+  `--port`, `--tick`), new keys join (`--host`, `--node-name`,
+  `--cors-origin`, `--http-timeout`, `--engine`); the key↔flag table
+  lives in the `src-tauri/src/config.rs` module docs.
+  `tests/parity/capture.py` needs no change yet — nothing Rust consumes
+  the flags until the binary lands. Trigger: when #17's `--headless`
+  binary exists, drive it through the capture runner and adapt the flag
+  injection if names drift.
 - **Baseline staleness** — `tests/parity/baseline/` pins today's Python
   behavior; any legitimate Python monitor fix requires re-baselining
   (`rm -rf tests/parity/baseline && uv run python -m tests.parity baseline`).
   Trigger: any Python backend behavior change before retirement.
+- **Rust CI gating** — `src-tauri` has no CI checks yet: `cargo test`,
+  `cargo clippy`, and `cargo fmt --check` are local-only (all green at
+  #15). The rust-magic-linter standard preset denies `unwrap`/`expect`/
+  `panic` on every target under `cargo clippy --all-targets`; test setup
+  IO uses `expect` (6 sites) and pedantic warns on the
+  `assert!(x.is_empty())` style (10 sites) — all invisible to the
+  default-targets gate the repo uses today. Trigger: when #16 lands (the
+  second port slice), wire cargo test + clippy into CI alongside the
+  harness gating and settle the test-lint policy (exempt test code,
+  restructure the setups, or relax the preset).
+- **Bind-time host validation** — the config loader honors any non-empty
+  `host` and raises the non-loopback signal; a host that does not parse
+  as an address is not rejected at config time and would surface as a
+  bind failure instead. Trigger: when #17's server lands, decide whether
+  unparseable hosts degrade to the default with a warning at config time
+  or fail loudly at bind time.

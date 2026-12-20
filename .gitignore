@@ -5,3 +5,4 @@ data/
 .agents/
 .claude/
 .impeccable/config.local.json
+src-tauri/target/
