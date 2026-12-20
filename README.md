@@ -87,6 +87,17 @@ Install (project-local, lands in `.agents/skills/`, gitignored):
 npx skills add pbakaus/impeccable@impeccable
 ```
 
+The skill ships a design hook that scans UI edits as they land. Enable it
+per project after installing the skill:
+
+```sh
+.agents/skills/impeccable/scripts/impeccable hooks on
+```
+
+It writes the shared `.impeccable/config.json` plus harness manifests; local
+consent stays in the gitignored `.impeccable/config.local.json`. Check wiring
+with `impeccable hooks status`, disable with `impeccable hooks off`.
+
 Update pinned skills with `npx skills update`.
 
 ## Vocabulary
