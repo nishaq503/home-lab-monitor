@@ -1,5 +1,12 @@
 # local-llm-monitor
 
+[![CI](https://github.com/nishaq503/local-llm-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/nishaq503/local-llm-monitor/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.15-4B8BBE?logo=python&logoColor=white)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://docs.astral.sh/uv/)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://docs.astral.sh/ruff/)
+[![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://docs.astral.sh/ty/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Performance dashboard for the local **Basalt** server running
 `Qwen4-35B-A3B-NVFP4` on this workstation. The serving runbook lives in
 [docs/local-llm.md](docs/local-llm.md); future ideas in
