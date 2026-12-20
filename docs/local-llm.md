@@ -195,7 +195,7 @@ Basalt's shape (top-level `reasoning_effort`, `"none"` off). Images ride
 
 ## Monitoring
 
-The `local-llm-monitor` project (`~/Projects/local-llm-monitor`) runs a
+The `local-llm-monitor` project (`~/Projects/home-lab-monitor`) runs a
 dashboard for this server: `./run.sh` → http://127.0.0.1:8090. It polls
 Basalt once a second (`/metrics?format=prometheus`, `/v1/status`, `/slots`,
 `/api/monitor`) and persists every sample to SQLite (`data/monitor.db`) —
@@ -325,5 +325,5 @@ upstream starting point).
 - NVIDIA checkpoint card: huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4
 - vLLM status: recipes.vllm.ai/Qwen/Qwen4-35B-A3B.md, vllm-project/vllm
   PRs #71659, #75563, issues #52540/#54331, #47749
-- Monitor project: `~/Projects/local-llm-monitor` (README, docs/future-work.md);
+- Monitor project: `~/Projects/home-lab-monitor` (README, docs/future-work.md);
   Basalt observability surface verified against the live server 2026-12-20

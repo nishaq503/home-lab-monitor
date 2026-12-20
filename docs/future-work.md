@@ -10,8 +10,8 @@
   After=network.target
 
   [Service]
-  WorkingDirectory=%h/Projects/local-llm-monitor
-  ExecStart=%h/Projects/local-llm-monitor/run.sh
+  WorkingDirectory=%h/Projects/home-lab-monitor
+  ExecStart=%h/Projects/home-lab-monitor/run.sh
   Restart=on-failure
 
   [Install]
@@ -36,5 +36,5 @@
 - **Branch protection on main** — CI runs the hooks on every push and PR but
   nothing _requires_ them green yet; enable protection (required status check
   on the `prek` job) via repo settings or
-  `gh api -X PUT repos/nishaq503/local-llm-monitor/branches/main/protection`
+  `gh api -X PUT repos/nishaq503/home-lab-monitor/branches/main/protection`
   when moving to a PR-based flow.

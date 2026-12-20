@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues live in GitHub Issues for nishaq503/local-llm-monitor, operated with the gh CLI. See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues for nishaq503/home-lab-monitor, operated with the gh CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

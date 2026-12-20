@@ -1,0 +1,27 @@
+# Multi-Node seam reservations: stamped Node identity, Engine trait, frozen-and-additive API
+
+The desktop app is the first step toward a multi-device **Hub** — per-**Node** stats across the home lab, viewed from a laptop (north star; map ticket #7, grilling + domain-modeling session 2026-12-20). So the Hub never forces a migration, the v1 spec of ADR-0001's Rust core reserves four seams, assuming the Hub's data path is a **central store via merge**: the Hub pulls each Node's frozen `/api/*` surface and consolidates into its own store; Node **push** is not assumed.
+
+## Reservations
+
+1. **Node identity, stamped once.** `--node-name` config flag, default: the machine's hostname. The name is written into the DB exactly once — at fresh creation or at migration (small meta table) — and identity is thereafter read **from the DB**; the flag only seeds DBs that lack one. Renaming a Node is an explicit future operation, never a silent drift: a hostname change must not split one machine's history across two identities, nor collide two machines', in the Hub's store. Vocabulary: **Node name** (GLOSSARY.md). `/api/snapshot` gains an additive `node_name` field.
+2. **Schema shape multi-Node-safe.** `node TEXT NOT NULL` on `ticks` and `turns`; primary keys become composite `(node, ts)` / `(node, id)`; upserts are `ON CONFLICT(node, …)`. Existing Python-era `monitor.db` files undergo a one-time, data-preserving rebuild migration on first Rust-core start; migration state is owned by the core (e.g. `PRAGMA user_version`).
+3. **Engine seam: trait + runtime registry.** A formal Engine-collector trait in the Rust core; `--engine` selects an implementation from a registry; **BasaltCollector** is the only registered impl in v1. All Basalt-specific knowledge (Prometheus families, `/v1/status`, `/slots`, `/api/monitor` ring) stays in the collector module; store and server remain engine-agnostic. Per-engine metric shape (the 52-column Basalt-shaped `ticks`) is deferred to the adapter era. Caution recorded for implementers: Basalt's status `engine` field is its _version_ (`"0.10.0"`); `service` is its name — neither is the glossary's **Engine**.
+4. **API frozen-and-additive.** The existing 6-route JSON API and payload shapes are frozen (ADR-0001's byte-compatibility contract stands); Hub-era capabilities arrive as **new routes or additive fields** only; no version prefix in v1. A **CORS opt-in flag** (`--cors-origin`, inert by default) is reserved for Hub-WebView cross-origin fetches. Token auth, TLS, Node discovery, and Node-name uniqueness enforcement are Hub-era decisions — all additive, none migration-forcing; LAN exposure stays out of this map's scope.
+
+## Considered Options
+
+- **Fan-out Hub** (per-Node DBs queried live, no consolidation store) — rejected in favour of central-store-via-merge: the Hub consolidates rows into its own store. Fan-out would have made every v1 schema reservation unnecessary; the composite PKs are the price of the merge assumption.
+- **Additive `node` column only, PKs deferred** — rejected: cheaper now (metadata-only `ALTER TABLE` vs a rebuild), but it leaves the table shape single-Node; a Hub reusing the v1 DDL for its central store would hit `ts`-only PK collisions across Nodes. Guarantee-level shape from day one won.
+- **Compile-time Engine trait** (no runtime selection) — rejected in favour of the registry: the selection machinery is unused in v1 (exactly one engine exists), but engine choice becomes a config value the day a second adapter lands.
+- **Token-auth enforcement in v1** — rejected: the frozen vanilla-JS frontend fetches `/api/*` without auth, so enforcement breaks the dashboard unless the frontend changes — conflicting with ADR-0001's "zero changes to the frontend". Hub-era auth is a decision plus frontend work, not a v1 flag.
+- **Defer identity entirely to Hub era** — rejected: additive fields are migration-free whenever they land, but identity-at-rest (column + stamp) survives export and consolidation, and makes each Node self-describing from day one in a mixed-engine lab.
+
+## Consequences
+
+- The Rust core ships migration machinery from day one: the one-time rebuild of existing `monitor.db` (composite PKs + node stamp) and migration-state tracking. ADR-0001's "live monitor.db stays openable" contract is preserved _through migration_, not through schema identity.
+- **Parity-harness exemption**: ADR-0001's byte-parity gate (tick rows, history buckets, API responses, schema dump) gains declared divergences — the `node` column, composite PKs, the `node_name` API field, the meta table. The harness compares shared columns/fields and whitelists the reserved additions; everything else stays byte-exact.
+- Node-name uniqueness is **not enforced** in v1: two machines sharing a hostname (or a renamed Node) would collide at Hub consolidation; uniqueness is a Hub-era rule. v1 reserves attribution, not enforcement.
+- The v1 dashboard does not show the Node name — the frozen frontend ignores additive fields. Surfaces like the tray chrome or the config UI (#9) are where a name would appear.
+- Basalt contract drift lands in one collector impl behind the trait; the parity harness's stub-Basalt fixtures double as the trait's contract tests.
+- The spec (#11) carries a "reserved multi-Node seams" section from this ADR; the config-surface ticket (#9) must accommodate `--node-name`, `--engine`, `--cors-origin` alongside the existing flags.

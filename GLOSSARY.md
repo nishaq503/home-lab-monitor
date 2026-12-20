@@ -26,6 +26,10 @@ _Avoid_: model
 One machine running an **Engine**, monitored as a single unit. Today's monitor covers exactly one **Node**.
 _Avoid_: device, host
 
+**Node name**:
+The stable, user-assigned identifier of a **Node**; set in configuration (defaults to the machine's hostname) and kept stable once recorded with the Node's data.
+_Avoid_: device name, machine name
+
 **Hub**:
 A central view aggregating per-**Node** stats across monitored **Nodes**. The multi-device north star; today's dashboard is single-**Node**.
 _Avoid_: dashboard

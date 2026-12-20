@@ -1,6 +1,6 @@
 # local-llm-monitor
 
-[![CI](https://github.com/nishaq503/local-llm-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/nishaq503/local-llm-monitor/actions/workflows/ci.yml)
+[![CI](https://github.com/nishaq503/home-lab-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/nishaq503/home-lab-monitor/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.15-4B8BBE?logo=python&logoColor=white)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://docs.astral.sh/uv/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://docs.astral.sh/ruff/)
@@ -62,7 +62,7 @@ rows: close enough to decide with, and labelled an estimate.
 ## Layout
 
 ```
-local-llm-monitor/
+home-lab-monitor/
 ├── pyproject.toml            # uv project, Python >= 3.15, zero runtime deps; ruff/ty in dev group
 ├── run.sh                    # uv run python -m local_llm_monitor
 ├── .pre-commit-config.yaml   # prek hooks: ruff, ty, Biome, Prettier, shellcheck, shfmt
