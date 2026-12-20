@@ -38,3 +38,19 @@
   on the `prek` job) via repo settings or
   `gh api -X PUT repos/nishaq503/home-lab-monitor/branches/main/protection`
   when moving to a PR-based flow.
+- **Parity-harness coverage gaps** — the harness captures the six-route JSON
+  API and DB rows/schema, but not the error contract (404/400 JSON shapes) or
+  static-asset byte parity. Trigger: when the first Rust slice lands, or
+  before the retirement gate (spec #13 contract 3).
+- **Harness CI gating** — baseline/diff is a manual command
+  (`uv run python -m tests.parity baseline`). Trigger: when the second port
+  slice lands, wire `unittest discover` plus a diff-against-baseline into CI.
+- **Monitor CLI flag coupling** — the capture runner passes the Python-era
+  flags (`--basalt-url/--db/--port/--tick`); the Rust config surface may add
+  or rename (`--node-name`, `--engine`, `--cors-origin`). Trigger: when the
+  Rust config ticket lands — adapt the flag injection in
+  `tests/parity/capture.py` if the names drift.
+- **Baseline staleness** — `tests/parity/baseline/` pins today's Python
+  behavior; any legitimate Python monitor fix requires re-baselining
+  (`rm -rf tests/parity/baseline && uv run python -m tests.parity baseline`).
+  Trigger: any Python backend behavior change before retirement.

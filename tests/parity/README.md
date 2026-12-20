@@ -1,0 +1,49 @@
+# Stub-Basalt parity harness
+
+The repo's first test pattern (ticket #14, spec #13): a stub Basalt serves recorded
+responses, the monitor runs as a black box against it, and the diff runner compares
+only observable outputs. Every port slice gates on this; after the port it is the
+regression suite (ADR-0001 byte-parity contract, ADR-0002 whitelist).
+
+## Usage
+
+```sh
+uv run python -m tests.parity baseline              # capture the Python-monitor baseline twice, diff → green = reproducible
+uv run python -m tests.parity capture --out DIR     # capture one bundle (add --monitor CMD... to drive another implementation)
+uv run python -m tests.parity diff BASE CANDIDATE   # compare bundles; exit 0 green, 1 red
+uv run python -m unittest discover -s tests -t .    # harness tests (drive real monitors; ~5 s)
+```
+
+The harness appends `--basalt-url/--db/--port/--tick` to the monitor command; a Rust
+slice passes its own binary via `--monitor` (same flag names assumed — see
+docs/future-work.md if they drift).
+
+## Bundle layout
+
+- `api/{snapshot,history,turns,db,prune_estimate,prune}.json` — the six-route JSON API
+  (`history` uses `window=3600` for a deterministic envelope; the prune routes use `before=0`)
+- `db/ticks.json`, `db/turns.json` — full rows in schema order
+- `db/schema.json` — `PRAGMA table_info` columns + `sqlite_master` index SQL
+- `meta.json` — run info + fixture SHA-256s; never compared, but a fixture mismatch fails the diff
+
+## What the diff tolerates
+
+Run-dependent artifacts are normalized away (two correct runs never agree on them):
+wall-clock timestamps (`ts`, `now`, `last_ok_at`, `age_s`, `oldest_ts`, `newest_ts`,
+history bucket `t`), file sizes, and tick counts that vary with run duration. Tick
+rows are deduped — against static fixtures every tick shares one value row.
+
+The ADR-0002 reserved seams are whitelisted: `node` columns (rows and schema),
+composite PKs, the additive `node_name` API field, and the `meta` table. Everything
+else is exact: shared column types/defaults/notnull, every API value, index SQL.
+
+Comparison is structural (parsed JSON), not raw bytes: dict key order and int/float
+spelling (`1` vs `1.0`) do not fail the diff; values do.
+
+## Fixtures
+
+`fixtures/` are recorded responses from a live Basalt v0.10.0 (2026-12-20).
+`metrics.prom` carries one documented enrichment — `basalt_queue_refused_total`,
+which Basalt emits only when queue limits are configured (see the NOTE line in the
+file) — so all 35 consumed families and the five label slices are covered, enforced
+by `test_stub_basalt.py`.
