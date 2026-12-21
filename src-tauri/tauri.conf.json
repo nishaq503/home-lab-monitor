@@ -13,14 +13,28 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": [],
+    "active": true,
+    "targets": ["deb", "rpm"],
     "icon": [
+      "../packaging/icons/16x16.png",
+      "../packaging/icons/24x24.png",
       "../packaging/icons/32x32.png",
+      "../packaging/icons/48x48.png",
+      "../packaging/icons/64x64.png",
       "../packaging/icons/128x128.png",
       "../packaging/icons/256x256.png",
+      "../packaging/icons/512x512.png",
+      "../packaging/icons/1024x1024.png",
       "../packaging/icons/icon.ico",
       "../packaging/icons/icon.icns"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libayatana-appindicator3-1"]
+      },
+      "rpm": {
+        "depends": ["webkit2gtk4.1", "libayatana-appindicator-gtk3"]
+      }
+    }
   }
 }

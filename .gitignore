@@ -7,3 +7,6 @@ data/
 .impeccable/config.local.json
 src-tauri/target/
 src-tauri/gen/
+/pkg/
+/src/
+*.pkg.tar.zst
