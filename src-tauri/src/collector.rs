@@ -7,29 +7,36 @@
 //! registered impl in v1.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::DEFAULT_HTTP_TIMEOUT_S;
-use crate::store::{Tick, Turn, now_secs, round3};
+use crate::store::{Store, Tick, Turn, now_secs, round3};
 
-/// One poll pass's output: the gauge Tick plus the turn records harvested in
-/// the same pass (best-effort: empty when the engine's request ring is
-/// unavailable).
+/// One poll pass's output: the gauge Tick, the turn records harvested in the
+/// same pass (best-effort: empty when the engine's request ring is
+/// unavailable), and the raw `/v1/status` payload whose fields the poll loop
+/// exposes through [`Poller::snapshot`].
 #[derive(Debug)]
 pub struct Harvest {
     /// The gauge tick, `ts` stamped at harvest time.
     pub tick: Tick,
     /// Turns from the engine's request ring; empty when the ring is unavailable.
     pub turns: Vec<Turn>,
+    /// The raw engine-status payload of the successful pass.
+    pub status: Value,
 }
 
 /// The Engine-collector trait (ADR-0002 seam 3): one impl per engine, selected
-/// at runtime from the registry by [`create`].
-pub trait EngineCollector {
+/// at runtime from the registry by [`create`]. `Send + Sync`: the poll loop
+/// and the server's handler threads share the collector's home through
+/// [`Poller`], so impls must be thread-safe (BasaltCollector's ureq agent,
+/// regexes, and strings are).
+pub trait EngineCollector: Send + Sync {
     /// The registry name; [`ENGINES`] is the `--engine` vocabulary.
     fn name(&self) -> &'static str;
 
@@ -83,6 +90,118 @@ pub fn create(
     match engine {
         "basalt" => Ok(Box::new(BasaltCollector::new(basalt_url, http_timeout_s)?)),
         other => Err(CollectorError::UnknownEngine(other.to_owned())),
+    }
+}
+
+/// The monitor's poll-loop state, read by [`Poller::snapshot`] while the loop
+/// runs: liveness plus the last fully successful pass's status payload.
+#[derive(Default)]
+struct PollerState {
+    up: bool,
+    last_ok_at: Option<f64>,
+    last_error: Option<String>,
+    status: Option<Value>,
+}
+
+/// The poll loop: drives an [`EngineCollector`] once per tick, persists each
+/// pass through the store, and serves the live liveness/status state as the
+/// `/api/snapshot` `monitor` payload — the Python-era `Collector`, split
+/// from the Engine trait so the seam stays harvest-only.
+pub struct Poller {
+    collector: Box<dyn EngineCollector>,
+    store: Arc<Store>,
+    tick_s: f64,
+    state: Mutex<PollerState>,
+}
+
+impl Poller {
+    /// Assemble the loop from a registered collector, the store to persist
+    /// through, and the resolved tick interval in seconds.
+    pub fn new(collector: Box<dyn EngineCollector>, store: Arc<Store>, tick_s: f64) -> Self {
+        Self {
+            collector,
+            store,
+            tick_s,
+            state: Mutex::new(PollerState::default()),
+        }
+    }
+
+    /// One pass: harvest, persist, record the outcome. Failures never
+    /// propagate — they surface as `up: false` plus the error text, the
+    /// Python-era run-loop bookkeeping (a Basalt outage or a DB write
+    /// failure degrades the liveness signal instead of killing the loop).
+    pub fn poll_once(&self) {
+        let result = self
+            .collector
+            .harvest()
+            .map_err(|e| e.to_string())
+            .and_then(|h| {
+                self.store.record_tick(&h.tick).map_err(|e| e.to_string())?;
+                self.store
+                    .upsert_turns(&h.turns)
+                    .map_err(|e| e.to_string())?;
+                Ok(h)
+            });
+        let mut g = self.lock_state();
+        match result {
+            Ok(h) => {
+                g.up = true;
+                g.last_ok_at = Some(now_secs());
+                g.last_error = None;
+                g.status = Some(h.status);
+            }
+            Err(error) => {
+                g.up = false;
+                g.last_error = Some(error);
+            }
+        }
+    }
+
+    /// The poll loop: one pass per `tick_s`, minus the pass's own elapsed
+    /// time (floored at 50 ms — the Python-era wait). Blocks until the
+    /// process ends; that is the stop signal. The desktop shell keeps
+    /// polling while the dashboard window is hidden (close ≠ quit).
+    pub fn run(&self) {
+        loop {
+            let t0 = now_secs();
+            self.poll_once();
+            let elapsed = now_secs() - t0;
+            std::thread::sleep(Duration::from_secs_f64((self.tick_s - elapsed).max(0.05)));
+        }
+    }
+
+    /// The `/api/snapshot` `monitor` payload: liveness fields plus the last
+    /// successful pass's status fields — exactly the Python-era
+    /// `Collector.snapshot()` keys; status fields absent from the payload
+    /// are null.
+    pub fn snapshot(&self) -> Value {
+        let g = self.lock_state();
+        let age_s = g.last_ok_at.map(|t| now_secs() - t);
+        let field = |key: &str| g.status.as_ref().and_then(|s| s.get(key)).cloned();
+        json!({
+            "up": g.up,
+            "last_ok_at": g.last_ok_at,
+            "age_s": age_s,
+            "error": g.last_error,
+            "model": field("model"),
+            "engine": field("engine"),
+            "loaded": field("loaded"),
+            "loading": field("loading"),
+            "asleep": field("asleep"),
+            "uptime_s": field("uptime_s"),
+            "concurrency": field("concurrency"),
+            "activity": field("activity"),
+            "context": field("context"),
+        })
+    }
+
+    /// The state lock. The guarded fields are plain data, so a poisoned
+    /// lock (reachable only through a panic elsewhere in the process) still
+    /// holds a consistent snapshot; recovering is safe.
+    fn lock_state(&self) -> MutexGuard<'_, PollerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -181,7 +300,11 @@ impl EngineCollector for BasaltCollector {
                     .collect()
             });
 
-        Ok(Harvest { tick, turns })
+        Ok(Harvest {
+            tick,
+            turns,
+            status,
+        })
     }
 }
 
@@ -450,6 +573,7 @@ fn opt_i64(v: Option<&Value>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     #[test]
     fn parse_prometheus_reads_names_labels_and_values() {
         let text = "# HELP basalt_decode_tokens_per_second tok/s\n\
@@ -586,5 +710,95 @@ basalt_quoted \"5\"\n";
             create("llama.cpp", "http://127.0.0.1:9", 3.0),
             Err(CollectorError::UnknownEngine(_))
         ));
+    }
+
+    /// A test double for the Engine seam: fails `fail_times` harvests with
+    /// [`CollectorError::BadStatus`], then serves a fixed status payload.
+    struct FakeEngine {
+        fail_times: AtomicUsize,
+        attempts: AtomicUsize,
+    }
+
+    impl FakeEngine {
+        fn new(fail_times: usize) -> Self {
+            Self {
+                fail_times: AtomicUsize::new(fail_times),
+                attempts: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl EngineCollector for FakeEngine {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn harvest(&self) -> Result<Harvest, CollectorError> {
+            let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_times.load(Ordering::SeqCst) {
+                return Err(CollectorError::BadStatus);
+            }
+            Ok(Harvest {
+                tick: Tick {
+                    ts: 1.0,
+                    ..Tick::default()
+                },
+                turns: Vec::new(),
+                status: serde_json::json!({
+                    "model": "m1",
+                    "engine": "0.10.0",
+                    "loaded": true,
+                    "loading": false,
+                    "asleep": false,
+                    "uptime_s": 42,
+                    "concurrency": {"running": 0},
+                    "activity": {"requests": 7},
+                    "context": {"native": 1024},
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn poller_records_liveness_and_status_transitions() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Arc::new(Store::open(&dir.path().join("monitor.db"), "test-node").expect("open"));
+        let poller = Poller::new(Box::new(FakeEngine::new(2)), store.clone(), 1.0);
+
+        // Before any pass: down, no status, every snapshot key present.
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(false));
+        assert_eq!(s["last_ok_at"], Value::Null);
+        assert_eq!(s["age_s"], Value::Null);
+        assert_eq!(s["error"], Value::Null);
+        assert_eq!(s["model"], Value::Null);
+        assert_eq!(s["concurrency"], Value::Null);
+
+        // A failed pass: still down, error recorded, nothing persisted.
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(false));
+        assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(store.db_info().expect("db info").ticks, 0);
+
+        // The succeeding pass: up, error cleared, status exposed, tick persisted.
+        poller.poll_once();
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(true));
+        assert_eq!(s["error"], Value::Null);
+        assert!(s["last_ok_at"].as_f64().is_some());
+        assert!(s["age_s"].as_f64().is_some());
+        assert_eq!(s["model"], json!("m1"));
+        assert_eq!(s["engine"], json!("0.10.0"));
+        assert_eq!(s["loaded"], json!(true));
+        assert_eq!(s["loading"], json!(false));
+        assert_eq!(s["asleep"], json!(false));
+        assert_eq!(s["uptime_s"], json!(42));
+        assert_eq!(s["concurrency"], json!({"running": 0}));
+        assert_eq!(s["activity"], json!({"requests": 7}));
+        assert_eq!(s["context"], json!({"native": 1024}));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
     }
 }

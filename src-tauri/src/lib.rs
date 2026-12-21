@@ -3,11 +3,13 @@
 //! The home-lab-monitor core, shared by the desktop app and the headless CLI.
 //!
 //! The monitor backend ports here module by module (issue #13): config,
-//! store, collector, server, entry. Config, store, and collector have landed
-//! (tickets #15, #16).
+//! store, collector, server, entry. Config, store, collector, and server
+//! have landed (tickets #15, #16, #17); the entry point (`src/main.rs`,
+//! ticket #17) wires them for `--headless`.
 
 pub mod collector;
 pub mod config;
+pub mod server;
 pub mod store;
 
 /// Install the global logging subscriber: human-readable fmt events on

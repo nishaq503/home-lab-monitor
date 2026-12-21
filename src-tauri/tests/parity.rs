@@ -105,6 +105,64 @@ fn harvest_matches_python_baseline() {
     );
 }
 
+/// The API half of parity (ticket #17): drive the Rust `--headless` binary
+/// through the Python capture harness against StubBasalt, then diff the full
+/// bundle (api/ + db/ + schema) against the committed Python baseline. The
+/// harness stands up the stub, spawns the monitor with
+/// `--basalt-url/--db/--port/--tick`, waits for readiness, and records the
+/// observable outputs; `diff` strips the run-dependent fields (`now`, `ts`,
+/// `node`, byte counts) and compares the rest structurally.
+///
+/// Requires `uv sync` (harness and diff are stdlib-only Python) and the
+/// committed baseline. `XDG_CONFIG_HOME` is isolated so a system
+/// `config.toml` cannot leak into the run.
+#[test]
+fn api_matches_python_baseline() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let work = tempfile::tempdir().expect("tempdir");
+    let cand = work.path().join("candidate");
+    let config_home = work.path().join("config");
+    std::fs::create_dir_all(&config_home).expect("config home");
+
+    let bin = env!("CARGO_BIN_EXE_home-lab-monitor");
+    let capture = Command::new(repo.join(".venv/bin/python"))
+        .args([
+            "-m",
+            "tests.parity",
+            "capture",
+            "--out",
+            cand.to_str().expect("candidate utf8"),
+            "--monitor",
+            bin,
+        ])
+        .current_dir(&repo)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .expect("run parity capture");
+    assert!(capture.success(), "parity capture failed");
+
+    let baseline = repo.join("tests/parity/baseline");
+    let diff = Command::new(repo.join(".venv/bin/python"))
+        .args([
+            "-m",
+            "tests.parity",
+            "diff",
+            baseline.to_str().expect("baseline utf8"),
+            cand.to_str().expect("candidate utf8"),
+        ])
+        .current_dir(&repo)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .expect("run parity diff");
+    assert!(diff.success(), "parity diff RED (see output above)");
+}
+
 /// Dumps query rows as a list of column→value dicts, mirroring the
 /// `capture.py` shape (diff re-parses the JSON, so layout is irrelevant).
 fn dump_rows(db: &Path, out: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
