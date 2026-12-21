@@ -6,3 +6,4 @@ data/
 .claude/
 .impeccable/config.local.json
 src-tauri/target/
+src-tauri/gen/

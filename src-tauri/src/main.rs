@@ -1,32 +1,38 @@
-//! Headless entry point: `home-lab-monitor [--headless] [config flags]`.
-//!
-//! Wires four core modules — config, store, collector, server — into the
-//! running monitor: resolve configuration, open store, start poll loop on
-//! its own thread, bind dashboard, serve until process ends. `--headless`
-//! accepted but inert until desktop shell (ticket #18) makes GUI default;
-//! bare invocation already runs monitor, so parity harness drives this
-//! binary directly.
-//!
-//! Logging goes to stdout via [`home_lab_monitor::init_logging`]; fatal
-//! startup error returns `Err` so runtime prints it to stderr, exits
-//! non-zero (no `println!`/`exit` — crate's lint gate forbids them).
+//! Entry point: bare invocation starts the resident desktop shell
+//! (ticket #18); `--headless` runs the headless CLI (spec #13 story 19)
+//! for desktop-less machines. Both modes share one config loader and
+//! the core modules; the shell adds the owner/attach probe, window,
+//! tray, and single-instance handoff (`gui`).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+mod gui;
 
 use home_lab_monitor::{collector, config, server, store};
+use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Mode flags belong to entry point, not `parse_flags`; strip them
-    // before config boundary. `--headless` no-op until #18.
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--headless")
-        .collect();
-    let flags = config::parse_flags(&args)?;
+    // Mode flags belong to the entry point, not `parse_flags`; strip
+    // them before the config boundary.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let headless = args.iter().any(|a| a == "--headless");
+    let rest: Vec<String> = args.into_iter().filter(|a| a != "--headless").collect();
+    let flags = config::parse_flags(&rest)?;
 
     home_lab_monitor::init_logging().map_err(|e| -> Box<dyn std::error::Error> { e })?;
 
-    let resolution = config::load(&flags);
+    if headless {
+        run_headless(&flags)
+    } else {
+        gui::run(&flags)
+    }
+}
+
+/// Headless CLI: wire config, store, collector, and server into the
+/// running monitor — poll loop on its own thread, dashboard bound and
+/// served until the process ends. A bind failure stays a hard error;
+/// the owner/attach probe is the desktop shell's (see `gui`).
+fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
+    let resolution = config::load(flags);
     for warning in &resolution.warnings {
         tracing::warn!("{warning}");
     }

@@ -103,13 +103,15 @@ fn harvest_matches_python_baseline() {
     );
 }
 
-/// API half of parity (ticket #17): drive Rust `--headless` binary
-/// through Python capture harness against StubBasalt, then diff full
-/// bundle (api/ + db/ + schema) against committed Python baseline. The
-/// harness stands up stub, spawns monitor with
-/// `--basalt-url/--db/--port/--tick`, waits for readiness, records
-/// observable outputs; `diff` strips run-dependent fields (`now`, `ts`,
-/// `node`, byte counts), compares rest structurally.
+/// API half of parity (ticket #17): drive the Rust binary through the
+/// Python capture harness against StubBasalt, then diff the full bundle
+/// (api/ + db/ + schema) against the committed Python baseline. Since
+/// ticket #18 bare invocation is the desktop shell, so the harness
+/// passes `--headless` via `--monitor-arg`. The harness stands up the
+/// stub, spawns the monitor with `--basalt-url/--db/--port/--tick`,
+/// waits for readiness, and records observable outputs; `diff` strips
+/// run-dependent fields (`now`, `ts`, `node`, byte counts) and compares
+/// the rest structurally.
 ///
 /// Requires `uv sync` (harness and diff stdlib-only Python) and committed
 /// baseline. `XDG_CONFIG_HOME` isolated so system `config.toml` cannot
@@ -135,6 +137,7 @@ fn api_matches_python_baseline() {
             cand.to_str().expect("candidate utf8"),
             "--monitor",
             bin,
+            "--monitor-arg=--headless",
         ])
         .current_dir(&repo)
         .env("XDG_CONFIG_HOME", &config_home)

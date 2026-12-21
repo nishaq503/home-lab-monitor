@@ -106,3 +106,12 @@
   goes async, bridge with tokio-rusqlite or `spawn_blocking` rather than
   migrating drivers — the `Store` API and parity harness are
   driver-agnostic. Trigger: the Hub pull-loop concurrency decision.
+- **Re-shown window may not take focus** — the tray "Show" and the
+  single-instance handoff both call `show()` + `set_focus()`
+  (`gui::show_main`), but tao skips the focus request while the window
+  still reports hidden — the show request may not have been applied by
+  the event loop yet — so a re-shown window can appear without keyboard
+  focus (unverified: no hidden→shown observation on this machine).
+  Trigger: a user report that the re-shown window is not focused; the
+  fix is a focus retry after the map round-trip or compositor-side
+  activation.

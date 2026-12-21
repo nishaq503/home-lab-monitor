@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "home-lab-monitor",
+  "identifier": "com.najibishaq.home-lab-monitor",
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "targets": [],
+    "icon": [
+      "../packaging/icons/32x32.png",
+      "../packaging/icons/128x128.png",
+      "../packaging/icons/256x256.png",
+      "../packaging/icons/icon.ico",
+      "../packaging/icons/icon.icns"
+    ]
+  }
+}
