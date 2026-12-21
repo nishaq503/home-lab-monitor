@@ -1,21 +1,19 @@
-//! In-process HTTP server: the six-route JSON API and the frozen
-//! dashboard's static serving — a port of the Python-era `server.py`.
+//! In-process HTTP server: six-route JSON API + frozen dashboard static
+//! serving — port of Python-era `server.py`.
 //!
-//! The compatibility surface is frozen-and-additive (spec #13, ADR-0002):
-//! the six routes, the error contract (GET-side failures 500, POST-side
-//! failures 400, unknown `/api/*` 404), and the static-serving headers
-//! (`Cache-Control: no-store`, per-suffix content types). Two deliberate
-//! divergences from the Python era:
+//! Compatibility surface frozen-and-additive (spec #13, ADR-0002): six
+//! routes, error contract (GET-side failures 500, POST-side failures 400,
+//! unknown `/api/*` 404), static-serving headers (`Cache-Control: no-store`,
+//! per-suffix content types). Two deliberate divergences from Python era:
 //!
-//! - Error *message* text is the Rust error's `Display`, not the Python
-//!   exception name; the frozen contract is the status code plus the
-//!   `{"error": ...}` shape.
-//! - The dashboard is embedded at compile time ([`WEB_FILES`]), so the
-//!   traversal guard is structural: nothing is read from disk at runtime,
-//!   so no path can escape the asset set.
+//! - Error *message* text is Rust error's `Display`, not Python exception
+//!   name; frozen contract is status code plus `{"error": ...}` shape.
+//! - Dashboard embedded at compile time (`WEB_FILES`), so traversal guard
+//!   is structural: nothing read from disk at runtime, no path can escape
+//!   the asset set.
 //!
-//! Threading: tiny_http parallelizes connections and preserves per-connection
-//! request order; each request is handled on its own thread, the Python-era
+//! Threading: tiny_http parallelizes connections, preserves per-connection
+//! request order; each request handled on its own thread, Python-era
 //! ThreadingHTTPServer model.
 
 use std::sync::Arc;
@@ -26,48 +24,47 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpSe
 use crate::collector::Poller;
 use crate::store::{Store, now_secs};
 
-/// The Python era's `server_version`: every response identifies the monitor.
+/// Python era's `server_version`: every response identifies the monitor.
 const SERVER: &str = "home-lab-monitor/0.1";
 
-/// The frozen dashboard, embedded at compile time: headless and desktop
-/// serve the same bytes the Python era served from `home_lab_monitor/web/`.
-/// When the Python package retires (#24), the assets move into `src-tauri`
+/// Frozen dashboard, embedded at compile time: headless and desktop
+/// serve same bytes Python era served from `home_lab_monitor/web/`.
+/// When Python package retires (#24), assets move into `src-tauri`
 /// and only these includes change.
 const INDEX_HTML: &[u8] = include_bytes!("../../home_lab_monitor/web/index.html");
 const APP_JS: &[u8] = include_bytes!("../../home_lab_monitor/web/app.js");
 const STYLE_CSS: &[u8] = include_bytes!("../../home_lab_monitor/web/style.css");
 
-/// Served assets: request path (no leading slash) → bytes. The Python era
-/// resolved paths under `web/` on disk; this is the same file set.
+/// Served assets: request path (no leading slash) → bytes. Python era
+/// resolved paths under `web/` on disk; this is same file set.
 const WEB_FILES: &[(&str, &[u8])] = &[
     ("index.html", INDEX_HTML),
     ("app.js", APP_JS),
     ("style.css", STYLE_CSS),
 ];
 
-/// Why the server could not start or serve.
+/// Why server could not start or serve.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    /// The listen address could not be bound: the port is held (another
-    /// instance — the attach probe of #18 is the pre-check for that) or the
-    /// host does not resolve.
+    /// Listen address could not be bound: port held (another instance —
+    /// attach probe of #18 is pre-check for that) or host does not resolve.
     #[error("bind {host}:{port}: {source}")]
     Bind {
-        /// The configured host.
+        /// Configured host.
         host: String,
-        /// The configured port.
+        /// Configured port.
         port: u16,
-        /// The underlying bind failure.
+        /// Underlying bind failure.
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// The serve loop stopped on an I/O-level failure.
+    /// Serve loop stopped on an I/O-level failure.
     #[error(transparent)]
     Serve(#[from] std::io::Error),
 }
 
-/// The bound monitor server: six-route API + static dashboard on one
-/// listener, sharing the store and the poll loop with the entry point.
+/// Bound monitor server: six-route API + static dashboard on one
+/// listener, sharing store and poll loop with entry point.
 pub struct Server {
     http: HttpServer,
     store: Arc<Store>,
@@ -75,10 +72,10 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind the dashboard on `host:port`. A bind failure is a hard error —
-    /// an unparseable host or a held port fails loudly at startup instead
-    /// of degrading to the default (the config loader honors any non-empty
-    /// host; see docs/future-work.md).
+    /// Bind dashboard on `host:port`. A bind failure is a hard error —
+    /// unparseable host or held port fails loudly at startup instead of
+    /// degrading to default (config loader honors any non-empty host;
+    /// see docs/future-work.md).
     pub fn bind(
         host: &str,
         port: u16,
@@ -97,12 +94,12 @@ impl Server {
         })
     }
 
-    /// The bound address — the configured one, except after a port-0 bind.
+    /// Bound address — configured one, except after a port-0 bind.
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.http.server_addr().to_ip()
     }
 
-    /// Serve until the listen socket dies or the process ends. One handler
+    /// Serve until listen socket dies or process ends. One handler
     /// thread per request; tiny_http keeps per-connection ordering.
     pub fn serve(&self) -> Result<(), ServerError> {
         loop {
@@ -121,9 +118,9 @@ impl Server {
     }
 }
 
-/// Dispatch one request: GET/POST routes, 501 for anything else (the
-/// Python-era handler answered unsupported methods with an HTML 501; the
-/// frozen contract covers only the routes, so an empty 501 stands in).
+/// Dispatch one request: GET/POST routes, 501 for anything else (Python-era
+/// handler answered unsupported methods with HTML 501; frozen contract
+/// covers only routes, so empty 501 stands in).
 fn handle_request(mut request: Request, store: &Store, poller: &Poller) {
     let url = request.url().to_owned();
     let (path, query) = match url.split_once('?') {
@@ -133,8 +130,8 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller) {
     let response = match *request.method() {
         Method::Get => route_get(path, query, store, poller),
         Method::Post => {
-            // The Python-era do_POST reads the body before dispatching:
-            // a malformed body is a 400 even on an unknown route.
+            // Python-era do_POST reads body before dispatching:
+            // malformed body is 400 even on unknown route.
             let mut body = Vec::new();
             let _ = request.as_reader().read_to_end(&mut body);
             route_post(&body, path, store)
@@ -145,11 +142,10 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller) {
     let _ = request.respond(response);
 }
 
-/// GET dispatch: the static asset set and the `/api/*` routes. The Python
-/// era resolved `lstrip("/")`-ed paths under `web/` on disk behind a
-/// traversal guard; here the asset map is embedded, so the guard is
-/// structural — a name must match an embedded file exactly, nothing is read
-/// from disk.
+/// GET dispatch: static asset set + `/api/*` routes. Python era resolved
+/// `lstrip("/")`-ed paths under `web/` on disk behind traversal guard; here
+/// asset map is embedded, so guard is structural — name must match embedded
+/// file exactly, nothing read from disk.
 fn route_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) -> ResponseBox {
     if path.starts_with("/api/") {
         return api_get(path, query, store, poller);
@@ -165,10 +161,10 @@ fn route_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) ->
     not_found()
 }
 
-/// The `/api/*` GET routes. Each branch yields a `Result<Value, String>`;
-/// `Ok` becomes a 200 JSON body, `Err` the frozen 500 error shape. An
-/// unknown `/api/*` path is 404, never 500 — matching Python's dispatch,
-/// where the 404 `else` sits outside the `try` that maps exceptions to 500.
+/// `/api/*` GET routes. Each branch yields `Result<Value, String>`;
+/// `Ok` becomes 200 JSON body, `Err` frozen 500 error shape. Unknown
+/// `/api/*` path is 404, never 500 — matching Python's dispatch, where
+/// 404 `else` sits outside `try` that maps exceptions to 500.
 fn api_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) -> ResponseBox {
     match path {
         "/api/snapshot" => finish(snapshot_value(store, poller)),
@@ -179,7 +175,7 @@ fn api_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) -> R
     }
 }
 
-/// Map a route's result to a 200 JSON body or a 500 error body.
+/// Map route's result to 200 JSON body or 500 error body.
 fn finish(result: Result<Value, String>) -> ResponseBox {
     match result {
         Ok(value) => json_response(&value, 200),
@@ -224,9 +220,9 @@ fn db_value(store: &Store) -> Result<Value, String> {
     to_value(store.db_info().map_err(|e| e.to_string())?)
 }
 
-/// The first value of `key` in a query string, parse_qs-style: `&`-separated
+/// First value of `key` in query string, parse_qs-style: `&`-separated
 /// `k=v` pairs, blank values dropped, first occurrence wins. No
-/// percent-decoding — both API params are numeric.
+/// percent-decoding — both API params numeric.
 fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     let query = query?;
     query
@@ -237,13 +233,13 @@ fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// Serialize to a `Value`, mapping the (unreachable here) failure to the
-/// frozen 500 error text rather than panicking inside `json!`.
+/// Serialize to `Value`, mapping (unreachable here) failure to frozen
+/// 500 error text rather than panicking inside `json!`.
 fn to_value<T: serde::Serialize>(value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
-/// A JSON body at `status` with the API content type.
+/// JSON body at `status` with API content type.
 fn json_response(value: &Value, status: u16) -> ResponseBox {
     let resp = Response::from_string(value.to_string())
         .with_status_code(StatusCode(status))
@@ -251,11 +247,11 @@ fn json_response(value: &Value, status: u16) -> ResponseBox {
     header(resp, "Content-Type", "application/json; charset=utf-8")
 }
 
-/// POST dispatch: the two prune routes. The body is parsed before routing —
-/// matching Python's `do_POST`, where `json.loads` and `float(body["before"])`
-/// run inside the `try`, so a malformed body is a 400 even on an unknown
-/// route. Store errors map to 400 here too (Python's `do_POST` maps every
-/// exception to 400, unlike GET's 500).
+/// POST dispatch: two prune routes. Body parsed before routing — matching
+/// Python's `do_POST`, where `json.loads` and `float(body["before"])` run
+/// inside `try`, so malformed body is 400 even on unknown route. Store
+/// errors map to 400 here too (Python's `do_POST` maps every exception to
+/// 400, unlike GET's 500).
 fn route_post(body: &[u8], path: &str, store: &Store) -> ResponseBox {
     let before: f64 = match serde_json::from_slice::<PruneBody>(body) {
         Ok(PruneBody { before }) => before,
@@ -278,16 +274,16 @@ fn route_post(body: &[u8], path: &str, store: &Store) -> ResponseBox {
     }
 }
 
-/// The POST body of both prune routes. The Python era read only
-/// `body["before"]` and ignored extra keys; `float()` also accepted a
-/// numeric string, but neither the dashboard nor the parity harness sends
-/// one, so a JSON number is all this accepts.
+/// POST body of both prune routes. Python era read only `body["before"]`
+/// and ignored extra keys; `float()` also accepted numeric string, but
+/// neither dashboard nor parity harness sends one, so JSON number is all
+/// this accepts.
 #[derive(serde::Deserialize)]
 struct PruneBody {
     before: f64,
 }
 
-/// The Python-era suffix → content-type table; unmapped suffixes are
+/// Python-era suffix → content-type table; unmapped suffixes are
 /// octet-stream.
 fn content_type(path: &str) -> &'static str {
     match std::path::Path::new(path)
@@ -305,15 +301,15 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// A static file: content type by suffix, `Cache-Control: no-store` (the
-/// dashboard must never serve stale bytes after an update).
+/// Static file: content type by suffix, `Cache-Control: no-store` (dashboard
+/// must never serve stale bytes after update).
 fn file_response(bytes: &'static [u8], ctype: &'static str) -> ResponseBox {
     let resp = Response::from_data(bytes.to_vec()).boxed();
     let resp = header(resp, "Content-Type", ctype);
     header(resp, "Cache-Control", "no-store")
 }
 
-/// The frozen error shape: `{"error": <message>}`.
+/// Frozen error shape: `{"error": <message>}`.
 fn error_response(message: &str, status: u16) -> ResponseBox {
     let body = json!({"error": message}).to_string();
     let resp = Response::from_string(body)
@@ -326,8 +322,8 @@ fn not_found() -> ResponseBox {
     error_response("not found", 404)
 }
 
-/// Adds a static ASCII header. tiny_http rejects non-ASCII fields/values,
-/// which cannot happen here — the impossible Err is logged, never panicked.
+/// Adds static ASCII header. tiny_http rejects non-ASCII fields/values,
+/// which cannot happen here — impossible Err logged, never panicked.
 fn header(resp: ResponseBox, name: &'static str, value: &'static str) -> ResponseBox {
     if let Ok(h) = Header::from_bytes(name, value) {
         return resp.with_header(h);
@@ -343,8 +339,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    /// A bound server on a random port with its fixtures; the serve loop
-    /// runs on a detached thread that ends with the test process.
+    /// Bound server on random port with its fixtures; serve loop runs on
+    /// detached thread that ends with test process.
     struct Fixture {
         port: u16,
         store: Arc<Store>,
@@ -372,9 +368,9 @@ mod tests {
         }
     }
 
-    /// One raw HTTP/1.1 exchange on a fresh connection (`Connection:
-    /// close`, so the response is the last thing on the wire); returns
-    /// (status, lowercased headers, body).
+    /// One raw HTTP/1.1 exchange on fresh connection (`Connection: close`,
+    /// so response is last thing on wire); returns (status, lowercased
+    /// headers, body).
     fn exchange(port: u16, raw: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.write_all(raw.as_bytes()).expect("write");
@@ -406,7 +402,7 @@ mod tests {
         )
     }
 
-    /// One POST exchange with a JSON body (the prune routes).
+    /// One POST exchange with JSON body (prune routes).
     fn post(port: u16, path: &str, body: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
         exchange(
             port,
@@ -435,7 +431,7 @@ mod tests {
         );
         assert_eq!(header_of(&headers, "cache-control"), Some("no-store"));
         assert_eq!(header_of(&headers, "server"), Some("home-lab-monitor/0.1"));
-        // The served bytes are the on-disk frozen asset, verbatim.
+        // Served bytes are on-disk frozen asset, verbatim.
         let on_disk = std::fs::read("../home_lab_monitor/web/index.html").expect("asset");
         assert_eq!(body, on_disk);
     }
@@ -518,7 +514,7 @@ mod tests {
     #[test]
     fn snapshot_route_reports_liveness_tick_and_db() {
         let f = fixture();
-        // Empty store: tick is null; the never-run poller is down.
+        // Empty store: tick is null; never-run poller is down.
         let (status, _, body) = get(f.port, "/api/snapshot");
         assert_eq!(status, 200);
         let v: Value = serde_json::from_slice(&body).expect("json");
@@ -546,14 +542,14 @@ mod tests {
         assert_eq!(v["window_s"], json!(3600.0));
         assert_eq!(v["bucket_s"], json!(6.0));
         assert!(v["points"].as_array().is_some_and(|p| !p.is_empty()));
-        // The default window is 3600; window=0 means "everything".
+        // Default window is 3600; window=0 means "everything".
         let (_, _, body) = get(f.port, "/api/history");
         let v: Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(v["window_s"], json!(3600.0));
         let (_, _, body) = get(f.port, "/api/history?window=0");
         let v: Value = serde_json::from_slice(&body).expect("json");
         assert!(v["points"].as_array().is_some_and(|p| !p.is_empty()));
-        // A non-numeric window is a 500 with the frozen error shape.
+        // Non-numeric window is 500 with frozen error shape.
         let (status, _, body) = get(f.port, "/api/history?window=abc");
         assert_eq!(status, 500);
         assert!(serde_json::from_slice::<Value>(&body).expect("json")["error"].is_string());
@@ -654,7 +650,7 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(v["deleted_ticks"], json!(1)); // only the ts=1 tick
         assert_eq!(v["deleted_turns"], json!(0));
-        // The recent tick survives the prune.
+        // Recent tick survives prune.
         let after = f.store.latest_tick().expect("latest tick");
         assert_eq!(after.expect("a tick remains").ts, base);
     }
@@ -662,8 +658,8 @@ mod tests {
     #[test]
     fn malformed_post_body_is_400_even_on_unknown_route() {
         let f = fixture();
-        // Malformed JSON on an unknown route is still 400: the body is
-        // parsed before dispatch, exactly as Python's do_POST does.
+        // Malformed JSON on unknown route still 400: body parsed before
+        // dispatch, exactly as Python's do_POST does.
         let (status, _, body) = post(f.port, "/api/nope", "not json");
         assert_eq!(status, 400);
         assert!(serde_json::from_slice::<Value>(&body).expect("json")["error"].is_string());

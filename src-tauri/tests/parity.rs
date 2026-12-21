@@ -1,10 +1,9 @@
 //! Parity harness integration test (ticket #16, acceptance criterion 5).
 //!
-//! Harvests one pass from the Python-era stub Basalt through the registered
-//! engine collector, persists it via the Rust store, dumps the same `db/`
-//! files `tests/parity/capture.py` writes, and diffs them against the
-//! committed baseline with `--db-only` (the HTTP-API half arrives with
-//! ticket #17).
+//! Harvests one pass from Python-era stub Basalt through registered
+//! engine collector, persists it via Rust store, dumps same `db/` files
+//! `tests/parity/capture.py` writes, diffs against committed baseline
+//! with `--db-only` (HTTP-API half arrives with ticket #17).
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -12,8 +11,7 @@ use std::process::{Child, Command, Stdio};
 
 use home_lab_monitor::{collector, store};
 
-/// Guards the stub server: killed and reaped when the test ends, even on
-/// panic.
+/// Guards stub server: killed and reaped when test ends, even on panic.
 struct StubGuard(Child);
 
 impl Drop for StubGuard {
@@ -30,10 +28,10 @@ fn harvest_matches_python_baseline() {
         .expect("repo root")
         .to_path_buf();
 
-    // 1. Stand up the Python-era stub Basalt; it prints the bound URL first.
-    // Direct venv python: `uv run` would wrap it, and killing the wrapper
-    // orphans the server, which holds the test's stderr pipe and stalls
-    // cargo. Requires `uv sync` first; stub and diff use stdlib only.
+    // 1. Stand up Python-era stub Basalt; it prints bound URL first.
+    // Direct venv python: `uv run` would wrap it; killing wrapper
+    // orphans server, which holds test's stderr pipe, stalls cargo.
+    // Requires `uv sync` first; stub and diff use stdlib only.
     let child = Command::new(repo.join(".venv/bin/python"))
         .args(["-m", "tests.parity", "stub"])
         .current_dir(&repo)
@@ -52,12 +50,12 @@ fn harvest_matches_python_baseline() {
         "unexpected stub url: {url}"
     );
 
-    // 2. Harvest one pass from the stub through the runtime registry.
+    // 2. Harvest one pass from stub through runtime registry.
     let engine = collector::create("basalt", &url, 3.0).expect("create collector");
     let harvest = engine.harvest().expect("harvest");
     assert!(!harvest.turns.is_empty(), "stub served no turns");
 
-    // 3. Persist through the Rust store.
+    // 3. Persist through Rust store.
     let tmp = tempfile::tempdir().expect("tempdir");
     let db = tmp.path().join("monitor.db");
     let st = store::Store::open(&db, "parity-node").expect("open store");
@@ -65,7 +63,7 @@ fn harvest_matches_python_baseline() {
     st.upsert_turns(&harvest.turns).expect("upsert turns");
     drop(st);
 
-    // 4. Dump the same db/ files capture.py writes.
+    // 4. Dump same db/ files capture.py writes.
     let cand = tmp.path().join("candidate");
     let cand_db = cand.join("db");
     std::fs::create_dir_all(&cand_db).expect("candidate db dir");
@@ -83,7 +81,7 @@ fn harvest_matches_python_baseline() {
     .expect("turns dump");
     dump_schema(&db, &cand_db.join("schema.json")).expect("schema dump");
 
-    // 5. Diff against the committed baseline; --db-only skips the API half.
+    // 5. Diff against committed baseline; --db-only skips API half.
     let baseline = repo.join("tests/parity/baseline");
     let out = Command::new(repo.join(".venv/bin/python"))
         .args([
@@ -105,17 +103,17 @@ fn harvest_matches_python_baseline() {
     );
 }
 
-/// The API half of parity (ticket #17): drive the Rust `--headless` binary
-/// through the Python capture harness against StubBasalt, then diff the full
-/// bundle (api/ + db/ + schema) against the committed Python baseline. The
-/// harness stands up the stub, spawns the monitor with
-/// `--basalt-url/--db/--port/--tick`, waits for readiness, and records the
-/// observable outputs; `diff` strips the run-dependent fields (`now`, `ts`,
-/// `node`, byte counts) and compares the rest structurally.
+/// API half of parity (ticket #17): drive Rust `--headless` binary
+/// through Python capture harness against StubBasalt, then diff full
+/// bundle (api/ + db/ + schema) against committed Python baseline. The
+/// harness stands up stub, spawns monitor with
+/// `--basalt-url/--db/--port/--tick`, waits for readiness, records
+/// observable outputs; `diff` strips run-dependent fields (`now`, `ts`,
+/// `node`, byte counts), compares rest structurally.
 ///
-/// Requires `uv sync` (harness and diff are stdlib-only Python) and the
-/// committed baseline. `XDG_CONFIG_HOME` is isolated so a system
-/// `config.toml` cannot leak into the run.
+/// Requires `uv sync` (harness and diff stdlib-only Python) and committed
+/// baseline. `XDG_CONFIG_HOME` isolated so system `config.toml` cannot
+/// leak into run.
 #[test]
 fn api_matches_python_baseline() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -163,8 +161,8 @@ fn api_matches_python_baseline() {
     assert!(diff.success(), "parity diff RED (see output above)");
 }
 
-/// Dumps query rows as a list of column→value dicts, mirroring the
-/// `capture.py` shape (diff re-parses the JSON, so layout is irrelevant).
+/// Dumps query rows as list of column→value dicts, mirroring
+/// `capture.py` shape (diff re-parses JSON, so layout irrelevant).
 fn dump_rows(db: &Path, out: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
     let conn = rusqlite::Connection::open(db)?;
     let mut stmt = conn.prepare(sql)?;
@@ -183,7 +181,7 @@ fn dump_rows(db: &Path, out: &Path, sql: &str) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// Dumps the schema in `capture.py` shape: per-table column rows plus the
+/// Dumps schema in `capture.py` shape: per-table column rows plus
 /// index SQL from sqlite_master.
 fn dump_schema(db: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let conn = rusqlite::Connection::open(db)?;
@@ -234,7 +232,7 @@ fn dump_schema(db: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// SQLite value → JSON value, matching what `sqlite3.Row` + `json.dumps`
-/// produced in the Python era (the schema has no blob columns).
+/// produced in Python era (schema has no blob columns).
 fn json_value(v: rusqlite::types::Value) -> serde_json::Value {
     match v {
         rusqlite::types::Value::Null => serde_json::Value::Null,

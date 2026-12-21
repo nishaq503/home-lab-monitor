@@ -1,14 +1,13 @@
 //! SQLite store: one-second gauge **Ticks** and per-request **Turn** rows,
-//! node-scoped per the ADR-0002 reservations.
+//! node-scoped per ADR-0002 reservations.
 //!
-//! The DDL matches the Python era verbatim for every shared column; the
-//! reserved additions are the `node TEXT NOT NULL` column, composite
-//! `(node, ts)` / `(node, id)` primary keys with `ON CONFLICT` upserts, the
-//! small `meta` table (Node-name stamp), and migration state in
-//! `PRAGMA user_version`. A legacy Python-era `monitor.db` undergoes a
-//! one-time, data-preserving rebuild on first open; the Node name is
-//! stamped exactly once — the caller-supplied name seeds only DBs that lack
-//! one, identity is thereafter read from the DB.
+//! DDL matches Python era verbatim for every shared column; reserved
+//! additions are `node TEXT NOT NULL` column, composite `(node, ts)` /
+//! `(node, id)` primary keys with `ON CONFLICT` upserts, small `meta` table
+//! (Node-name stamp), migration state in `PRAGMA user_version`. Legacy
+//! Python-era `monitor.db` undergoes one-time data-preserving rebuild on
+//! first open; Node name stamped exactly once — caller-supplied name seeds
+//! only DBs lacking one, identity thereafter read from DB.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -16,14 +15,13 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::Connection;
 use serde::Serialize;
 
-/// Migration state version stored in `PRAGMA user_version`; the Rust core
-/// bumps a legacy DB to this after its one-time rebuild.
+/// Migration state version stored in `PRAGMA user_version`; Rust core
+/// bumps legacy DB to this after one-time rebuild.
 const MIGRATION_VERSION: i64 = 1;
 
-/// Tick data columns in schema order with their SQLite type. `ts REAL`
-/// heads the table; `model_state` is the only TEXT gauge and the ten REAL
-/// entries are the only non-integer numerics — everything else is INTEGER,
-/// exactly as the Python-era DDL declared them.
+/// Tick data columns in schema order with SQLite type. `ts REAL` heads
+/// table; `model_state` only TEXT gauge, ten REAL entries only non-integer
+/// numerics — everything else INTEGER, exactly as Python-era DDL declared.
 const TICK_COLUMNS: [(&str, &str); 52] = [
     ("prefill_tok_s", "REAL"),
     ("decode_tok_s", "REAL"),
@@ -79,8 +77,8 @@ const TICK_COLUMNS: [(&str, &str); 52] = [
     ("in_flight", "INTEGER"),
 ];
 
-/// Turn data columns in schema order with their SQLite type. `id` (Basalt's
-/// request id) is the second column after `node` and part of the PK.
+/// Turn data columns in schema order with SQLite type. `id` (Basalt's
+/// request id) second column after `node`, part of PK.
 const TURN_COLUMNS: [(&str, &str); 23] = [
     ("id", "TEXT"),
     ("started_at", "REAL"),
@@ -107,7 +105,7 @@ const TURN_COLUMNS: [(&str, &str); 23] = [
     ("draft_n_accepted", "INTEGER"),
 ];
 
-/// The 26 columns `/api/history` returns per bucket, in payload order.
+/// 26 columns `/api/history` returns per bucket, in payload order.
 const HISTORY_COLUMNS: [&str; 26] = [
     "prefill_tok_s",
     "decode_tok_s",
@@ -137,36 +135,36 @@ const HISTORY_COLUMNS: [&str; 26] = [
     "draft_acc_pct",
 ];
 
-/// Explicit index from the Python-era DDL; the stored SQL text is part of
-/// the parity contract.
+/// Explicit index from Python-era DDL; stored SQL text part of parity
+/// contract.
 const INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_turns_started ON turns (started_at);";
 
-/// Reserved meta table: the once-stamped Node name lives here (whitelisted
-/// in parity diffs by ADR-0002).
+/// Reserved meta table: once-stamped Node name lives here (whitelisted in
+/// parity diffs by ADR-0002).
 const META_SQL: &str =
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
-/// `node_name` key in the meta table.
+/// `node_name` key in meta table.
 const NODE_KEY: &str = "node_name";
 
-/// Store failures: SQLite, filesystem, or a poisoned internal lock.
+/// Store failures: SQLite, filesystem, or poisoned internal lock.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// A SQLite failure.
+    /// SQLite failure.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    /// A filesystem failure (directory creation).
+    /// Filesystem failure (directory creation).
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    /// The store's connection mutex was poisoned by a failed writer.
+    /// Store's connection mutex poisoned by failed writer.
     #[error("store lock poisoned")]
     Poisoned,
 }
 
-/// One persisted gauge sample: `ts` (unix seconds) plus the 52 Basalt-shaped
-/// columns. Fields mirror the `ticks` DDL one-to-one; numeric fields are
-/// `f64` and SQLite column affinity normalizes them to INTEGER/REAL exactly
-/// as the Python era did. `None` is SQL NULL.
+/// One persisted gauge sample: `ts` (unix seconds) plus 52 Basalt-shaped
+/// columns. Fields mirror `ticks` DDL one-to-one; numeric fields `f64`,
+/// SQLite column affinity normalizes to INTEGER/REAL exactly as Python era
+/// did. `None` is SQL NULL.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Tick {
     /// Harvest time, unix seconds.
@@ -278,9 +276,8 @@ pub struct Tick {
     pub in_flight: Option<f64>,
 }
 
-/// One persisted Basalt request record: a `turns` row minus `node` (the
-/// store stamps that). Mirrors the `/api/monitor` turn fields; `None` is
-/// SQL NULL.
+/// One persisted Basalt request record: `turns` row minus `node` (store
+/// stamps that). Mirrors `/api/monitor` turn fields; `None` is SQL NULL.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Turn {
     /// Basalt request id; the upsert key. Empty ids are filtered out.
@@ -331,9 +328,9 @@ pub struct Turn {
     pub draft_n_accepted: Option<i64>,
 }
 
-/// The `/api/history` payload: the window the points span (the `window_s`
-/// parameter echoed for empty stores), the bucket width in seconds, and
-/// the bucketed points, oldest first.
+/// `/api/history` payload: window points span (`window_s` parameter echoed
+/// for empty stores), bucket width in seconds, bucketed points, oldest
+/// first.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct History {
     /// Window in seconds; `None` echoes the caller's parameter when empty.
@@ -344,8 +341,8 @@ pub struct History {
     pub points: Vec<HistoryPoint>,
 }
 
-/// One history bucket: bucket start `t` plus the per-column averages,
-/// rounded to 3 decimals; `None` where the bucket had no samples.
+/// One history bucket: bucket start `t` plus per-column averages, rounded
+/// to 3 decimals; `None` where bucket had no samples.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HistoryPoint {
     /// Bucket start, unix seconds.
@@ -404,7 +401,7 @@ pub struct HistoryPoint {
     pub draft_acc_pct: Option<f64>,
 }
 
-/// The `/api/db` payload: database size on disk and row counts/spans.
+/// `/api/db` payload: database size on disk and row counts/spans.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DbInfo {
     /// Size of the DB file plus its `-wal`/`-shm` siblings, in bytes.
@@ -419,7 +416,7 @@ pub struct DbInfo {
     pub newest_ts: Option<f64>,
 }
 
-/// What a prune would remove, plus an approximate reclaim estimate.
+/// What prune would remove, plus approximate reclaim estimate.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PruneEstimate {
     /// The cutoff: rows older than this are removed.
@@ -437,7 +434,7 @@ pub struct PruneEstimate {
     pub est_bytes_reclaimed: i64,
 }
 
-/// The result of a prune: rows deleted and the size change.
+/// Result of prune: rows deleted and size change.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PruneResult {
     /// Ticks deleted.
@@ -450,10 +447,9 @@ pub struct PruneResult {
     pub bytes_after: u64,
 }
 
-/// Node-scoped SQLite store. One connection behind a mutex serves writes
-/// and reads (WAL mode keeps them concurrent, as in the Python era); the
-/// Node name is read from the `meta` table at open and stamped on every
-/// row.
+/// Node-scoped SQLite store. One connection behind mutex serves writes and
+/// reads (WAL mode keeps them concurrent, as in Python era); Node name read
+/// from `meta` table at open, stamped on every row.
 pub struct Store {
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -461,9 +457,9 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (creating if needed) the DB at `path`. `node_name` seeds the
-    /// meta table only when the DB lacks a Node name; the stamped identity
-    /// is read from the DB on every later open.
+    /// Open (creating if needed) DB at `path`. `node_name` seeds meta table
+    /// only when DB lacks Node name; stamped identity read from DB on every
+    /// later open.
     pub fn open(path: &Path, node_name: &str) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -495,12 +491,12 @@ impl Store {
         })
     }
 
-    /// The Node name this store's rows carry (stamped once, read from the DB).
+    /// Node name this store's rows carry (stamped once, read from DB).
     pub fn node_name(&self) -> &str {
         &self.node
     }
 
-    /// Persist one Tick; re-recording the same `ts` replaces the row
+    /// Persist one Tick; re-recording same `ts` replaces row
     /// (`ON CONFLICT(node, ts)`), as `INSERT OR REPLACE` did in Python.
     pub fn record_tick(&self, tick: &Tick) -> Result<(), StoreError> {
         let conn = self.lock()?;
@@ -511,7 +507,7 @@ impl Store {
         Ok(())
     }
 
-    /// The newest Tick for this store's Node, if any.
+    /// Newest Tick for this store's Node, if any.
     pub fn latest_tick(&self) -> Result<Option<Tick>, StoreError> {
         let conn = self.lock()?;
         let cols = TICK_COLUMNS
@@ -529,9 +525,8 @@ impl Store {
         }
     }
 
-    /// Persist turns; blank ids are dropped (the Python-era truthiness
-    /// filter) and an id already stored for this Node is replaced in place
-    /// (`ON CONFLICT(node, id)`).
+    /// Persist turns; blank ids dropped (Python-era truthiness filter), id
+    /// already stored for this Node replaced in place (`ON CONFLICT(node, id)`).
     pub fn upsert_turns(&self, turns: &[Turn]) -> Result<(), StoreError> {
         let rows: Vec<&Turn> = turns.iter().filter(|t| !t.id.is_empty()).collect();
         if rows.is_empty() {
@@ -548,8 +543,8 @@ impl Store {
         Ok(())
     }
 
-    /// The newest turns for this store's Node, newest `started_at` first,
-    /// capped at `limit` (the Python-era default is 100).
+    /// Newest turns for this store's Node, newest `started_at` first, capped
+    /// at `limit` (Python-era default 100).
     pub fn turns(&self, limit: i64) -> Result<Vec<Turn>, StoreError> {
         let conn = self.lock()?;
         let cols = TURN_COLUMNS
@@ -568,7 +563,7 @@ impl Store {
 
     /// Bucketed tick history: newest `window_s` seconds (None/0 =
     /// everything), averaged into at most `max_points` buckets of at least
-    /// one second, values rounded to 3 decimals — the Python-era
+    /// one second, values rounded to 3 decimals — Python-era
     /// `/api/history` payload shape.
     pub fn history(&self, window_s: Option<f64>, max_points: u32) -> Result<History, StoreError> {
         let now = now_secs();
@@ -605,8 +600,8 @@ impl Store {
         })
     }
 
-    /// The `/api/db` payload: on-disk size (including the WAL siblings)
-    /// and row counts with oldest/newest spans.
+    /// `/api/db` payload: on-disk size (including WAL siblings) and row
+    /// counts with oldest/newest spans.
     pub fn db_info(&self) -> Result<DbInfo, StoreError> {
         let conn = self.lock()?;
         let size = db_bytes(&self.path);
@@ -629,9 +624,9 @@ impl Store {
         })
     }
 
-    /// Rows older than `before` plus an approximate reclaim estimate: the
-    /// current file size spread evenly over all rows — good enough to
-    /// decide whether to prune, and clearly an estimate.
+    /// Rows older than `before` plus approximate reclaim estimate: current
+    /// file size spread evenly over all rows — good enough to decide
+    /// whether to prune, and clearly an estimate.
     pub fn prune_estimate(&self, before: f64) -> Result<PruneEstimate, StoreError> {
         let conn = self.lock()?;
         let ticks_n: i64 = conn.query_row(
@@ -653,7 +648,7 @@ impl Store {
         let size = db_bytes(&self.path);
         let est = if total > 0 {
             // i128 keeps Python's exact int(size * (ticks + turns) / total);
-            // the try_from only fails in the unreachable >i64-estimate range.
+            // try_from only fails in unreachable >i64-estimate range.
             let scaled = i128::from(size) * i128::from(ticks_n + turns_n);
             i64::try_from(scaled / i128::from(total)).unwrap_or(0)
         } else {
@@ -669,8 +664,8 @@ impl Store {
         })
     }
 
-    /// Delete everything older than `before` and VACUUM to reclaim the
-    /// space — the Python-era prune.
+    /// Delete everything older than `before` and VACUUM to reclaim space
+    /// — Python-era prune.
     pub fn prune(&self, before: f64) -> Result<PruneResult, StoreError> {
         let bytes_before = db_bytes(&self.path);
         let conn = self.lock()?;
@@ -696,7 +691,7 @@ impl Store {
     }
 }
 
-/// The full fresh-DB schema: both tables, the Python-era index, and meta.
+/// Full fresh-DB schema: both tables, Python-era index, and meta.
 fn fresh_schema() -> String {
     format!(
         "{}{}{}{}",
@@ -731,8 +726,8 @@ fn column_defs(cols: &[(&str, &str)]) -> String {
     out
 }
 
-/// The ticks upsert: `ON CONFLICT(node, ts)` replaces the row in place —
-/// the Python-era `INSERT OR REPLACE` semantics, expressed per ADR-0002.
+/// Ticks upsert: `ON CONFLICT(node, ts)` replaces row in place — Python-era
+/// `INSERT OR REPLACE` semantics, expressed per ADR-0002.
 fn tick_upsert_sql() -> String {
     let mut cols = vec!["node", "ts"];
     cols.extend(TICK_COLUMNS.iter().map(|(c, _)| *c));
@@ -750,7 +745,7 @@ fn tick_upsert_sql() -> String {
     )
 }
 
-/// Bind values for the ticks upsert, in column order.
+/// Bind values for ticks upsert, in column order.
 fn tick_values<'a>(node: &'a dyn rusqlite::ToSql, tick: &'a Tick) -> Vec<&'a dyn rusqlite::ToSql> {
     vec![
         node,
@@ -810,8 +805,8 @@ fn tick_values<'a>(node: &'a dyn rusqlite::ToSql, tick: &'a Tick) -> Vec<&'a dyn
     ]
 }
 
-/// Map a `SELECT ts, <TICK_COLUMNS>` row to a `Tick`; INTEGER-affinity
-/// columns coerce to `f64` as rusqlite does natively.
+/// Map `SELECT ts, <TICK_COLUMNS>` row to `Tick`; INTEGER-affinity columns
+/// coerce to `f64` as rusqlite does natively.
 fn row_to_tick(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tick> {
     Ok(Tick {
         ts: row.get(0)?,
@@ -870,8 +865,8 @@ fn row_to_tick(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tick> {
     })
 }
 
-/// The turns upsert: `ON CONFLICT(node, id)` replaces the row in place —
-/// the Python-era `INSERT OR REPLACE` semantics, expressed per ADR-0002.
+/// Turns upsert: `ON CONFLICT(node, id)` replaces row in place — Python-era
+/// `INSERT OR REPLACE` semantics, expressed per ADR-0002.
 fn turn_upsert_sql() -> String {
     let mut cols = vec!["node"];
     cols.extend(TURN_COLUMNS.iter().map(|(c, _)| *c));
@@ -889,7 +884,7 @@ fn turn_upsert_sql() -> String {
     )
 }
 
-/// Bind values for the turns upsert, in column order.
+/// Bind values for turns upsert, in column order.
 fn turn_values<'a>(node: &'a dyn rusqlite::ToSql, turn: &'a Turn) -> Vec<&'a dyn rusqlite::ToSql> {
     vec![
         node,
@@ -919,7 +914,7 @@ fn turn_values<'a>(node: &'a dyn rusqlite::ToSql, turn: &'a Turn) -> Vec<&'a dyn
     ]
 }
 
-/// Map a `SELECT <TURN_COLUMNS>` row to a `Turn`.
+/// Map `SELECT <TURN_COLUMNS>` row to `Turn`.
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     Ok(Turn {
         id: row.get(0)?,
@@ -948,7 +943,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     })
 }
 
-/// The bucketed history query, Python-era shape plus the Node filter.
+/// Bucketed history query, Python-era shape plus Node filter.
 fn history_sql() -> String {
     let aggs = HISTORY_COLUMNS
         .iter()
@@ -961,12 +956,12 @@ fn history_sql() -> String {
     )
 }
 
-/// One AVG column of a history bucket, rounded to 3 decimals.
+/// One AVG column of history bucket, rounded to 3 decimals.
 fn avg3(row: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<f64>> {
     row.get::<_, Option<f64>>(i).map(|v| v.map(round3))
 }
 
-/// Map a history row to a `HistoryPoint`.
+/// Map history row to `HistoryPoint`.
 fn row_to_point(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryPoint> {
     Ok(HistoryPoint {
         t: row.get(0)?,
@@ -999,7 +994,7 @@ fn row_to_point(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryPoint> {
     })
 }
 
-/// Unix seconds from the system clock.
+/// Unix seconds from system clock.
 pub(crate) fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1008,16 +1003,16 @@ pub(crate) fn now_secs() -> f64 {
 
 /// Round to 3 decimals like Python's `round(v, 3)`.
 ///
-/// Formatting rounds the exact double value; scaling by 1000 first
+/// Formatting rounds exact double value; scaling by 1000 first
 /// double-rounds (measured: 15.1664999999999992 × 1000 lands exactly on
-/// the tie and rounds up to 15.167 instead of 15.166).
+/// tie, rounds up to 15.167 instead of 15.166).
 pub(crate) fn round3(v: f64) -> f64 {
     format!("{v:.3}").parse().unwrap_or(v)
 }
 
-/// Size of the DB file plus its WAL/SHM siblings: in WAL mode most data
-/// lives in `-wal` until a checkpoint, so reporting only the main file
-/// would understate the database the user is pruning.
+/// Size of DB file plus WAL/SHM siblings: in WAL mode most data lives in
+/// `-wal` until checkpoint, so reporting only main file would understate
+/// database being pruned.
 fn db_bytes(path: &Path) -> u64 {
     ["", "-wal", "-shm"]
         .iter()
@@ -1049,8 +1044,8 @@ fn stored_node_name(conn: &Connection) -> Result<Option<String>, StoreError> {
     }
 }
 
-/// True when the DB carries Python-era tables: a `ticks` table without the
-/// reserved `node` column.
+/// True when DB carries Python-era tables: `ticks` table without reserved
+/// `node` column.
 fn is_legacy(conn: &Connection) -> Result<bool, StoreError> {
     let has_ticks: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='ticks'",
@@ -1069,9 +1064,9 @@ fn is_legacy(conn: &Connection) -> Result<bool, StoreError> {
 }
 
 /// One-time data-preserving rebuild of legacy Python-era tables: rename
-/// aside, recreate with the `node` column and composite PKs (the fresh
-/// schema), copy every row under the flag's Node name, drop the originals.
-/// Atomic: a failure mid-way rolls the whole migration back.
+/// aside, recreate with `node` column + composite PKs (fresh schema), copy
+/// every row under flag's Node name, drop originals. Atomic: failure
+/// mid-way rolls whole migration back.
 fn rebuild_legacy(conn: &mut Connection, node_name: &str) -> Result<(), StoreError> {
     let txn = conn.transaction()?;
     txn.execute_batch(
@@ -1091,7 +1086,7 @@ fn rebuild_legacy(conn: &mut Connection, node_name: &str) -> Result<(), StoreErr
 }
 
 /// `INSERT INTO <table> (node, <extra>, <cols>) SELECT ?, ... FROM
-/// <table>_legacy`, built from the shared column lists.
+/// <table>_legacy`, built from shared column lists.
 fn legacy_copy_sql(table: &str, extra: &[&str], cols: &[(&str, &str)]) -> String {
     let names = extra
         .iter()
@@ -1147,7 +1142,7 @@ mod tests {
             let base_cols = base["tables"][table]["columns"]
                 .as_array()
                 .expect("baseline columns");
-            // Shared columns: type, notnull and default match the baseline exactly.
+            // Shared columns: type, notnull and default match baseline exactly.
             for bc in base_cols {
                 let name = bc[0].as_str().expect("baseline col name");
                 let row = cand
@@ -1179,7 +1174,7 @@ mod tests {
             assert_eq!(extra, ["node"], "{table}: undeclared new columns");
             let node = cand.iter().find(|c| c.0 == "node").expect("node column");
             assert_eq!((node.1.as_str(), node.2), ("TEXT", 1), "node column shape");
-            // Composite PKs: the baseline PK columns plus `node`, node first.
+            // Composite PKs: baseline PK columns plus `node`, node first.
             let base_pk: Vec<&str> = base_cols
                 .iter()
                 .filter(|bc| bc[4].as_i64().unwrap_or(0) > 0)
@@ -1217,7 +1212,7 @@ mod tests {
             assert_eq!(sql, want, "index {name} sql");
         }
 
-        // Reserved meta table + migration state owned by the core.
+        // Reserved meta table + migration state owned by core.
         let has_meta: bool = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meta'",
@@ -1255,7 +1250,7 @@ mod tests {
         store.record_tick(&newer).expect("record newer");
         assert_eq!(store.latest_tick().expect("latest").expect("some"), newer);
 
-        // INTEGER affinity normalizes bound floats exactly as the Python era did.
+        // INTEGER affinity normalizes bound floats exactly as Python era did.
         {
             let conn = store.lock().expect("lock");
             let typeof_kv: String = conn
@@ -1268,8 +1263,8 @@ mod tests {
             assert_eq!(typeof_kv, "integer", "INTEGER affinity on 0.0");
         }
 
-        // Re-recording the same ts upserts in place — one row per ts, the
-        // Python-era INSERT OR REPLACE semantics.
+        // Re-recording same ts upserts in place — one row per ts, Python-era
+        // INSERT OR REPLACE semantics.
         let replaced = Tick {
             ts: 200.0,
             kv_capacity: Some(262144.0),
@@ -1312,10 +1307,10 @@ mod tests {
             ..Turn::default()
         };
         store.upsert_turns(&[first.clone(), blank]).expect("upsert");
-        // Blank ids are filtered (Python-era truthiness): one row, `first`.
+        // Blank ids filtered (Python-era truthiness): one row, `first`.
         assert_eq!(store.turns(10).expect("turns"), vec![first.clone()]);
 
-        // Re-upserting the same id replaces the row (ON CONFLICT(node, id)).
+        // Re-upserting same id replaces row (ON CONFLICT(node, id)).
         let mut first = first;
         first.state = Some("done-again".to_owned());
         store
@@ -1325,7 +1320,7 @@ mod tests {
         assert_eq!(got, vec![second, first]);
         assert_eq!(got[1].state.as_deref(), Some("done-again"));
 
-        // The limit caps the read.
+        // Limit caps the read.
         assert_eq!(store.turns(1).expect("limited").len(), 1);
     }
 
@@ -1334,7 +1329,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
 
-        // Empty store: the Python-era empty payload shape.
+        // Empty store: Python-era empty payload shape.
         let empty = store.history(None, 600).expect("history");
         assert_eq!(
             empty,
@@ -1346,8 +1341,8 @@ mod tests {
         );
 
         let base = now_secs().floor();
-        // Two ticks share the floor(base-3) bucket (AVG rounds to 15.166),
-        // one lands alone in the floor(base-2) bucket.
+        // Two ticks share floor(base-3) bucket (AVG rounds to 15.166), one
+        // lands alone in floor(base-2) bucket.
         for (ts, prefill) in [(base - 3.0, 10.0), (base - 2.5, 20.333), (base - 2.0, 30.0)] {
             store
                 .record_tick(&Tick {
@@ -1366,7 +1361,7 @@ mod tests {
         assert_eq!(hist.points[0].prefill_tok_s, Some(15.166));
         assert_eq!(hist.points[1].t, base - 2.0);
         assert_eq!(hist.points[1].prefill_tok_s, Some(30.0));
-        // Columns without samples in a bucket stay None.
+        // Columns without samples in bucket stay None.
         assert_eq!(hist.points[0].decode_tok_s, None);
     }
 
@@ -1376,7 +1371,7 @@ mod tests {
         let path = dir.path().join("monitor.db");
         let store = Store::open(&path, "test-node").expect("open");
 
-        // Empty: counts zero, spans None, size covers the created file.
+        // Empty: counts zero, spans None, size covers created file.
         let info = store.db_info().expect("db_info");
         assert_eq!(info.ticks, 0);
         assert_eq!(info.turns, 0);
@@ -1407,8 +1402,8 @@ mod tests {
         assert_eq!(info.oldest_ts, Some(base - 100.0));
         assert_eq!(info.newest_ts, Some(base - 10.0));
 
-        // Estimate: 2 of 4 rows are older than the cutoff; the estimate
-        // spreads the file size evenly (int(size * 2 / 4)).
+        // Estimate: 2 of 4 rows older than cutoff; estimate spreads file
+        // size evenly (int(size * 2 / 4)).
         let est = store.prune_estimate(base - 60.0).expect("estimate");
         assert_eq!(est.ticks, 1);
         assert_eq!(est.turns, 1);
@@ -1418,7 +1413,7 @@ mod tests {
             (est.file_bytes as f64 / 2.0) as i64
         );
 
-        // Prune removes exactly the old rows.
+        // Prune removes exactly old rows.
         let res = store.prune(base - 60.0).expect("prune");
         assert_eq!(res.deleted_ticks, 1);
         assert_eq!(res.deleted_turns, 1);
@@ -1433,7 +1428,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("monitor.db");
 
-        // A Python-era DB: full column sets, no `node`, no meta, user_version 0.
+        // Python-era DB: full column sets, no `node`, no meta, user_version 0.
         {
             let conn = rusqlite::Connection::open(&path).expect("legacy conn");
             let tick_cols = TICK_COLUMNS
@@ -1464,7 +1459,7 @@ mod tests {
         let store = Store::open(&path, "legacy-node").expect("migrate");
         assert_eq!(store.node_name(), "legacy-node");
 
-        // Every legacy row survived, stamped with the Node name.
+        // Every legacy row survived, stamped with Node name.
         let conn = rusqlite::Connection::open(&path).expect("reopen");
         let rows: Vec<(String, f64, Option<f64>)> = conn
             .prepare("SELECT node, ts, prefill_tok_s FROM ticks ORDER BY ts")
@@ -1492,7 +1487,7 @@ mod tests {
             "CREATE INDEX idx_turns_started ON turns (started_at)"
         );
 
-        // The store reads its rows through the Node filter.
+        // Store reads its rows through Node filter.
         let turns = store.turns(10).expect("turns");
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].id, "req-1");
@@ -1501,9 +1496,8 @@ mod tests {
             200.0
         );
 
-        // Migration state: version 1, and a second open with a different
-        // flag name keeps the stamped Node (the flag seeds only DBs lacking
-        // one).
+        // Migration state: version 1, second open with different flag name
+        // keeps stamped Node (flag seeds only DBs lacking one).
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("version after");
