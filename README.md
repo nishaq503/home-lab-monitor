@@ -121,6 +121,7 @@ npx skills add trailofbits/skills@modern-python
 npx skills add openai/skills@gh-fix-ci
 npx skills add wshobson/agents@block-no-verify-hook
 npx skills add DietrichGebert/ponytail -s '*' -y
+npx skills add JuliusBrussee/caveman -s '*' -y
 npx skills add leonardomso/rust-skills@rust-skills
 npx skills add vicnaum/rust-magic-linter@rust-magic-linter
 
@@ -209,6 +210,37 @@ not copied — this repo's own `AGENTS.md` keeps that file. Per-turn injection
 and level switching need a user-level harness plugin instead (see the pack's
 INSTALL.md, e.g. `omp plugin install ponytail@ponytail`); none of that lives
 in this repo.
+
+### Caveman — token-terse communication pack
+
+From `JuliusBrussee/caveman` (v5.1.0): "why use many token when few token do
+trick" — shorter answers and smaller tool output, every original recoverable.
+A style pack that pairs with Ponytail: Ponytail decides how much code gets
+written, caveman decides how the reply reads. Twenty-two skills:
+
+- **modes:** `caveman`, `ultracave` (maximum compression), `megacave`
+  (Classical Chinese wenyan register) — output-style levels.
+- **caveman-***: commit, compress, review, stats, help, explore, learn,
+  discover, evidence-review, optimize, setup, manage — caveman-flavored
+  workflows, from terse commits to token accounting to consent-gated fixes.
+- **discipline:** `investigate-first`, `lean-build`, `safe-refactor`,
+  `surgical-patch`, `verify-and-stop`, `migration` — evidence before edits,
+  narrowest responsible layer, smallest sufficient proof set; plus
+  `cavecrew` investigator/builder/reviewer presets.
+
+Install (project-local):
+
+```sh
+npx skills add JuliusBrussee/caveman -s '*' -y
+```
+
+Like Ponytail, the always-on part is a user-level harness plugin, not repo
+state: the installer links `~/.omp/caveman-plugin` into omp (`--only omp`;
+add `--allow-git=root` on npm 12+), then restart omp — sessions get the
+CAVEMAN badge and per-turn instructions. Per-project default mode lives in a
+`.caveman.json` at the repo root (`defaultMode`: `caveman` / `ultracave` /
+`megacave` / `off`); none is committed here. Review the skills before use —
+they run with full agent permissions.
 
 ### DevOps & tooling skills
 
