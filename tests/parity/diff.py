@@ -143,7 +143,7 @@ def _diff_table(name: str, ta: dict[str, Any], tb: dict[str, Any], out: list[str
     for col in sorted(cb):
         if col not in ca and col != "node":  # ADR-0002: node column reserved
             out.append(f"db/schema.json tables.{name}.columns.{col}: undeclared new column")
-    pka = [row[0] for row in ta["columns"] if row[4]]
+    pka = [row[0] for row in ta["columns"] if row[4] and row[0] != "node"]  # ADR-0002: composite PKs reserved
     pkb = [row[0] for row in tb["columns"] if row[4] and row[0] != "node"]  # ADR-0002: composite PKs reserved
     if pka != pkb:
         out.append(f"db/schema.json tables.{name}.pk: {pka} != {pkb}")

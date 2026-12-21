@@ -1,21 +1,25 @@
 repos:
   - repo: local
     hooks:
-      - id: ruff-format
-        name: ruff format
+      - id: cargo-fmt
+        name: cargo fmt
         language: system
-        entry: uv run ruff format
-        types_or: [python]
-      - id: ruff-check
-        name: ruff check
+        entry: cargo fmt --manifest-path src-tauri/Cargo.toml
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
         language: system
-        entry: uv run ruff check
-        types_or: [python]
-      - id: ty-check
-        name: ty check
+        # shortcut: default targets only; --all-targets trips test-only expect()
+        # policy tension settled at #24 — see docs/future-work.md
+        entry: cargo clippy --manifest-path src-tauri/Cargo.toml
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-test
+        name: cargo test
         language: system
-        entry: uv run ty check
-        types_or: [python]
+        entry: cargo test --manifest-path src-tauri/Cargo.toml
+        types: [rust]
         pass_filenames: false
       - id: biome-format
         name: biome format

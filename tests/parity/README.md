@@ -2,24 +2,25 @@
 
 The repo's first test pattern (ticket #14, spec #13): a stub Basalt serves recorded
 responses, the monitor runs as a black box against it, and the diff runner compares
-only observable outputs. Every port slice gates on this; after the port it is the
-regression suite (ADR-0001 byte-parity contract, ADR-0002 whitelist).
+only observable outputs. Every port slice gated on this; since the Python retirement
+(#24) it is the regression suite (ADR-0001 byte-parity contract, ADR-0002 whitelist).
 
 ## Usage
 
 ```sh
-uv run python -m tests.parity baseline              # capture the Python-monitor baseline twice, diff → green = reproducible
-uv run python -m tests.parity capture --out DIR     # capture one bundle (add --monitor CMD... to drive another implementation)
-uv run python -m tests.parity diff BASE CANDIDATE   # compare bundles; exit 0 green, 1 red (add --db-only for store-only candidates: rows+schema, no meta/api)
-uv run python -m tests.parity stub                   # serve fixtures standalone (prints URL until killed); store-only parity runs harvest against it
-uv run python -m unittest discover -s tests -t .    # harness tests (drive real monitors; ~5 s)
+python3 -m tests.parity capture --out DIR --monitor BIN [--monitor-arg=--headless]  # capture one bundle from a monitor run
+python3 -m tests.parity diff BASE CANDIDATE   # compare bundles; exit 0 green, 1 red (add --db-only for store-only candidates: rows+schema, no meta/api)
+python3 -m tests.parity baseline --monitor BIN --out DIR  # capture a monitor's baseline twice, diff → green = reproducible
+python3 -m tests.parity stub                   # serve fixtures standalone (prints URL until killed); store-only parity runs harvest against it
+python3 -m unittest discover -s tests -t .    # harness tests (drive the Rust binary; build it first: cargo build in src-tauri)
 ```
 
-The harness appends `--basalt-url/--db/--port/--tick` to the monitor command; a Rust
-slice passes its own binary via `--monitor` (same flag names assumed — see
-docs/future-work.md if they drift). Mode flags go through repeatable `--monitor-arg`
-(e.g. `--monitor-arg=--headless` — since ticket #18 bare invocation launches the
-desktop shell, so headless parity must ask for it).
+The harness appends `--basalt-url/--db/--port/--tick` to the monitor command;
+`--monitor` is required and names the monitor to drive (today: the Rust binary —
+same flag names assumed, see docs/future-work.md if they drift). Mode flags go
+through repeatable `--monitor-arg` (e.g. `--monitor-arg=--headless` — since
+ticket #18 bare invocation launches the desktop shell, so headless parity must
+ask for it).
 
 ## Bundle layout
 
