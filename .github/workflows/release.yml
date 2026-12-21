@@ -50,12 +50,17 @@ jobs:
           ver="${GITHUB_REF_NAME#v}"
           tar czf "home-lab-monitor_${ver}_linux-x86_64.tar.gz" \
             -C src-tauri/target/release home-lab-monitor
+      # upload-artifact stores paths relative to the common root of its
+      # matches, so one multi-directory upload would nest deb/ and rpm/
+      # inside the artifact; keep each package type a flat single-glob upload.
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.arch }}
-          path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/rpm/*.rpm
+          name: linux-deb-${{ matrix.arch }}
+          path: src-tauri/target/release/bundle/deb/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm-${{ matrix.arch }}
+          path: src-tauri/target/release/bundle/rpm/*.rpm
       - if: matrix.tarball
         uses: actions/upload-artifact@v4
         with:
