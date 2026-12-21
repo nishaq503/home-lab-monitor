@@ -88,8 +88,9 @@ jobs:
           path: src-tauri/target/release/bundle/nsis/*.exe
 
   build-macos:
-    # macos-14 is the arm64 (Apple Silicon) runner; the dmg is arm64-only.
-    runs-on: macos-14
+    # macos-26 is the arm64 (Apple Silicon) runner; the dmg is arm64-only.
+    # (macos-14, the first pin, was retired 2026-11-02; docs/future-work.md.)
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
