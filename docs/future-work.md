@@ -165,3 +165,9 @@
   first-launch steps on every release (issue #22); its platform list is
   only as current as the last edit. Trigger: adding or removing a
   platform artifact — update the template in the same commit.
+- **macOS runner label pin rots** — the first `v0.1.0` run died at queue
+  time: `macos-14` was retired 2026-11-02, so `build-macos` never got a
+  runner ("configuration not supported"). Bumped to `macos-26` (arm64,
+  current). Trigger: the next macOS image retirement (macos-15/26 will
+  follow) — bump the pin, or switch to floating `macos-latest` if it
+  recurs.
