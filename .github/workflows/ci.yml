@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual trigger: runner-side CI verification on any branch (e.g. an
+  # integration branch ahead of main) without waiting for a main push.
+  workflow_dispatch:
 
 jobs:
   prek:
