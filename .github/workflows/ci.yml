@@ -10,56 +10,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      # The cargo hooks build the Tauri crate: system WebKitGTK and friends.
+      - name: Install Tauri system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          enable-cache: true
+          toolchain: "1.100"
       - name: Install shfmt
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -sSL -o "$HOME/.local/bin/shfmt" https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64
           chmod +x "$HOME/.local/bin/shfmt"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Sync Python dev tools
-        run: uv sync --frozen
+      - name: Install prek
+        run: npm install -g @j178/prek
+      # Hooks carry the quality gates: cargo fmt/clippy/test (fmt, clippy and
+      # the full Rust suite incl. the parity harness) plus the Biome/Prettier/
+      # shellcheck/shfmt formatters and linters.
       - name: Run hooks
-        run: uvx prek run --all-files
-
-  python:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: true
-      - name: Sync Python dev tools
-        run: uv sync --frozen
-      - name: Unit + harness tests
-        run: uv run python -m unittest discover -s tests -t .
-
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # Tauri v2 shell (ticket #18): system WebKitGTK and friends.
-      - name: Install Tauri system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: true
-      # The parity test spawns the Python stub server.
-      - name: Sync Python dev tools
-        run: uv sync --frozen
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.100"
-      - name: Format check
-        run: cargo fmt --check
-        working-directory: src-tauri
-      # shortcut: default targets only; --all-targets trips test-only expect()
-      # policy tension recorded in docs/future-work.md
-      - name: Clippy
-        run: cargo clippy
-        working-directory: src-tauri
-      - name: Test (unit, doc, parity harness)
-        run: cargo test
-        working-directory: src-tauri
+        run: prek run --all-files
+      # The cargo-test hook built the debug binary the harness tests drive.
+      - name: Harness self-tests
+        run: python3 -m unittest discover -s tests -t .

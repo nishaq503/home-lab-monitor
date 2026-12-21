@@ -28,12 +28,11 @@ use crate::store::{Store, now_secs};
 const SERVER: &str = "home-lab-monitor/0.1";
 
 /// Frozen dashboard, embedded at compile time: headless and desktop
-/// serve same bytes Python era served from `home_lab_monitor/web/`.
-/// When Python package retires (#24), assets move into `src-tauri`
-/// and only these includes change.
-const INDEX_HTML: &[u8] = include_bytes!("../../home_lab_monitor/web/index.html");
-const APP_JS: &[u8] = include_bytes!("../../home_lab_monitor/web/app.js");
-const STYLE_CSS: &[u8] = include_bytes!("../../home_lab_monitor/web/style.css");
+/// serve the same bytes. Assets live under `src-tauri/web/` (moved
+/// from the retired Python package's tree, #24).
+const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
+const APP_JS: &[u8] = include_bytes!("../web/app.js");
+const STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
 
 /// Served assets: request path (no leading slash) → bytes. Python era
 /// resolved paths under `web/` on disk; this is same file set.
@@ -432,7 +431,7 @@ mod tests {
         assert_eq!(header_of(&headers, "cache-control"), Some("no-store"));
         assert_eq!(header_of(&headers, "server"), Some("home-lab-monitor/0.1"));
         // Served bytes are on-disk frozen asset, verbatim.
-        let on_disk = std::fs::read("../home_lab_monitor/web/index.html").expect("asset");
+        let on_disk = std::fs::read("web/index.html").expect("asset");
         assert_eq!(body, on_disk);
     }
 
@@ -452,7 +451,7 @@ mod tests {
                 Some("no-store"),
                 "{path}"
             );
-            let on_disk = std::fs::read(format!("../home_lab_monitor/web/{file}")).expect("asset");
+            let on_disk = std::fs::read(format!("web/{file}")).expect("asset");
             assert_eq!(body, on_disk, "{path}");
         }
     }
@@ -476,7 +475,7 @@ mod tests {
     fn traversal_cannot_escape_the_asset_set() {
         let f = fixture();
         for path in [
-            "/../home_lab_monitor/config.py",
+            "/../README.md",
             "/..%2f..%2fetc%2fpasswd",
             "/%2e%2e/%2e%2e/etc/passwd",
             "/style.css/../../../etc/passwd",

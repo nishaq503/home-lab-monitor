@@ -36,7 +36,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      # The ci.yml rust job's system set plus Xvfb and a session bus:
+      # The ci.yml prek job's system set plus Xvfb and a session bus:
       # the runner has no desktop session, and the app needs a display
       # (the window) and D-Bus (single-instance plugin, linux-ksni
       # tray). Without a StatusNotifierWatcher the tray stays
@@ -54,11 +54,6 @@ jobs:
           args: --bundles deb
       - name: Extract the packaged deb
         run: dpkg-deb -x src-tauri/target/release/bundle/deb/*.deb "$RUNNER_TEMP/pkg"
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: true
-      - name: Sync Python dev tools
-        run: uv sync --frozen
       - name: Measure idle footprint (Basalt up, then down)
         run: |
           set -euo pipefail
@@ -80,7 +75,7 @@ jobs:
           # Stub Basalt: the parity fixture server, random port, URL on
           # stdout. It stands in for the lab's Basalt, which CI cannot
           # reach.
-          uv run python -m tests.parity stub >"$RUNNER_TEMP/stub.log" 2>&1 &
+          python3 -m tests.parity stub >"$RUNNER_TEMP/stub.log" 2>&1 &
           stub_pid=$!
           stub_url=""
           for _ in $(seq 30); do
@@ -105,7 +100,7 @@ jobs:
           run_scenario() {
             "$app" &
             local app_pid=$!
-            uv run python scripts/footprint.py measure \
+            python3 scripts/footprint.py measure \
               --pid "$app_pid" --url http://127.0.0.1:8090/ \
               --wait 60 --samples 3 >"$RUNNER_TEMP/$1.json"
             kill "$app_pid" 2>/dev/null || true

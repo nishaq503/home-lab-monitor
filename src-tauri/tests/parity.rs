@@ -29,10 +29,9 @@ fn harvest_matches_python_baseline() {
         .to_path_buf();
 
     // 1. Stand up Python-era stub Basalt; it prints bound URL first.
-    // Direct venv python: `uv run` would wrap it; killing wrapper
-    // orphans server, which holds test's stderr pipe, stalls cargo.
-    // Requires `uv sync` first; stub and diff use stdlib only.
-    let child = Command::new(repo.join(".venv/bin/python"))
+    // System python3: the stub is stdlib-only, and a venv wrapper would
+    // hold the test's stderr pipe when killed, stalling cargo.
+    let child = Command::new("python3")
         .args(["-m", "tests.parity", "stub"])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -83,7 +82,7 @@ fn harvest_matches_python_baseline() {
 
     // 5. Diff against committed baseline; --db-only skips API half.
     let baseline = repo.join("tests/parity/baseline");
-    let out = Command::new(repo.join(".venv/bin/python"))
+    let out = Command::new("python3")
         .args([
             "-m",
             "tests.parity",
@@ -113,8 +112,8 @@ fn harvest_matches_python_baseline() {
 /// run-dependent fields (`now`, `ts`, `node`, byte counts) and compares
 /// the rest structurally.
 ///
-/// Requires `uv sync` (harness and diff stdlib-only Python) and committed
-/// baseline. `XDG_CONFIG_HOME` isolated so system `config.toml` cannot
+/// Requires python3 on PATH (harness and diff stdlib-only) and the
+/// committed baseline. `XDG_CONFIG_HOME` isolated so system `config.toml` cannot
 /// leak into run.
 #[test]
 fn api_matches_python_baseline() {
@@ -128,7 +127,7 @@ fn api_matches_python_baseline() {
     std::fs::create_dir_all(&config_home).expect("config home");
 
     let bin = env!("CARGO_BIN_EXE_home-lab-monitor");
-    let capture = Command::new(repo.join(".venv/bin/python"))
+    let capture = Command::new("python3")
         .args([
             "-m",
             "tests.parity",
@@ -148,7 +147,7 @@ fn api_matches_python_baseline() {
     assert!(capture.success(), "parity capture failed");
 
     let baseline = repo.join("tests/parity/baseline");
-    let diff = Command::new(repo.join(".venv/bin/python"))
+    let diff = Command::new("python3")
         .args([
             "-m",
             "tests.parity",

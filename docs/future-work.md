@@ -3,7 +3,7 @@
 - **systemd user service** — run the monitor at login so history never gaps
   while Basalt serves. The desktop app's start-at-login (tray checkbox,
   ticket #20) covers the GUI case via XDG `.desktop`; this manual unit
-  remains for headless/CLI runs (spec #13 keeps systemd mode out of the
+  remains for headless runs (spec #13 keeps systemd mode out of the
   app):
 
   ```ini
@@ -13,8 +13,7 @@
   After=network.target
 
   [Service]
-  WorkingDirectory=%h/Projects/home-lab-monitor
-  ExecStart=%h/Projects/home-lab-monitor/run.sh
+  ExecStart=%h/Projects/home-lab-monitor/src-tauri/target/release/home-lab-monitor --headless
   Restart=on-failure
 
   [Install]
@@ -41,19 +40,13 @@
   on the `prek` job) via repo settings or
   `gh api -X PUT repos/nishaq503/home-lab-monitor/branches/main/protection`
   when moving to a PR-based flow.
-- **Parity-harness coverage gaps** — the harness captures the six-route JSON
-  API and DB rows/schema; `api_matches_python_baseline` (#17) now drives the
-  `--headless` binary through the capture runner in CI. The error contract
-  (404/400/500 JSON shapes) and static-asset byte parity are still outside
-  the harness — pinned by the Rust server's unit tests instead. Trigger:
-  before the retirement gate (spec #13 contract 3), decide whether to extend
-  the harness to error/static bytes or keep them Rust-side.
-- **Harness CI gating** — wired at #16, completed at #17: the `python` CI job
-  runs unittest discover; the `rust` job's `cargo test` includes
-  `src-tauri/tests/parity.rs` — `harvest_matches_python_baseline` (store-only,
-  `--db-only`) and `api_matches_python_baseline` (drives the `--headless`
-  binary through the capture runner, full-bundle diff). The six-route API half
-  is now automated in CI. Trigger: none open.
+- **Harness CI gating** — wired at #16, completed at #17, restructured at
+  #24: the CI `prek` job runs `prek run --all-files` — the `cargo-test` hook
+  carries `src-tauri/tests/parity.rs` (`harvest_matches_python_baseline`,
+  store-only `--db-only`, and `api_matches_python_baseline` driving the
+  `--headless` binary through the capture runner for a full-bundle diff) —
+  followed by the job's harness step running the Python self-tests
+  (`python3 -m unittest discover -s tests -t .`). Trigger: none open.
 - **Monitor CLI flag coupling** — the Rust config loader (ticket #15)
   pins the flag surface: Python-era names kept (`--basalt-url`, `--db`,
   `--port`, `--tick`), new keys join (`--host`, `--node-name`,
@@ -63,18 +56,22 @@
   capture runner; the injected flags (`--basalt-url/--db/--port/--tick`)
   match `parse_flags` exactly — no drift, no `capture.py` change needed.
   Trigger: if flag names drift in a later ticket.
-- **Baseline staleness** — `tests/parity/baseline/` pins today's Python
-  behavior; any legitimate Python monitor fix requires re-baselining
-  (`rm -rf tests/parity/baseline && uv run python -m tests.parity baseline`).
-  Trigger: any Python backend behavior change before retirement.
-- **Rust CI gating** — wired at #16: the `rust` job runs `cargo fmt --check`,
-  `cargo clippy`, and `cargo test` (unit + doc + parity harness) in
-  `src-tauri`. Still open: the gate is default-targets only —
-  `cargo clippy --all-targets` errors on test-setup `expect` (the preset
-  denies it on every target) and pedantic-warns on `assert_is_empty` style
-  checks in tests. Trigger: settle the test-lint policy (exempt test code
-  from the preset, restructure the setups, or relax it) before the
-  retirement gate.
+- **Baseline staleness** — `tests/parity/baseline/` pins the monitor's
+  observable outputs (captured in the Python era; the Rust binary diffs
+  green against it at retirement #24 and keeps doing so as the regression
+  suite). An intentional behavior change requires re-baselining: capture a
+  fresh bundle from the Rust binary (`python3 -m tests.parity capture --out
+DIR --monitor src-tauri/target/release/home-lab-monitor --monitor-arg=--headless`),
+  diff it against the old baseline expecting only the intended change, then
+  replace `tests/parity/baseline/`. Trigger: any intentional monitor
+  behavior change.
+- **Rust CI gating** — restructured at #24: the gates live in the prek hooks
+  (`cargo-fmt`, `cargo-clippy`, `cargo-test`) that the CI `prek` job runs;
+  the standalone `rust` job is gone. Settled: clippy stays default-targets
+  only — test code keeps `expect()` as test idiom, and `--all-targets` would
+  require per-site `#[expect(..., reason)]` across every test function (the
+  preset denies both `expect_used` and `allow_attributes`). Trigger: a
+  future policy that wants tests linted under the preset.
 - **Bind-time host validation** — decided at #17: fail loudly. The config
   loader honors any non-empty `host` and raises the non-loopback signal; an
   unparseable host or a held port is not degraded to the default —
@@ -82,11 +79,6 @@
   and the runtime prints it to stderr and exits non-zero (an explicitly given
   host is honored or the run is rejected, matching `parse_flags`' argparse
   semantics). Trigger: none open.
-- **Dashboard asset relocation** — the server embeds the frozen dashboard at
-  compile time from `home_lab_monitor/web/` (`include_bytes!` in
-  `src-tauri/src/server.rs`), so the Rust binary is coupled to the Python-era
-  asset tree. Move the assets under `src-tauri/` when Python is retired.
-  Trigger: #24 (Python retirement).
 - **CORS not served** — the `--cors-origin` config key (ticket #15) is parsed
   but the server emits no `Access-Control-Allow-*` headers; the dashboard is
   same-origin only. Cross-origin serving is a Hub-era concern (ADR-0002
@@ -176,7 +168,11 @@
   `footprint-trend` branch received its first two lines; a launch
   failure there means the app does not tolerate the SNI-less
   environment (fix: stub watcher or tolerate-and-record).
-- **Footprint sampler is Python** — `scripts/footprint.py` is
-  stdlib-only Python, matching the parity-harness era; it retires with
-  the backend. Trigger: #24 (Python retirement) — port the sampler to
-  Rust or shell in the same ticket.
+- **Footprint sampler and harness stay Python** — `scripts/footprint.py` and
+  `tests/parity/` are stdlib-only Python CI infrastructure, the same
+  category: #24 retired the Python runtime package and the uv/ruff/ty
+  tooling, not the test infrastructure (the harness survives as the
+  regression suite per spec #13). The pre-#24 note here assumed the
+  sampler would port with the backend; that premise did not survive the
+  ticket's contract. Trigger: the sampler or harness grows third-party
+  dependencies or complexity worth a lint hook or a Rust/shell port.

@@ -72,8 +72,10 @@ class StubBasaltTest(unittest.TestCase):
             proc.communicate()
 
     def test_metrics_fixture_covers_every_consumed_family(self) -> None:
-        collector_src = (REPO_ROOT / "home_lab_monitor" / "collector.py").read_text(encoding="utf-8")
-        consumed = set(re.findall(r'"(basalt_[a-z_]+)"', collector_src))
+        collector_rs = (REPO_ROOT / "src-tauri" / "src" / "collector.rs").read_text(encoding="utf-8")
+        # Production code only: the unit tests below `#[cfg(test)]` name synthetic families.
+        collector_rs = collector_rs.split("#[cfg(test)]")[0]
+        consumed = set(re.findall(r'"(basalt_[a-z_]+)"', collector_rs))
         self.assertEqual(len(consumed), 35, msg="spec #13 pins 35 consumed basalt_* families")
         served = {ln.split()[0].split("{")[0] for ln in _metric_lines()}
         self.assertEqual(consumed - served, set(), msg="fixture missing consumed families")

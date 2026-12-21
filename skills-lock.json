@@ -105,13 +105,6 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
-    "modern-python": {
-      "commit": "c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5",
-      "computedHash": "6f78e1948cc291dfc71672a87f83a02de3cec01545ed289312ce432d129ec00b",
-      "skillPath": "plugins/modern-python/skills/modern-python/SKILL.md",
-      "source": "trailofbits/skills",
-      "sourceType": "github"
-    },
     "ponytail": {
       "commit": "c01848810e995f356b91dfcf5d1d24fa8c5dda67",
       "computedHash": "56d72677aca02689ac89bd48734e8c19b40ab86716d1257eaf5f1238b43cda6b",

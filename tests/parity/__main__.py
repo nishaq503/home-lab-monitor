@@ -1,10 +1,10 @@
-"""Parity harness CLI: ``uv run python -m tests.parity {capture,diff,baseline,stub}``.
+"""Parity harness CLI: ``python3 -m tests.parity {capture,diff,baseline,stub}``.
 
-- ``capture`` drives any monitor (Python today, the Rust core tomorrow) against
-  StubBasalt and records its observable outputs into a bundle directory.
+- ``capture`` drives any monitor (today: the Rust binary) against StubBasalt
+  and records its observable outputs into a bundle directory.
 - ``diff`` compares two bundles; ADR-0002 seam divergences are whitelisted;
   ``--db-only`` compares just the db/ rows and schema (store-only candidates).
-- ``baseline`` captures the Python-monitor baseline twice and diffs the runs:
+- ``baseline`` captures a monitor's baseline twice and diffs the runs:
   green proves the baseline is reproducible.
 - ``stub`` serves the fixtures standalone (prints the URL, runs until killed):
   store-only parity runs (ticket #16) harvest against it without a monitor.
@@ -23,7 +23,6 @@ from .diff import diff_bundles
 from .stub_basalt import StubBasalt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MONITOR = [sys.executable, "-m", "home_lab_monitor"]
 DEFAULT_BASELINE = REPO_ROOT / "tests" / "parity" / "baseline"
 
 
@@ -87,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument(
             "--monitor",
             nargs="+",
-            default=DEFAULT_MONITOR,
+            required=True,
             metavar="ARG",
             help="monitor command; the harness appends --basalt-url/--db/--port/--tick",
         )
@@ -117,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     d.set_defaults(func=_cmd_diff)
 
-    b = sub.add_parser("baseline", help="capture the Python-monitor baseline twice and diff: green = reproducible")
+    b = sub.add_parser("baseline", help="capture a monitor's baseline twice and diff: green = reproducible")
     b.add_argument("--out", type=Path, default=DEFAULT_BASELINE)
     add_run_flags(b)
     b.set_defaults(func=_cmd_baseline)

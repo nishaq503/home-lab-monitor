@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +12,10 @@ from typing import Any
 from .capture import CaptureOptions, capture_bundle
 from .diff import diff_bundles
 
-_OPTS = CaptureOptions(monitor_cmd=[sys.executable, "-m", "home_lab_monitor"], tick_s=0.2, min_ticks=2, timeout_s=30)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+# The diff tests drive the real monitor: the Rust binary (debug build).
+RUST_BIN = REPO_ROOT / "src-tauri" / "target" / "debug" / "home-lab-monitor"
+_OPTS = CaptureOptions(monitor_cmd=[str(RUST_BIN)], monitor_args=["--headless"], tick_s=0.2, min_ticks=2, timeout_s=30)
 
 
 def _load(path: Path) -> Any:
@@ -31,6 +33,10 @@ class DiffTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        if not RUST_BIN.is_file():
+            raise RuntimeError(
+                f"diff tests drive the Rust binary; build it first (cargo build in src-tauri): missing {RUST_BIN}"
+            )
         cls.tmp = Path(tempfile.mkdtemp(prefix="parity-diff-"))
         cls.a = cls.tmp / "a"
         cls.b = cls.tmp / "b"
@@ -77,36 +83,39 @@ class DiffTest(unittest.TestCase):
 
     def test_seam_divergences_are_whitelisted(self) -> None:
         # ADR-0002 reserved divergences: node column, composite PKs, node_name API field, meta table.
+        # The Rust candidate carries all four; strip them from a base copy to simulate the
+        # Python-era bundle the whitelist was reserved against.
         p = self._mutated()
         ticks = _load(p / "db/ticks.json")
         turns = _load(p / "db/turns.json")
         api_turns = _load(p / "api/turns.json")
         for rows in (ticks, turns, api_turns["turns"]):
             for r in rows:
-                r["node"] = "labbox"
+                r.pop("node", None)
         _save(p / "db/ticks.json", ticks)
         _save(p / "db/turns.json", turns)
         _save(p / "api/turns.json", api_turns)
 
         snap = _load(p / "api/snapshot.json")
-        snap["node_name"] = "labbox"
-        snap["tick"]["node"] = "labbox"
+        snap.pop("node_name", None)
+        if isinstance(snap.get("tick"), dict):
+            snap["tick"].pop("node", None)
         _save(p / "api/snapshot.json", snap)
 
         schema = _load(p / "db/schema.json")
         for table in ("ticks", "turns"):
             cols = schema["tables"][table]["columns"]
-            cols.insert(0, ["node", "TEXT", 1, None, 1])
-            cols[1][4] = 2  # former sole-PK column moves to composite PK position 2
-        schema["tables"]["meta"] = {"columns": [["key", "TEXT", 1, None, 0], ["value", "TEXT", 0, None, 0]]}
+            schema["tables"][table]["columns"] = [c for c in cols if c[0] != "node"]
+        schema["tables"].pop("meta", None)
         _save(p / "db/schema.json", schema)
 
-        self.assertEqual(diff_bundles(self.a, p), [])
+        self.assertEqual(diff_bundles(p, self.a), [])
 
     def test_undeclared_schema_change_is_red(self) -> None:
         p = self._mutated()
         schema = _load(p / "db/schema.json")
-        schema["tables"]["ticks"]["columns"][1][1] = "TEXT"  # prefill_tok_s: REAL → TEXT
+        cols = schema["tables"]["ticks"]["columns"]
+        next(c for c in cols if c[0] == "prefill_tok_s")[1] = "TEXT"  # REAL → TEXT
         _save(p / "db/schema.json", schema)
         diffs = diff_bundles(self.a, p)
         self.assertTrue(any("prefill_tok_s" in d for d in diffs), diffs)

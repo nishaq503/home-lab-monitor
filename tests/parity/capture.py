@@ -36,7 +36,7 @@ class CaptureError(RuntimeError):
 
 @dataclass(frozen=True)
 class CaptureOptions:
-    monitor_cmd: list[str]  # e.g. [sys.executable, "-m", "home_lab_monitor"], or a Rust binary
+    monitor_cmd: list[str]  # the monitor to drive, e.g. the Rust binary path
     # mode flags for the monitor command (ticket #18: bare invocation is
     # the desktop shell, so headless parity passes ["--headless"])
     monitor_args: list[str] = field(default_factory=list)

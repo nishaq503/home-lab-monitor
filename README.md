@@ -1,10 +1,7 @@
 # home-lab-monitor
 
 [![CI](https://github.com/nishaq503/home-lab-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/nishaq503/home-lab-monitor/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.15-4B8BBE?logo=python&logoColor=white)
-[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://docs.astral.sh/uv/)
-[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://docs.astral.sh/ruff/)
-[![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://docs.astral.sh/ty/)
+![Rust](https://img.shields.io/badge/rust-1.100%2B-f74c00?logo=rust&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Performance dashboard for the local **Basalt** server running
@@ -12,23 +9,29 @@ Performance dashboard for the local **Basalt** server running
 [docs/local-llm.md](docs/local-llm.md); future ideas in
 [docs/future-work.md](docs/future-work.md).
 
-One stdlib-only Python process (zero dependencies): it polls Basalt once a
-second, persists every sample to SQLite, and serves a live dashboard on
-**http://127.0.0.1:8090**. Domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md).
+One Rust binary: a resident Tauri tray app on the desktop, `--headless` on
+servers. It polls Basalt once a second, persists every sample to SQLite, and
+serves a live dashboard on **http://127.0.0.1:8090**. Domain vocabulary lives
+in [GLOSSARY.md](GLOSSARY.md).
 
 ## Run
 
-Prerequisites: [uv](https://docs.astral.sh/uv/) (fetches Python 3.15 on the
-first run) and Basalt up on `http://127.0.0.1:8080`.
+Prerequisites: the Rust toolchain (1.100+) and Basalt up on
+`http://127.0.0.1:8080`.
 
 ```sh
-./run.sh                 # or: uv run python -m home_lab_monitor
+cd src-tauri
+cargo run                     # desktop tray app
+cargo run -- --headless       # headless: dashboard only, no window
 ```
+
+Or install a release package (deb/rpm/tar.gz, NSIS, dmg from the Releases
+page; Arch: `makepkg -si` from the repo root).
 
 Flags: `--basalt-url URL` (default `http://127.0.0.1:8080`), `--port N`
 (default 8090), `--tick SECONDS` (default 1.0), `--db PATH` (default
-`data/monitor.db`), `--host` (default `127.0.0.1` — keep it local; there is
-no auth).
+`monitor.db` in the per-platform data dir — `~/.local/share/home-lab-monitor/`
+on Linux), `--host` (default `127.0.0.1` — keep it local; there is no auth).
 
 ## Desktop app as a systemd user service
 
@@ -111,24 +114,20 @@ rows: close enough to decide with, and labelled an estimate.
 
 ```
 home-lab-monitor/
-├── pyproject.toml            # uv project, Python >= 3.15, zero runtime deps; ruff/ty in dev group
-├── run.sh                    # uv run python -m home_lab_monitor
-├── .pre-commit-config.yaml   # prek hooks: ruff, ty, Biome, Prettier, shellcheck, shfmt
+├── .pre-commit-config.yaml   # prek hooks: cargo fmt/clippy/test, Biome, Prettier, shellcheck, shfmt
 ├── biome.json                # Biome: JS format (160 col) + recommended lint rules
 ├── .prettierrc.json          # Prettier: HTML/CSS/MD/JSON/YAML format (160 col)
-├── .github/workflows/ci.yml  # CI: runs the same hooks on push and PRs
-├── GLOSSARY.md              # domain vocabulary: tick, turn, prune, elastic ceiling
+├── .github/workflows/        # CI (hooks + harness tests), release, footprint trend
+├── GLOSSARY.md               # domain vocabulary: tick, turn, prune, elastic ceiling
+├── PKGBUILD                  # Arch package (makepkg -si)
 ├── data/monitor.db           # SQLite (gitignored), WAL mode
-├── docs/
-│   ├── local-llm.md          # the Basalt serving runbook (moved here 2026-12-20)
-│   └── future-work.md
-└── home_lab_monitor/
-    ├── __main__.py           # entry point, signal handling
-    ├── config.py             # CLI flags + defaults
-    ├── collector.py          # Basalt polling thread (prometheus parse, status, slots, monitor ring)
-    ├── store.py              # SQLite schema, ticks/turns, history bucketing, prune + estimate
-    ├── server.py             # stdlib http.server: dashboard page + JSON API
-    └── web/                  # index.html, app.js, style.css — vanilla JS, hand-rolled SVG charts
+├── docs/                     # ADRs, runbooks, future-work
+├── frontend/                 # Tauri shell UI: wizard, settings (vanilla JS)
+├── packaging/                # icons, release-notes template
+├── scripts/footprint.py      # nightly RSS-trend sampler
+├── src-tauri/                # Rust core: collector, store, server, config + Tauri shell
+│   └── web/                  # frozen dashboard: index.html, app.js, style.css
+└── tests/                    # parity harness (stub Basalt, capture, diff) + footprint tests
 ```
 
 ## Development
@@ -137,16 +136,17 @@ Hooks run through [prek](https://prek.j178.dev), a fast pre-commit-compatible
 runner. One-time setup:
 
 ```sh
-uv tool install prek   # the hook runner
-prek install           # wire the git hook
+cargo install --locked prek   # the hook runner (or: brew install prek)
+prek install                  # wire the git hook
 ```
 
-Every `git commit` then runs them: formatters (`ruff format`, Biome, Prettier,
-`shfmt`) auto-fix and re-stage; checkers (`ruff check`, `ty`, Biome lint,
-shellcheck) fail the commit. Python tools are pinned in `uv.lock` — invoke
-them with `uv run`. Line width is **160** repo-wide. CI runs the same hooks
-(`prek run --all-files`) on every push and pull request; a manual full check
-is the same command.
+Every `git commit` then runs them: formatters (`cargo fmt`, Biome, Prettier,
+`shfmt`) auto-fix and re-stage; checkers (`cargo clippy`, Biome lint,
+shellcheck) fail the commit; `cargo test` (unit + parity harness) gates Rust
+changes. Biome/Prettier line width is **160** repo-wide; Rust follows rustfmt
+defaults. CI runs the same hooks (`prek run --all-files`) plus the Python
+harness self-tests on every push and pull request; a manual full check is the
+same command.
 
 ## Agent skills
 
@@ -165,7 +165,6 @@ npx skills add mattpocock/skills -s '*' -y \
   --exclude writing-fragments --exclude writing-shape --exclude git-guardrails-claude-code \
   --exclude migrate-to-shoehorn --exclude scaffold-exercises
 npx skills add j178/prek@prek
-npx skills add trailofbits/skills@modern-python
 npx skills add openai/skills@gh-fix-ci
 npx skills add wshobson/agents@block-no-verify-hook
 npx skills add DietrichGebert/ponytail -s '*' -y
@@ -262,8 +261,6 @@ in this repo.
 
 - **prek** (`j178/prek@prek`) — the hook runner's own guidance: config
   formats, languages, migrating from pre-commit.
-- **modern-python** (`trailofbits/skills@modern-python`) — uv/ruff/ty
-  conventions for this repo's Python toolchain.
 - **gh-fix-ci** (`openai/skills@gh-fix-ci`) — debug and fix failing GitHub
   Actions checks with `gh`.
 - **block-no-verify-hook** (`wshobson/agents@block-no-verify-hook`) —
@@ -275,7 +272,6 @@ Install:
 
 ```sh
 npx skills add j178/prek@prek
-npx skills add trailofbits/skills@modern-python
 npx skills add openai/skills@gh-fix-ci
 npx skills add wshobson/agents@block-no-verify-hook
 ```
@@ -288,8 +284,8 @@ reviewing, and refactoring `.rs` code (borrow checker, lifetimes, Send/Sync,
 public API design, async and unsafe guidance), plus strict Clippy lint
 configurations that turn AI coding mistakes — `unwrap()`, silencing warnings
 with `#[allow()]`, leftover debug code — into compiler errors, with
-minimal/standard/maximum presets. Worth having before the desktop app's Rust
-core lands (issue #13).
+minimal/standard/maximum presets. Worth having for any `.rs` work in this
+repo.
 
 Install (project-local):
 
