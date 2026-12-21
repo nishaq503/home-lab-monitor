@@ -19,6 +19,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
+          # The cargo hooks need the components; the action installs
+          # compiler-only by default.
+          components: rustfmt, clippy
       - name: Install shfmt
         run: |
           mkdir -p "$HOME/.local/bin"
