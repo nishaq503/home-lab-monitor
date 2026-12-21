@@ -416,6 +416,68 @@ pub fn load_from(config_dir: &Path, flags: &Flags, defaults: &Defaults) -> Resol
     }
 }
 
+/// Parse raw argv into [`Flags`]: `--flag value` or `--flag=value` for every
+/// key of the module table. Mode flags (`--headless` and friends) belong to
+/// the entry point, which strips them before this call. Unknown flags,
+/// positional arguments, missing values, and unparseable typed values are
+/// hard errors: an explicitly given flag is honored or the run is rejected
+/// (argparse semantics — there is no default to degrade to).
+///
+/// # Errors
+///
+/// A human-readable message naming the first bad argument.
+pub fn parse_flags(args: &[String]) -> Result<Flags, String> {
+    let mut flags = Flags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        if !name.starts_with("--") {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+        let value = if let Some(v) = inline {
+            (*v).to_owned()
+        } else {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("{name} requires a value"))?
+        };
+        match name {
+            "--basalt-url" => flags.basalt_url = Some(value),
+            "--node-name" => flags.node_name = Some(value),
+            "--tick" => flags.tick_s = Some(parse_float("--tick", &value)?),
+            "--db" => flags.db_path = Some(value),
+            "--port" => {
+                flags.port = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--port: '{value}' is not a valid port"))?,
+                );
+            }
+            "--host" => flags.host = Some(value),
+            "--cors-origin" => flags.cors_origin = Some(value),
+            "--http-timeout" => {
+                flags.http_timeout_s = Some(parse_float("--http-timeout", &value)?);
+            }
+            "--engine" => flags.engine = Some(value),
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(flags)
+}
+
+/// Parse a float-typed flag value; the message names the flag.
+fn parse_float(flag: &str, value: &str) -> Result<f64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{flag}: '{value}' is not a number"))
+}
+
 #[cfg(windows)]
 fn config_base() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
@@ -781,5 +843,74 @@ mod tests {
         let d = platform_defaults();
         assert!(d.db_path.ends_with("monitor.db"));
         assert!(!d.node_name.is_empty());
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_flags_reads_every_key_in_both_forms() {
+        let f = parse_flags(&args(&[
+            "--basalt-url",
+            "http://basalt.lan:8080",
+            "--node-name=lab-node",
+            "--tick",
+            "0.5",
+            "--db",
+            "/srv/monitor.db",
+            "--port=9000",
+            "--host",
+            "127.0.0.2",
+            "--cors-origin",
+            "http://hub.example",
+            "--http-timeout",
+            "5.5",
+            "--engine",
+            "basalt",
+        ]))
+        .expect("parse");
+        assert_eq!(f.basalt_url.as_deref(), Some("http://basalt.lan:8080"));
+        assert_eq!(f.node_name.as_deref(), Some("lab-node"));
+        assert_eq!(f.tick_s, Some(0.5));
+        assert_eq!(f.db_path.as_deref(), Some("/srv/monitor.db"));
+        assert_eq!(f.port, Some(9000));
+        assert_eq!(f.host.as_deref(), Some("127.0.0.2"));
+        assert_eq!(f.cors_origin.as_deref(), Some("http://hub.example"));
+        assert_eq!(f.http_timeout_s, Some(5.5));
+        assert_eq!(f.engine.as_deref(), Some("basalt"));
+    }
+
+    #[test]
+    fn parse_flags_empty_yields_all_none() {
+        assert_eq!(parse_flags(&args(&[])).expect("empty"), Flags::default());
+    }
+
+    #[test]
+    fn parse_flags_last_occurrence_wins() {
+        let f = parse_flags(&args(&["--port", "1", "--port", "2"])).expect("parse");
+        assert_eq!(f.port, Some(2));
+    }
+
+    #[test]
+    fn parse_flags_values_may_contain_equals() {
+        // Space form: the value is the next argument, '=' and all.
+        let f = parse_flags(&args(&["--db", "a=b.db"])).expect("parse");
+        assert_eq!(f.db_path.as_deref(), Some("a=b.db"));
+        // Inline form: only the first '=' splits name from value.
+        let f = parse_flags(&args(&["--basalt-url=http://x/v1?a=b"])).expect("parse");
+        assert_eq!(f.basalt_url.as_deref(), Some("http://x/v1?a=b"));
+    }
+
+    #[test]
+    fn parse_flags_rejects_malformed_arguments() {
+        // Mode flags belong to the entry point, which strips them first.
+        assert!(parse_flags(&args(&["--headless"])).is_err());
+        assert!(parse_flags(&args(&["--nope", "x"])).is_err());
+        assert!(parse_flags(&args(&["positional"])).is_err());
+        assert!(parse_flags(&args(&["--port"])).is_err()); // missing value
+        assert!(parse_flags(&args(&["--port", "99999"])).is_err()); // out of u16
+        assert!(parse_flags(&args(&["--tick", "abc"])).is_err());
+        assert!(parse_flags(&args(&["--http-timeout", "nan-x"])).is_err());
     }
 }

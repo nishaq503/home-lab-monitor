@@ -39,23 +39,27 @@
   `gh api -X PUT repos/nishaq503/home-lab-monitor/branches/main/protection`
   when moving to a PR-based flow.
 - **Parity-harness coverage gaps** — the harness captures the six-route JSON
-  API and DB rows/schema, but not the error contract (404/400 JSON shapes) or
-  static-asset byte parity. Trigger: when the first Rust slice lands, or
-  before the retirement gate (spec #13 contract 3).
-- **Harness CI gating** — wired at #16: the `python` CI job runs unittest
-  discover; the `rust` job's `cargo test` includes `src-tauri/tests/parity.rs`,
-  which harvests from the stub Basalt, persists via the Rust store, and diffs
-  `db/` rows + schema against the baseline (`--db-only`). The six-route API
-  half of the diff stays manual until the Rust server exists. Trigger: #17.
+  API and DB rows/schema; `api_matches_python_baseline` (#17) now drives the
+  `--headless` binary through the capture runner in CI. The error contract
+  (404/400/500 JSON shapes) and static-asset byte parity are still outside
+  the harness — pinned by the Rust server's unit tests instead. Trigger:
+  before the retirement gate (spec #13 contract 3), decide whether to extend
+  the harness to error/static bytes or keep them Rust-side.
+- **Harness CI gating** — wired at #16, completed at #17: the `python` CI job
+  runs unittest discover; the `rust` job's `cargo test` includes
+  `src-tauri/tests/parity.rs` — `harvest_matches_python_baseline` (store-only,
+  `--db-only`) and `api_matches_python_baseline` (drives the `--headless`
+  binary through the capture runner, full-bundle diff). The six-route API half
+  is now automated in CI. Trigger: none open.
 - **Monitor CLI flag coupling** — the Rust config loader (ticket #15)
   pins the flag surface: Python-era names kept (`--basalt-url`, `--db`,
   `--port`, `--tick`), new keys join (`--host`, `--node-name`,
   `--cors-origin`, `--http-timeout`, `--engine`); the key↔flag table
-  lives in the `src-tauri/src/config.rs` module docs.
-  `tests/parity/capture.py` needs no change yet — nothing Rust consumes
-  the flags until the binary lands. Trigger: when #17's `--headless`
-  binary exists, drive it through the capture runner and adapt the flag
-  injection if names drift.
+  lives in the `src-tauri/src/config.rs` module docs. #17's `--headless`
+  binary landed and `api_matches_python_baseline` drives it through the
+  capture runner; the injected flags (`--basalt-url/--db/--port/--tick`)
+  match `parse_flags` exactly — no drift, no `capture.py` change needed.
+  Trigger: if flag names drift in a later ticket.
 - **Baseline staleness** — `tests/parity/baseline/` pins today's Python
   behavior; any legitimate Python monitor fix requires re-baselining
   (`rm -rf tests/parity/baseline && uv run python -m tests.parity baseline`).
@@ -68,12 +72,29 @@
   checks in tests. Trigger: settle the test-lint policy (exempt test code
   from the preset, restructure the setups, or relax it) before the
   retirement gate.
-- **Bind-time host validation** — the config loader honors any non-empty
-  `host` and raises the non-loopback signal; a host that does not parse
-  as an address is not rejected at config time and would surface as a
-  bind failure instead. Trigger: when #17's server lands, decide whether
-  unparseable hosts degrade to the default with a warning at config time
-  or fail loudly at bind time.
+- **Bind-time host validation** — decided at #17: fail loudly. The config
+  loader honors any non-empty `host` and raises the non-loopback signal; an
+  unparseable host or a held port is not degraded to the default —
+  `Server::bind` returns `ServerError::Bind`, the entry point propagates it,
+  and the runtime prints it to stderr and exits non-zero (an explicitly given
+  host is honored or the run is rejected, matching `parse_flags`' argparse
+  semantics). Trigger: none open.
+- **Dashboard asset relocation** — the server embeds the frozen dashboard at
+  compile time from `home_lab_monitor/web/` (`include_bytes!` in
+  `src-tauri/src/server.rs`), so the Rust binary is coupled to the Python-era
+  asset tree. Move the assets under `src-tauri/` when Python is retired.
+  Trigger: #24 (Python retirement).
+- **CORS not served** — the `--cors-origin` config key (ticket #15) is parsed
+  but the server emits no `Access-Control-Allow-*` headers; the dashboard is
+  same-origin only. Cross-origin serving is a Hub-era concern (ADR-0002
+  reserves the seam). Trigger: when a Hub ticket needs cross-origin dashboard
+  access.
+- **No graceful shutdown** — the `--headless` binary installs no SIGTERM
+  handler; the process dies on the signal (the Python-era entry shut the
+  server down cleanly). Fine for the parity harness (which SIGTERMs and
+  reaps) and for systemd (`Restart=on-failure`); add a shutdown signal if a
+  clean DB flush/close on stop ever matters. Trigger: the systemd user
+  service item above, or a crash-safe-stop requirement.
 
 - **Hub transport fog** — the Hub is expected to reach Nodes over the LAN
   or through SSH tunnels; transport, token auth, and Node discovery are
