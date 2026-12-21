@@ -11,27 +11,63 @@ Performance dashboard for the local **Basalt** server running
 
 One Rust binary: a resident Tauri tray app on the desktop, `--headless` on
 servers. It polls Basalt once a second, persists every sample to SQLite, and
-serves a live dashboard on **http://127.0.0.1:8090**. Domain vocabulary lives
-in [GLOSSARY.md](GLOSSARY.md).
+serves a live dashboard on **http://127.0.0.1:8090**. The Python-era CLI is
+retired; `tests/parity` keeps the Rust port honest against the committed
+Python-era baseline. Domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md).
 
 ## Run
+
+### From a checkout (dev)
 
 Prerequisites: the Rust toolchain (1.100+) and Basalt up on
 `http://127.0.0.1:8080`.
 
 ```sh
 cd src-tauri
-cargo run                     # desktop tray app
-cargo run -- --headless       # headless: dashboard only, no window
+cargo run                  # desktop tray app (debug build)
+cargo run --release        # release binary
+cargo run -- --headless    # headless: dashboard only, no window
 ```
 
-Or install a release package (deb/rpm/tar.gz, NSIS, dmg from the Releases
-page; Arch: `makepkg -si` from the repo root).
+The first launch walks a three-question wizard — Basalt URL (with a
+connection test), Node name, start-at-login. The tray menu then shows Node
+name and Basalt liveness, with Show, Settings…, the Start-at-login toggle,
+and Quit.
 
-Flags: `--basalt-url URL` (default `http://127.0.0.1:8080`), `--port N`
-(default 8090), `--tick SECONDS` (default 1.0), `--db PATH` (default
-`monitor.db` in the per-platform data dir — `~/.local/share/home-lab-monitor/`
-on Linux), `--host` (default `127.0.0.1` — keep it local; there is no auth).
+### Installed package (Linux)
+
+From the [Releases](https://github.com/nishaq503/home-lab-monitor/releases)
+page: a `.deb` (apt) or `.rpm` (dnf) — both declare the WebKitGTK runtime
+dependencies — or the bare `.tar.gz` (x86_64) binary. Arch: `makepkg -si`
+from the repo root. Builds are unsigned: the first launch triggers an OS
+security dialog; the expected steps are repeated in every release's notes.
+Windows (NSIS) and macOS (arm64 dmg) artifacts ship from the same page.
+
+## Configuration
+
+`config.toml` in the per-platform config dir (`~/.config/home-lab-monitor/`
+on Linux) is the source of truth; CLI flags override the file, the file
+overrides defaults. A bad value degrades to the default with a logged
+warning instead of bricking startup.
+
+| key              | flag             | default                              |
+| ---------------- | ---------------- | ------------------------------------ |
+| `basalt_url`     | `--basalt-url`   | `http://127.0.0.1:8080`              |
+| `node_name`      | `--node-name`    | machine hostname                     |
+| `tick_s`         | `--tick`         | `1.0`                                |
+| `db_path`        | `--db`           | per-platform data dir + `monitor.db` |
+| `port`           | `--port`         | `8090`                               |
+| `host`           | `--host`         | `127.0.0.1`                          |
+| `cors_origin`    | `--cors-origin`  | unset (opt-in)                       |
+| `http_timeout_s` | `--http-timeout` | `3.0`                                |
+| `engine`         | `--engine`       | `basalt`                             |
+
+Keep `host` on loopback: the dashboard has no auth. A non-loopback host is
+honored but raises a persistent warning (tray tooltip + settings banner).
+There is deliberately no `autostart` key — the OS autostart plugin's state
+(the tray toggle) is truth. The Settings window edits `basalt_url` and
+`node_name` only, merge-saving them into the file and preserving
+hand-edited advanced keys.
 
 ## Desktop app as a systemd user service
 
@@ -83,7 +119,7 @@ Notes:
 
 ## What it records
 
-- **Ticks** — one row per successful poll (~45 columns): live prefill/decode
+- **Ticks** — one row per successful poll (52 metric columns, plus timestamp and Node name): live prefill/decode
   tok/s, KV cells used vs the elastic ceiling, conversation size (slot 0),
   VRAM used/total/peak + experts/kv/other parts, RAM used/total +
   experts/page-cache/other parts, prefix-cache hit %, expert lookups per
@@ -91,17 +127,25 @@ Notes:
   preemption and refusal counters, conversation-cache state, model state,
   uptime. Sources: `/metrics?format=prometheus`, `/v1/status`, `/slots`.
 - **Turns** — one row per Basalt request, harvested from `/api/monitor`
-  (Basalt's own ring keeps only the latest 100; the monitor backfills the
-  ring on start, then follows it): prompt total, new (read) vs cached
-  tokens, both phase speeds, TTFT, wall clock, draft acceptance, finish
-  state. This is the flat per-turn timeline on the dashboard — Basalt
-  records no conversation id, so turns are ordered, not grouped.
+  (Basalt's own ring keeps only the latest 100; every tick the monitor
+  upserts all turns the ring exposes, so stored history outlives the
+  ring): prompt total, new (read) vs cached tokens, both phase speeds,
+  TTFT, wall clock, draft acceptance, finish state. This is the flat
+  per-turn timeline on the dashboard — Basalt records no conversation id,
+  so turns are ordered, not grouped.
 
-Basalt keeps no time-series storage of its own, so `data/monitor.db` _is_
-the history. Ticks stop when Basalt is unreachable (no fake zeros); the
+Basalt keeps no time-series storage of its own, so the monitor's `monitor.db`
+_is_ the history. Ticks stop when Basalt is unreachable (no fake zeros); the
 turn harvest is best-effort.
 
 ## Data & pruning
+
+The DB lives in the per-platform data dir —
+`~/.local/share/home-lab-monitor/monitor.db` on Linux; `db_path` / `--db`
+overrides it. A Python-era `monitor.db` opened in place (the old
+`data/monitor.db` from a checkout) is rebuilt once on first open — tables
+renamed aside, every row copied under the Node name, atomically — so history
+survives the move off the CLI.
 
 Retention is **unlimited by design**. The dashboard footer shows the DB
 file size and row counts; the prune panel deletes everything older than a
@@ -120,7 +164,6 @@ home-lab-monitor/
 ├── .github/workflows/        # CI (hooks + harness tests), release, footprint trend
 ├── GLOSSARY.md               # domain vocabulary: tick, turn, prune, elastic ceiling
 ├── PKGBUILD                  # Arch package (makepkg -si)
-├── data/monitor.db           # SQLite (gitignored), WAL mode
 ├── docs/                     # ADRs, runbooks, future-work
 ├── frontend/                 # Tauri shell UI: wizard, settings (vanilla JS)
 ├── packaging/                # icons, release-notes template
