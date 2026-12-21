@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,9 @@ class CaptureError(RuntimeError):
 @dataclass(frozen=True)
 class CaptureOptions:
     monitor_cmd: list[str]  # e.g. [sys.executable, "-m", "home_lab_monitor"], or a Rust binary
+    # mode flags for the monitor command (ticket #18: bare invocation is
+    # the desktop shell, so headless parity passes ["--headless"])
+    monitor_args: list[str] = field(default_factory=list)
     tick_s: float = 0.5
     min_ticks: int = 3
     timeout_s: float = 30.0
@@ -147,7 +150,7 @@ def capture_bundle(out_dir: Path, opts: CaptureOptions) -> dict[str, Any]:
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
-            [*opts.monitor_cmd, "--basalt-url", stub_url, "--db", str(db_path), "--port", str(mon_port), "--tick", repr(opts.tick_s)],
+            [*opts.monitor_cmd, *opts.monitor_args, "--basalt-url", stub_url, "--db", str(db_path), "--port", str(mon_port), "--tick", repr(opts.tick_s)],
             cwd=REPO_ROOT,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

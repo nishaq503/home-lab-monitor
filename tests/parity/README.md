@@ -17,7 +17,9 @@ uv run python -m unittest discover -s tests -t .    # harness tests (drive real 
 
 The harness appends `--basalt-url/--db/--port/--tick` to the monitor command; a Rust
 slice passes its own binary via `--monitor` (same flag names assumed — see
-docs/future-work.md if they drift).
+docs/future-work.md if they drift). Mode flags go through repeatable `--monitor-arg`
+(e.g. `--monitor-arg=--headless` — since ticket #18 bare invocation launches the
+desktop shell, so headless parity must ask for it).
 
 ## Bundle layout
 

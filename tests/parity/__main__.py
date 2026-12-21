@@ -28,7 +28,7 @@ DEFAULT_BASELINE = REPO_ROOT / "tests" / "parity" / "baseline"
 
 
 def _cmd_capture(args: argparse.Namespace) -> int:
-    opts = CaptureOptions(monitor_cmd=args.monitor, tick_s=args.tick, min_ticks=args.min_ticks, timeout_s=args.timeout)
+    opts = CaptureOptions(monitor_cmd=args.monitor, monitor_args=args.monitor_arg, tick_s=args.tick, min_ticks=args.min_ticks, timeout_s=args.timeout)
     capture_bundle(args.out, opts)
     print(f"captured bundle: {args.out}")
     return 0
@@ -49,7 +49,7 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
     if args.out.exists():
         print(f"refusing to overwrite existing {args.out}; remove it or pass --out", file=sys.stderr)
         return 2
-    opts = CaptureOptions(monitor_cmd=args.monitor, tick_s=args.tick, min_ticks=args.min_ticks, timeout_s=args.timeout)
+    opts = CaptureOptions(monitor_cmd=args.monitor, monitor_args=args.monitor_arg, tick_s=args.tick, min_ticks=args.min_ticks, timeout_s=args.timeout)
     capture_bundle(args.out, opts)
     print(f"baseline captured: {args.out}")
     tmp = Path(tempfile.mkdtemp(prefix="parity-repro-"))
@@ -90,6 +90,13 @@ def main(argv: list[str] | None = None) -> int:
             default=DEFAULT_MONITOR,
             metavar="ARG",
             help="monitor command; the harness appends --basalt-url/--db/--port/--tick",
+        )
+        sp.add_argument(
+            "--monitor-arg",
+            action="append",
+            default=[],
+            metavar="ARG",
+            help="extra argument for the monitor command (e.g. --headless); repeatable",
         )
         sp.add_argument("--tick", type=float, default=0.5, help="tick interval seconds (default: %(default)s)")
         sp.add_argument("--min-ticks", type=int, default=3, help="ticks to wait for before capturing (default: %(default)s)")
