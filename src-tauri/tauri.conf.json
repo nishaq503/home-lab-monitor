@@ -35,6 +35,11 @@
       "rpm": {
         "depends": ["webkit2gtk4.1", "libayatana-appindicator-gtk3"]
       }
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
     }
   }
 }

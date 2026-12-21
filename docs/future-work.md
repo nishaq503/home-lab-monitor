@@ -150,3 +150,18 @@
   today; the compatibility shim will eventually go away. Trigger: the actions
   fail on a workflow run, or a maintained major ships — bump the pins in
   `.github/workflows/release.yml`.
+- **Windows/macOS release jobs unverified until the first tag** —
+  `build-windows` / `build-macos` in release.yml have never run (no `v*`
+  tag yet), and a cross-target pre-check from Linux is not possible:
+  rusqlite `bundled` compiles SQLite with the host toolchain, so the
+  Windows target needs MSVC and macOS needs the SDK. Static analysis
+  cleared the known landmine — the `linux-ksni` feature chains to
+  tray-icon's `ksni` dependency, which is Unix-target-gated, so it is
+  inert on Windows/macOS — but the first compile is the real test.
+  Trigger: the first `v*` tag run; fix-forward if a job breaks, then
+  smoke-test per the issue #22 comment.
+- **Release-notes template is static** —
+  `packaging/release-notes-template.md` repeats the per-OS unsigned
+  first-launch steps on every release (issue #22); its platform list is
+  only as current as the last edit. Trigger: adding or removing a
+  platform artifact — update the template in the same commit.
