@@ -2,8 +2,12 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "home-lab-monitor",
   "identifier": "com.najibishaq.home-lab-monitor",
+  "build": {
+    "frontendDist": "../frontend"
+  },
   "app": {
     "windows": [],
+    "withGlobalTauri": true,
     "security": {
       "csp": null
     }

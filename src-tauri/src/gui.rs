@@ -1,20 +1,46 @@
 //! Resident desktop shell (ticket #18, spec #13 "Serving and
 //! residency"): owner/attach startup probe, Tauri v2 window on the
 //! in-process dashboard, tray menu, hide-on-close, and single-instance
-//! handoff. API shapes verified by the #12 footprint spike.
+//! handoff. Ticket #19 (ADR-0003) adds the first-run wizard, the
+//! settings window, and tray chrome — Node name and Basalt liveness —
+//! over the same shell. API shapes verified by the #12 footprint spike.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use home_lab_monitor::{collector, config, server, shell, store};
-use tauri::menu::{Menu, MenuItem};
+use serde_json::{Value, json};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 
 /// Window label — the single-instance handoff and tray "Show" target it.
 const WINDOW_LABEL: &str = "main";
+/// First-run wizard window label (ticket #19).
+const WIZARD_LABEL: &str = "wizard";
+/// Settings window label (ticket #19).
+const SETTINGS_LABEL: &str = "settings";
+/// Tray chrome refresh period in seconds (ticket #19).
+const TRAY_REFRESH_S: u64 = 2;
+
+/// Per-launch shell state: CLI flags stay authoritative, and every
+/// command re-resolves config from them, so the wizard's file write is
+/// picked up without stale state.
+struct ShellState {
+    flags: config::Flags,
+}
+
+/// Tray menu items the refresh loop rewrites (ticket #19 chrome).
+struct TrayChrome {
+    node: MenuItem<tauri::Wry>,
+    liveness: MenuItem<tauri::Wry>,
+}
 
 /// Start the resident shell: probe the configured port (the owner/
 /// attach lock), start the backend in owner mode, then run the Tauri
-/// app — window, tray, single-instance handoff.
+/// app — window, tray, single-instance handoff. With no config file the
+/// first-run wizard owns the launch instead (ticket #19): the backend
+/// starts when the wizard finishes.
 pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     let resolution = config::load(flags);
     for warning in &resolution.warnings {
@@ -28,16 +54,21 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
     }
 
-    match shell::probe(&cfg.host, cfg.port)? {
-        shell::InstanceMode::Owner => start_backend(cfg)?,
-        shell::InstanceMode::Attach => tracing::info!(
-            "home-lab-monitor: {}:{} held by a running monitor — attaching",
-            cfg.host,
-            cfg.port
-        ),
-    }
+    // First-run gate (ADR-0003): the wizard runs exactly when no config
+    // file exists; skipping it writes the defaults and takes the same
+    // finish path.
+    let wizard = !config::config_file_path().is_some_and(|path| path.exists());
 
-    let url: tauri::Url = shell::window_url(&cfg.host, cfg.port).parse()?;
+    if !wizard {
+        match shell::probe(&cfg.host, cfg.port)? {
+            shell::InstanceMode::Owner => start_backend(cfg)?,
+            shell::InstanceMode::Attach => tracing::info!(
+                "home-lab-monitor: {}:{} held by a running monitor — attaching",
+                cfg.host,
+                cfg.port
+            ),
+        }
+    }
 
     tauri::Builder::default()
         // Single-instance plugin registered first (spec #13): a second
@@ -45,32 +76,102 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main(app);
         }))
+        // Start-at-login state lives only in the OS mechanism (ADR-0003,
+        // no config key): LaunchAgent on macOS, XDG .desktop on Linux,
+        // HKCU Run key on Windows.
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .manage(ShellState {
+            flags: flags.clone(),
+        })
+        .invoke_handler(tauri::generate_handler![
+            wizard_initial,
+            wizard_test,
+            wizard_finish,
+            settings_load,
+            settings_save,
+            settings_set_autostart
+        ])
         .setup(move |app| {
-            let window =
-                WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(url.clone()))
-                    .title("home-lab-monitor")
-                    .inner_size(1280.0, 860.0)
-                    .build()?;
-            // Close ≠ quit (spec #13): hiding keeps poller and server
-            // alive, so history never gaps when the dashboard is closed.
-            let win = window.clone();
-            window.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    // A failed hide is non-fatal: the app stays resident
-                    // either way, the window simply remains visible.
-                    let _ = win.hide();
-                }
-            });
+            if wizard {
+                open_wizard(app.handle())?;
+            } else {
+                open_dashboard(app.handle())?;
+            }
             let tray = build_tray(app)?;
             // The tray lives as long as its handle: dropping the
             // TrayIcon removes the icon, so manage keeps it alive for
             // the app's lifetime.
             app.manage(tray);
+            spawn_tray_updates(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())?;
     Ok(())
+}
+
+/// Open the dashboard window (spec #13): the in-process server's URL in
+/// owner mode, the running instance's in attach mode. Close ≠ quit —
+/// hiding keeps poller and server alive, so history never gaps when the
+/// dashboard is closed. Shared by the normal launch and the wizard
+/// finish (ticket #19); the guard keeps a second call from double-opening.
+fn open_dashboard(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if app.get_webview_window(WINDOW_LABEL).is_some() {
+        return Ok(());
+    }
+    let resolution = config::load(&app.state::<ShellState>().flags);
+    let url: tauri::Url = shell::window_url(&resolution.config.host, resolution.config.port)
+        .parse()
+        .map_err(tauri::Error::InvalidUrl)?;
+    let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(url))
+        .title("home-lab-monitor")
+        .inner_size(1280.0, 860.0)
+        .build()?;
+    let win = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            // A failed hide is non-fatal: the app stays resident
+            // either way, the window simply remains visible.
+            let _ = win.hide();
+        }
+    });
+    Ok(())
+}
+
+/// Open the first-run wizard window (ticket #19): the three questions
+/// on one page. Finish writes the config, starts collecting, and opens
+/// the dashboard from the `wizard_finish` command.
+fn open_wizard(app: &tauri::AppHandle) -> tauri::Result<()> {
+    WebviewWindowBuilder::new(app, WIZARD_LABEL, WebviewUrl::App("wizard.html".into()))
+        .title("home-lab-monitor — first run")
+        .inner_size(560.0, 680.0)
+        .resizable(false)
+        .build()?;
+    Ok(())
+}
+
+/// Open (or focus) the settings window (ticket #19): the general-tier
+/// knobs; saves merge into the config file.
+fn open_settings(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(SETTINGS_LABEL) {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    // Failure is non-fatal beyond the window not appearing: the app
+    // stays resident either way.
+    if let Err(e) =
+        WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("settings.html".into()))
+            .title("home-lab-monitor — settings")
+            .inner_size(520.0, 600.0)
+            .resizable(false)
+            .build()
+    {
+        tracing::error!("settings window failed to open: {e}");
+    }
 }
 
 /// Owner mode: open the store and run poller + in-process server
@@ -104,16 +205,33 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Tray icon with Show/Quit menu (spec #13). Linux shows the tray icon
-/// only when a menu is set — the menu is set on every platform.
+/// Tray icon (spec #13 + ticket #19 chrome): Node name and Basalt
+/// liveness lines, then Show / Settings… / Quit. Linux shows the tray
+/// icon only when a menu is set — the menu is set on every platform.
 fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
+    let resolution = config::load(&app.state::<ShellState>().flags);
+    let node = MenuItem::with_id(
+        app,
+        "node",
+        format!("Node: {}", resolution.config.node_name),
+        false,
+        None::<&str>,
+    )?;
+    let liveness = MenuItem::with_id(app, "liveness", "Basalt: …", false, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&node, &liveness, &separator, &show, &settings, &quit],
+    )?;
     let mut builder = tauri::tray::TrayIconBuilder::new()
         .menu(&menu)
+        .tooltip(tray_tooltip(&resolution))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main(app),
+            "settings" => open_settings(app),
             "quit" => app.exit(0),
             _ => {}
         });
@@ -124,7 +242,66 @@ fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
         // builds and the menu remains the visibility path.
         tracing::warn!("no window icon embedded — tray icon unset");
     }
+    app.manage(TrayChrome {
+        node,
+        liveness: liveness.clone(),
+    });
     builder.build(app.handle())
+}
+
+/// Tray tooltip (ADR-0003 host guardrail): app + Node name, plus the
+/// persistent no-auth warning when the configured host is not loopback.
+fn tray_tooltip(resolution: &config::Resolution) -> String {
+    let warning = if resolution.non_loopback_host {
+        format!(
+            " · warning: dashboard exposed on {}:{} (no auth)",
+            resolution.config.host, resolution.config.port
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "home-lab-monitor — {}{warning}",
+        resolution.config.node_name
+    )
+}
+
+/// Keep the tray chrome current (ticket #19): Node name from the
+/// resolved config, Basalt liveness from the dashboard's
+/// `/api/snapshot` — the same up/error state the dashboard reads — on a
+/// two-second tick. One code path covers owner and attach modes; a
+/// fetch failure (wizard pending, server down) reads as waiting.
+fn spawn_tray_updates(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(1)))
+            .build()
+            .into();
+        loop {
+            std::thread::sleep(Duration::from_secs(TRAY_REFRESH_S));
+            let chrome = app.state::<TrayChrome>();
+            let resolution = config::load(&app.state::<ShellState>().flags);
+            let _ = chrome
+                .node
+                .set_text(format!("Node: {}", resolution.config.node_name));
+            let url = format!(
+                "{}/api/snapshot",
+                shell::window_url(&resolution.config.host, resolution.config.port)
+            );
+            let text = agent
+                .get(&url)
+                .call()
+                .and_then(|mut resp| resp.body_mut().read_to_string())
+                .ok()
+                .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+                .and_then(|snapshot| snapshot.get("monitor").cloned())
+                .map_or_else(
+                    || "Basalt: …".to_string(),
+                    |monitor| liveness_text(&monitor),
+                );
+            let _ = chrome.liveness.set_text(text);
+        }
+    });
 }
 
 /// Show and focus the main window: the single-instance handoff target
@@ -134,5 +311,235 @@ fn show_main(app: &tauri::AppHandle) {
         // Failures are non-fatal: the window may already be gone.
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+/// Wizard prefill (ticket #19): resolved defaults for the three
+/// questions — Basalt URL, Node name (hostname), and the autostart
+/// plugin's current state (a fresh machine answers off).
+#[tauri::command]
+fn wizard_initial(app: tauri::AppHandle) -> Result<Value, String> {
+    let resolution = config::load(&app.state::<ShellState>().flags);
+    let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
+    Ok(json!({
+        "basaltUrl": resolution.config.basalt_url,
+        "nodeName": resolution.config.node_name,
+        "autostart": autostart,
+    }))
+}
+
+/// Probe `{basalt_url}/health` (ADR-0003) so a wrong Basalt URL surfaces
+/// before the wizard finishes, not after.
+#[tauri::command]
+fn wizard_test(app: tauri::AppHandle, basalt_url: &str) -> Result<(), String> {
+    let url = basalt_url.trim();
+    if url.is_empty() {
+        return Err("Basalt URL is empty".into());
+    }
+    let timeout_s = config::load(&app.state::<ShellState>().flags)
+        .config
+        .http_timeout_s;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
+        .build()
+        .into();
+    let health = format!("{}/health", url.trim_end_matches('/'));
+    agent
+        .get(&health)
+        .call()
+        .map(|_| ())
+        .map_err(|e| format!("{health}: {e}"))
+}
+
+/// Finish the wizard (ticket #19): write the config file — skipped or
+/// empty answers fall back to resolved defaults — enable autostart when
+/// chosen, then take the normal launch path: probe the port, start
+/// collecting in owner mode, open the dashboard, close the wizard.
+#[tauri::command]
+fn wizard_finish(
+    app: tauri::AppHandle,
+    basalt_url: Option<String>,
+    node_name: Option<String>,
+    autostart: bool,
+) -> Result<(), String> {
+    let flags = app.state::<ShellState>().flags.clone();
+    let resolution = config::load(&flags);
+    let url = trimmed_answer(basalt_url).unwrap_or_else(|| resolution.config.basalt_url.clone());
+    let node = trimmed_answer(node_name).unwrap_or_else(|| resolution.config.node_name.clone());
+
+    let path = config::config_file_path().ok_or("no config directory on this platform")?;
+    config::save_general(&path, &url, &node)?;
+    if autostart {
+        app.autolaunch().enable().map_err(|e| e.to_string())?;
+    }
+
+    // The written file is now the source of truth: re-resolve and run
+    // the normal launch path against it.
+    let resolution = config::load(&flags);
+    let cfg = &resolution.config;
+    if cfg.port == 0 {
+        return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
+    }
+    match shell::probe(&cfg.host, cfg.port) {
+        Ok(shell::InstanceMode::Owner) => start_backend(cfg).map_err(|e| e.to_string())?,
+        Ok(shell::InstanceMode::Attach) => tracing::info!(
+            "home-lab-monitor: {}:{} held by a running monitor — attaching",
+            cfg.host,
+            cfg.port
+        ),
+        Err(e) => return Err(format!("port probe failed: {e}")),
+    }
+    // Dashboard before wizard close: destroying the only window before
+    // the dashboard exists would end the app (last-window-closed exit).
+    open_dashboard(&app).map_err(|e| e.to_string())?;
+    if let Some(wizard) = app.get_webview_window(WIZARD_LABEL) {
+        let _ = wizard.destroy();
+    }
+    Ok(())
+}
+
+/// Trim a user-supplied wizard answer; empty or whitespace-only becomes
+/// None so the caller falls back to the resolved default.
+fn trimmed_answer(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Settings window prefill (ticket #19): current general-tier values,
+/// the Node-name lock (DB stamp exists → disabled), autostart state,
+/// and the non-loopback host guardrail.
+#[tauri::command]
+fn settings_load(app: tauri::AppHandle) -> Result<Value, String> {
+    let resolution = config::load(&app.state::<ShellState>().flags);
+    let cfg = &resolution.config;
+    let stamped = store::stamped_node_name(&cfg.db_path).map_err(|e| e.to_string())?;
+    let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
+    Ok(json!({
+        "basaltUrl": cfg.basalt_url,
+        "nodeName": stamped.clone().unwrap_or_else(|| cfg.node_name.clone()),
+        "nodeLocked": stamped.is_some(),
+        "autostart": autostart,
+        "nonLoopback": resolution.non_loopback_host,
+        "exposedTarget": format!("{}:{}", cfg.host, cfg.port),
+    }))
+}
+
+/// Merge-save the general tier into config.toml (ticket #19, ADR-0003):
+/// hand-edited advanced keys survive verbatim. The Node name refuses to
+/// move once the DB stamp exists (rename stays a future operation).
+/// Basalt URL and Node name apply at restart — the UI labels them.
+#[tauri::command]
+fn settings_save(app: tauri::AppHandle, basalt_url: &str, node_name: &str) -> Result<(), String> {
+    let url = basalt_url.trim();
+    let node = node_name.trim();
+    if url.is_empty() {
+        return Err("Basalt URL is empty".into());
+    }
+    if node.is_empty() {
+        return Err("Node name is empty".into());
+    }
+    let resolution = config::load(&app.state::<ShellState>().flags);
+    let stamped =
+        store::stamped_node_name(&resolution.config.db_path).map_err(|e| e.to_string())?;
+    if stamped.is_some() && node != resolution.config.node_name.trim() {
+        return Err("Node name is locked once stamped into the database".into());
+    }
+    let path = config::config_file_path().ok_or("no config directory on this platform")?;
+    config::save_general(&path, url, node)
+}
+
+/// Start-at-login toggle (ticket #19): the autostart plugin's state is
+/// the truth (ADR-0003 — no config key); registration takes effect at
+/// the next login.
+#[tauri::command]
+fn settings_set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable().map_err(|e| e.to_string())
+    } else {
+        manager.disable().map_err(|e| e.to_string())
+    }
+}
+
+/// Basalt liveness line for the tray menu, from the `/api/snapshot`
+/// `monitor` payload — the same up/error state the dashboard reads
+/// (research: resident-tray-mechanics). Up with age while ticks flow,
+/// down with the failed pass's error (truncated) otherwise, waiting
+/// before the first pass settles.
+fn liveness_text(monitor: &serde_json::Value) -> String {
+    const MAX_ERROR_CHARS: usize = 60;
+    if monitor.get("up").and_then(serde_json::Value::as_bool) == Some(true) {
+        return match monitor.get("age_s").and_then(serde_json::Value::as_f64) {
+            Some(age) => format!("Basalt: up · {age:.0}s ago"),
+            None => "Basalt: up".to_string(),
+        };
+    }
+    if let Some(error) = monitor.get("error").and_then(serde_json::Value::as_str) {
+        let count = error.chars().count();
+        let mut text: String = error.chars().take(MAX_ERROR_CHARS).collect();
+        if count > MAX_ERROR_CHARS {
+            text.push('…');
+        }
+        return format!("Basalt: down — {text}");
+    }
+    "Basalt: …".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn liveness_text_reports_up_with_age() {
+        let m = json!({"up": true, "age_s": 2.4, "error": null});
+        assert_eq!(liveness_text(&m), "Basalt: up · 2s ago");
+    }
+
+    #[test]
+    fn liveness_text_reports_up_without_age() {
+        let m = json!({"up": true, "age_s": null, "error": null});
+        assert_eq!(liveness_text(&m), "Basalt: up");
+    }
+
+    #[test]
+    fn liveness_text_reports_down_with_error() {
+        let m = json!({"up": false, "age_s": null, "error": "connection refused"});
+        assert_eq!(liveness_text(&m), "Basalt: down — connection refused");
+    }
+
+    #[test]
+    fn liveness_text_reports_waiting_before_first_pass() {
+        let m = json!({"up": false, "age_s": null, "error": null});
+        assert_eq!(liveness_text(&m), "Basalt: …");
+    }
+
+    #[test]
+    fn liveness_text_truncates_long_errors() {
+        let m = json!({"up": false, "error": "x".repeat(100)});
+        let t = liveness_text(&m);
+        assert!(t.starts_with("Basalt: down — "));
+        assert!(t.ends_with('…'));
+        assert!(t.chars().count() <= 80);
+    }
+
+    #[test]
+    fn tray_tooltip_names_node_and_warns_only_on_exposure() {
+        let defaults = config::Defaults {
+            db_path: "/tmp/monitor.db".into(),
+            node_name: "lab-node".into(),
+        };
+        let quiet = config::resolve(None, &config::Flags::default(), &defaults);
+        assert_eq!(tray_tooltip(&quiet), "home-lab-monitor — lab-node");
+        let exposed = config::resolve(
+            Some("host = \"0.0.0.0\""),
+            &config::Flags::default(),
+            &defaults,
+        );
+        assert!(exposed.non_loopback_host);
+        assert!(
+            tray_tooltip(&exposed).contains("warning: dashboard exposed on 0.0.0.0:8090 (no auth)")
+        );
     }
 }

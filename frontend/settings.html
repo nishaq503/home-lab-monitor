@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>home-lab-monitor — settings</title>
+    <link rel="stylesheet" href="shell.css" />
+    <script src="shell.js"></script>
+  </head>
+  <body>
+    <form id="settings">
+      <h1>Settings</h1>
+      <p class="sub">General knobs. Advanced settings stay hand-editable in the config file.</p>
+
+      <p class="banner" id="exposure" hidden></p>
+
+      <div class="q">
+        <label for="basalt-url">Basalt URL</label>
+        <input id="basalt-url" type="text" spellcheck="false" />
+      </div>
+
+      <div class="q">
+        <label for="node-name">Node name</label>
+        <input id="node-name" type="text" spellcheck="false" />
+        <p class="hint" id="node-hint"></p>
+      </div>
+
+      <div class="q">
+        <label class="check" for="autostart">
+          <input id="autostart" type="checkbox" />
+          Start at login
+        </label>
+        <p class="hint">Applies immediately; effective at the next login.</p>
+      </div>
+
+      <p class="hint">Basalt URL and Node name apply after restart.</p>
+
+      <div class="actions">
+        <button id="save" type="submit" class="active">Save</button>
+      </div>
+      <p class="hint" id="status" aria-live="polite"></p>
+    </form>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+
+      invoke("settings_load")
+        .then((s) => {
+          $("basalt-url").value = s.basaltUrl;
+          $("node-name").value = s.nodeName;
+          $("autostart").checked = s.autostart;
+          if (s.nodeLocked) {
+            $("node-name").disabled = true;
+            $("node-hint").textContent = "Locked — already stamped into the database.";
+          }
+          if (s.nonLoopback) {
+            $("exposure").textContent = `Dashboard exposed on ${s.exposedTarget} — no auth.`;
+            $("exposure").hidden = false;
+          }
+        })
+        .catch((e) => setStatus($("status"), String(e), "bad"));
+
+      $("autostart").addEventListener("change", async (ev) => {
+        try {
+          await invoke("settings_set_autostart", { enabled: ev.target.checked });
+          setStatus($("status"), "Start at login updated.", "ok");
+        } catch (e) {
+          ev.target.checked = !ev.target.checked;
+          setStatus($("status"), String(e), "bad");
+        }
+      });
+
+      $("settings").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        $("save").disabled = true;
+        try {
+          await invoke("settings_save", {
+            basaltUrl: $("basalt-url").value,
+            nodeName: $("node-name").value,
+          });
+          setStatus($("status"), "Saved. Restart to apply Basalt URL and Node name.", "ok");
+        } catch (e) {
+          setStatus($("status"), String(e), "bad");
+        } finally {
+          $("save").disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>

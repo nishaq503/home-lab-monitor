@@ -1044,6 +1044,38 @@ fn stored_node_name(conn: &Connection) -> Result<Option<String>, StoreError> {
     }
 }
 
+/// Stamped Node name at `path`, or `None` while the DB (or its stamp) does
+/// not exist yet — the settings window's Node-name lock (ticket #19,
+/// ADR-0002: editable until the DB stamp exists). Read-only: never
+/// creates the file, never stamps ([`Store::open`] is the stenter).
+///
+/// # Errors
+///
+/// The DB exists but cannot be opened or read read-only.
+pub fn stamped_node_name(path: &Path) -> Result<Option<String>, StoreError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let has_meta: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type='table' AND name='meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    match conn.query_row(
+        &format!("SELECT value FROM meta WHERE key = '{NODE_KEY}'"),
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// True when DB carries Python-era tables: `ticks` table without reserved
 /// `node` column.
 fn is_legacy(conn: &Connection) -> Result<bool, StoreError> {
@@ -1506,5 +1538,29 @@ mod tests {
         let again = Store::open(&path, "other-node").expect("other reopen");
         assert_eq!(again.node_name(), "legacy-node");
         assert!(again.latest_tick().expect("latest").is_some());
+    }
+
+    #[test]
+    fn stamped_node_name_reports_stamp_state_without_creating_or_stamping() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = dir.path().join("monitor.db");
+        // Missing DB: Node name stays editable, and the check creates nothing.
+        assert_eq!(stamped_node_name(&db).expect("check"), None);
+        assert!(!db.exists());
+        // Opening a store stamps the supplied name once.
+        let store = Store::open(&db, "lab-node").expect("open");
+        assert_eq!(store.node_name(), "lab-node");
+        assert_eq!(
+            stamped_node_name(&db).expect("check"),
+            Some("lab-node".to_string())
+        );
+        // A later open with another name never overrides the stamp.
+        drop(store);
+        let again = Store::open(&db, "other-node").expect("reopen");
+        assert_eq!(again.node_name(), "lab-node");
+        assert_eq!(
+            stamped_node_name(&db).expect("check"),
+            Some("lab-node".to_string())
+        );
     }
 }

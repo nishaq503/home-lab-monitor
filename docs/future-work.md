@@ -115,3 +115,16 @@
   Trigger: a user report that the re-shown window is not focused; the
   fix is a focus retry after the map round-trip or compositor-side
   activation.
+- **Windows autostart registration mode** — ticket #19 wires start-at-login
+  through `tauri-plugin-autostart`, whose Windows backend registers the
+  auto-launch (HKCU Run) form by default; the spec's `CurrentUser` startup
+  wording is not exposed by the plugin's init. #20 owns per-platform
+  mechanism verification and can pin the mode there if the Run key is
+  unacceptable. Trigger: #20's platform verification pass.
+- **Command-signature clippy noise** — every `#[tauri::command]` takes
+  `app: tauri::AppHandle` by value (tauri injects it via a by-value
+  `CommandArg` impl), so `cargo clippy` pedantic-warns
+  `needless_pass_by_value` six times in `src-tauri/src/gui.rs`; clippy's
+  `&AppHandle` suggestion does not compile. String/bool args were switched
+  to `&str`/Copy to clear their warnings. Trigger: tauri growing reference
+  injection, or the lint-policy item settling command signatures.

@@ -1,0 +1,176 @@
+/* home-lab-monitor shell UI (ticket #19): same tokens as the frozen
+   dashboard (home_lab_monitor/web/style.css), form primitives only. */
+:root {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --card: #171a21;
+  --border: #262b36;
+  --fg: #e6e9ef;
+  --muted: #9aa3b2;
+  --accent: #5cc8ff;
+  --ok: #7de08d;
+  --bad: #ff8f8f;
+  --warn: #ffc861;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    14px/1.45 system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+  display: flex;
+  justify-content: center;
+  padding: 1.75rem 1.5rem;
+  caret-color: var(--accent);
+}
+
+::selection {
+  background: rgb(92 200 255 / 0.35);
+}
+
+form {
+  width: 100%;
+  max-width: 430px;
+}
+
+h1 {
+  font-size: 1.05rem;
+  margin: 0 0 0.3rem;
+}
+
+.sub {
+  color: var(--muted);
+  font-size: 0.86rem;
+  margin: 0 0 1.6rem;
+}
+
+.q {
+  margin-bottom: 1.3rem;
+}
+
+.q > label {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+
+.q label.check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+}
+
+input[type="text"] {
+  width: 100%;
+  background: var(--card);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.42rem 0.6rem;
+  font: inherit;
+}
+
+input[type="text"]:disabled {
+  color: var(--muted);
+  background: #12151b;
+}
+
+.row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.row input {
+  flex: 1;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.78rem;
+  margin: 0.35rem 0 0;
+  min-height: 1.1em;
+}
+
+.hint.ok {
+  color: var(--ok);
+}
+
+.hint.bad {
+  color: var(--bad);
+}
+
+.banner {
+  border: 1px solid #6e5a2e;
+  background: #262019;
+  color: var(--warn);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8rem;
+  margin: 0 0 1.3rem;
+}
+
+button {
+  background: #232a36;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.38rem 0.85rem;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+
+button:hover {
+  background: #2b3442;
+}
+
+button.active {
+  background: var(--accent);
+  color: #08111f;
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+button.ghost {
+  background: transparent;
+  color: var(--muted);
+}
+
+button.ghost:hover {
+  color: var(--fg);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.actions {
+  display: flex;
+  gap: 0.6rem;
+  margin-top: 1.6rem;
+}
