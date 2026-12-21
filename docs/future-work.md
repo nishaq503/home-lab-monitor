@@ -135,12 +135,6 @@
   to `&str`/Copy to clear their warnings. Trigger: tauri growing reference
   injection, or the lint-policy item settling command signatures.
 
-- **Release workflow end-to-end** — #21 ships `.github/workflows/release.yml`
-  (tag-version guard, tauri-action matrix, SHA256SUMS, `gh release create`)
-  and a root PKGBUILD verified locally with `makepkg`, but the workflow only
-  executes on the first `v*` tag push — which also publishes a real release.
-  Trigger: the first v0.1.0 tag; watch both runners, the tag-version guard,
-  and that SHA256SUMS.txt covers every asset.
 - **PKGBUILD builds the checkout in place** — `source=()` + `$startdir` so
   `makepkg -si` works from a clone with no tag yet; pkgver is derived from
   src-tauri/Cargo.toml. This is not an AUR-style tag-archive PKGBUILD (AUR is
@@ -150,3 +144,9 @@
   `webkit2gtk4.1` + `libayatana-appindicator-gtk3` (Fedora naming); other rpm
   distros may name the appindicator library differently or need EPEL. Trigger:
   a report of rpm install failure off Fedora — map per-distro package names.
+- **Artifact actions pinned to a deprecated Node runtime** — the release
+  workflow's `actions/upload-artifact@v4` / `download-artifact@v4` run on
+  deprecated Node 20 and the runner force-migrates them to Node 24. They work
+  today; the compatibility shim will eventually go away. Trigger: the actions
+  fail on a workflow run, or a maintained major ships — bump the pins in
+  `.github/workflows/release.yml`.
