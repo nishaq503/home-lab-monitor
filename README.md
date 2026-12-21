@@ -30,6 +30,54 @@ Flags: `--basalt-url URL` (default `http://127.0.0.1:8080`), `--port N`
 `data/monitor.db`), `--host` (default `127.0.0.1` — keep it local; there is
 no auth).
 
+## Desktop app as a systemd user service
+
+The desktop app (Rust/Tauri, `src-tauri/`) can run as a systemd **user**
+service: it survives terminal and agent sessions and restarts on crash.
+`ExecStart` below is the repo's release build (`cargo build --release`
+inside `src-tauri/`); for an installed package use
+`/usr/bin/home-lab-monitor`.
+
+Write `~/.config/systemd/user/home-lab-monitor.service`:
+
+```ini
+[Unit]
+Description=Home lab monitor (Basalt tray dashboard)
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<you>/Projects/home-lab-monitor
+ExecStart=/home/<you>/Projects/home-lab-monitor/src-tauri/target/release/home-lab-monitor
+# Desktop-session env a user service does not inherit:
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_SESSION_TYPE=wayland
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Then:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start home-lab-monitor   # also: stop | restart | status
+journalctl --user -u home-lab-monitor -f  # logs
+```
+
+Notes:
+
+- **Not enabled at login.** The app's tray "start at login" toggle (XDG
+  autostart) is the login path; enabling both double-launches — the second
+  instance attaches to the first (single-instance by dashboard port). Use
+  `systemctl --user enable home-lab-monitor` only if you skip the toggle.
+- `WAYLAND_DISPLAY=wayland-0` is hardcoded; update it if your session's
+  socket name changes after a re-login.
+- The service holds the dashboard port (default 8090); stop it before
+  starting another monitor on the same port.
+
 ## What it records
 
 - **Ticks** — one row per successful poll (~45 columns): live prefill/decode
