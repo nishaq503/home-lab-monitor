@@ -3,14 +3,16 @@
 //! in-process dashboard, tray menu, hide-on-close, and single-instance
 //! handoff. Ticket #19 (ADR-0003) adds the first-run wizard, the
 //! settings window, and tray chrome — Node name and Basalt liveness —
-//! over the same shell. API shapes verified by the #12 footprint spike.
+//! over the same shell. Ticket #20 adds the tray start-at-login
+//! checkbox mirroring the autostart plugin. API shapes verified by the
+//! #12 footprint spike.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use home_lab_monitor::{collector, config, server, shell, store};
 use serde_json::{Value, json};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 
@@ -30,10 +32,12 @@ struct ShellState {
     flags: config::Flags,
 }
 
-/// Tray menu items the refresh loop rewrites (ticket #19 chrome).
+/// Tray menu items the refresh loop rewrites (ticket #19 chrome) and
+/// mirrors (ticket #20 autostart checkbox).
 struct TrayChrome {
     node: MenuItem<tauri::Wry>,
     liveness: MenuItem<tauri::Wry>,
+    autostart: CheckMenuItem<tauri::Wry>,
 }
 
 /// Start the resident shell: probe the configured port (the owner/
@@ -205,9 +209,11 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Tray icon (spec #13 + ticket #19 chrome): Node name and Basalt
-/// liveness lines, then Show / Settings… / Quit. Linux shows the tray
-/// icon only when a menu is set — the menu is set on every platform.
+/// Tray icon (spec #13 + tickets #19–20): Node name and Basalt
+/// liveness lines, then Show / Settings… / Start at login / Quit. The
+/// checkbox opens on the plugin's registered state (default off,
+/// ticket #20). Linux shows the tray icon only when a menu is set —
+/// the menu is set on every platform.
 fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
     let resolution = config::load(&app.state::<ShellState>().flags);
     let node = MenuItem::with_id(
@@ -221,10 +227,20 @@ fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
     let separator = PredefinedMenuItem::separator(app)?;
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let autostart = CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "Start at login",
+        true,
+        app.autolaunch().is_enabled().unwrap_or(false),
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&node, &liveness, &separator, &show, &settings, &quit],
+        &[
+            &node, &liveness, &separator, &show, &settings, &autostart, &quit,
+        ],
     )?;
     let mut builder = tauri::tray::TrayIconBuilder::new()
         .menu(&menu)
@@ -232,6 +248,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main(app),
             "settings" => open_settings(app),
+            "autostart" => toggle_autostart(app),
             "quit" => app.exit(0),
             _ => {}
         });
@@ -245,8 +262,29 @@ fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
     app.manage(TrayChrome {
         node,
         liveness: liveness.clone(),
+        autostart: autostart.clone(),
     });
     builder.build(app.handle())
+}
+
+/// Tray autostart toggle (ticket #20): the plugin's registration stays
+/// the truth (ADR-0003), so the click inverts the registered state —
+/// not the checkbox, which only mirrors it. A failed toggle leaves the
+/// check alone; the refresh loop re-syncs within one tick.
+fn toggle_autostart(app: &tauri::AppHandle) {
+    let manager = app.autolaunch();
+    let enabled = manager.is_enabled().unwrap_or(false);
+    let result = if enabled {
+        manager.disable()
+    } else {
+        manager.enable()
+    };
+    match result {
+        Ok(()) => {
+            let _ = app.state::<TrayChrome>().autostart.set_checked(!enabled);
+        }
+        Err(e) => tracing::warn!("start-at-login toggle failed: {e}"),
+    }
 }
 
 /// Tray tooltip (ADR-0003 host guardrail): app + Node name, plus the
@@ -270,7 +308,10 @@ fn tray_tooltip(resolution: &config::Resolution) -> String {
 /// resolved config, Basalt liveness from the dashboard's
 /// `/api/snapshot` — the same up/error state the dashboard reads — on a
 /// two-second tick. One code path covers owner and attach modes; a
-/// fetch failure (wizard pending, server down) reads as waiting.
+/// fetch failure (wizard pending, server down) reads as waiting. The
+/// autostart checkbox mirrors the plugin's registration on the same
+/// tick (ticket #20), so settings-window and wizard toggles surface
+/// here without an event channel.
 fn spawn_tray_updates(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -300,6 +341,9 @@ fn spawn_tray_updates(app: tauri::AppHandle) {
                     |monitor| liveness_text(&monitor),
                 );
             let _ = chrome.liveness.set_text(text);
+            if let Ok(enabled) = app.autolaunch().is_enabled() {
+                let _ = chrome.autostart.set_checked(enabled);
+            }
         }
     });
 }

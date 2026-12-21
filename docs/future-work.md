@@ -1,7 +1,10 @@
 # Future work
 
 - **systemd user service** — run the monitor at login so history never gaps
-  while Basalt serves:
+  while Basalt serves. The desktop app's start-at-login (tray checkbox,
+  ticket #20) covers the GUI case via XDG `.desktop`; this manual unit
+  remains for headless/CLI runs (spec #13 keeps systemd mode out of the
+  app):
 
   ```ini
   # ~/.config/systemd/user/home-lab-monitor.service
@@ -115,12 +118,15 @@
   Trigger: a user report that the re-shown window is not focused; the
   fix is a focus retry after the map round-trip or compositor-side
   activation.
-- **Windows autostart registration mode** — ticket #19 wires start-at-login
-  through `tauri-plugin-autostart`, whose Windows backend registers the
-  auto-launch (HKCU Run) form by default; the spec's `CurrentUser` startup
-  wording is not exposed by the plugin's init. #20 owns per-platform
-  mechanism verification and can pin the mode there if the Run key is
-  unacceptable. Trigger: #20's platform verification pass.
+- **Windows autostart registration mode** — verified at #20: the plugin
+  (tauri-plugin-autostart 2.7.0 over auto-launch 0.6.1) exposes no
+  Windows enable-mode setter and defaults to `Dynamic` — HKLM Run first,
+  HKCU Run on access-denied — with the StartupApproved blob written on
+  either path. A per-user, non-elevated install (the NSIS target) always
+  lands on HKCU, matching the spec's mechanism; an elevated process would
+  register system-wide instead. Pinning `CurrentUser` would mean dropping
+  the plugin for `auto-launch` directly. Trigger: a report of HKLM
+  (all-users) registration, or an elevation requirement for the monitor.
 - **Command-signature clippy noise** — every `#[tauri::command]` takes
   `app: tauri::AppHandle` by value (tauri injects it via a by-value
   `CommandArg` impl), so `cargo clippy` pedantic-warns
