@@ -1,5 +1,12 @@
 "use strict";
-/* home-lab-monitor dashboard. No dependencies: fetch + hand-rolled SVG charts. */
+/* home-lab-monitor dashboard. No dependencies: fetch + hand-rolled SVG charts.
+ * Layout: console rows (winner of the throwaway layout study) — one scrolling
+ * page of collapsible groups, sidebar scroll-spy TOC with breach badges,
+ * Uptime-Kuma-style status banner. Grouping follows the convergent split from
+ * vLLM/TGI/production-stack boards + Netdata contexts + Cockpit usage-vs-
+ * saturation; health counters are dissolved into the groups they belong to.
+ * Thresholds: Glances GPU tiers, context/VRAM alerts, vLLM board 25620's
+ * TTFT 2 s red line. Cache tiers inverted (low hit ratio = bad). */
 
 const $ = (id) => document.getElementById(id);
 
@@ -55,7 +62,7 @@ function svgEl(tag, attrs) {
  * spec: {
  *   series: [{name, color, points: [[t, v|null], ...], area?: bool}],
  *   stacked?: bool,          // bands share one time grid (history buckets)
- *   yMax?: number, unit?: string,
+ *   yMin?: number, yMax?: number, unit?: string,
  *   refs?: [{v: number, label?: string}],
  *   height?: number,
  * }
@@ -247,68 +254,373 @@ function renderChart(container, spec) {
 	container.appendChild(svg);
 }
 
-// -------------------------------------------------------------- app state
+/** Sparkline-only svg: no axes, no legend. pts: [[t, v|null], ...] */
+function sparkline(el, pts, color, h = 34) {
+	el.innerHTML = "";
+	const vals = pts.map((p) => p[1]).filter((v) => v != null);
+	if (vals.length < 2) return;
+	const W = Math.max(80, Math.round(el.clientWidth) || 120);
+	let vmin = Math.min(...vals),
+		vmax = Math.max(...vals);
+	if (vmax === vmin) vmax = vmin + 1;
+	const X = (i) => (i / (pts.length - 1)) * W;
+	const Y = (v) => h - 2 - ((v - vmin) / (vmax - vmin)) * (h - 6);
+	let d = "",
+		pen = false,
+		i = 0;
+	for (const [, v] of pts) {
+		if (v == null) {
+			pen = false;
+			i++;
+			continue;
+		}
+		d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1);
+		pen = true;
+		i++;
+	}
+	const svg = svgEl("svg", { viewBox: `0 0 ${W} ${h}`, preserveAspectRatio: "none" });
+	svg.appendChild(svgEl("path", { d, fill: "none", stroke: color, "stroke-width": 1.5 }));
+	el.appendChild(svg);
+}
 
-let points = []; // history buckets from /api/history
-let turnsData = []; // turn records (newest first)
-let windowS = 3600; // chart window: seconds (0 = all)
+// --------------------------------------------------------- group model
 
-const col = (name, transform) => points.map((p) => [p.t, p[name] == null ? null : transform ? transform(p[name]) : p[name]]);
-const lastVal = (name) => {
-	for (let i = points.length - 1; i >= 0; i--) if (points[i][name] != null) return points[i][name];
-	return null;
+const GROUPS = [
+	["serving", "Serving"],
+	["throughput", "Throughput"],
+	["queue", "Queue & scheduling"],
+	["cache", "Cache & KV"],
+	["memory", "Memory tiers"],
+	["hardware", "Hardware"],
+	["turns", "Turns"],
+];
+
+const THRESH = {
+	temp: [70, 80],
+	vram: [85, 95],
+	kv: [85, 95],
+	ttft: [1, 2],
+	cache: [60, 40],
+	util: [80, 95],
 };
 
-// -------------------------------------------------------------- renderers
+/** Value color tier; invert=true means low values are bad. null = neutral. */
+function tier(v, stops, invert = false) {
+	if (v == null || isNaN(v)) return null;
+	const [w, c] = stops;
+	if (invert) return v <= c ? "var(--bad)" : v <= w ? "var(--warn)" : null;
+	return v >= c ? "var(--bad)" : v >= w ? "var(--warn)" : null;
+}
 
-function renderBadge(snap) {
-	const m = snap.monitor || {};
-	const b = $("badge");
-	if (!m.up) {
-		b.className = "badge down";
-		b.textContent = "Basalt down" + (m.error ? " — " + m.error : "");
-		return;
+function percentile(vals, p) {
+	if (!vals.length) return null;
+	const s = [...vals].sort((a, b) => a - b);
+	return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
+}
+
+/** Per-bucket delta of a cumulative counter; first bucket null. */
+function rate(points, name) {
+	return points.map((p, i) => [p.t, i && p[name] != null && points[i - 1][name] != null ? p[name] - points[i - 1][name] : null]);
+}
+
+const sum2 = (a, b) => a.map(([t, v], i) => [t, v == null || b[i][1] == null ? null : v + b[i][1]]);
+const lastOf = (arr) => {
+	for (let i = arr.length - 1; i >= 0; i--) if (arr[i][1] != null) return arr[i][1];
+	return 0;
+};
+
+const kvPctOf = (t) => (t.kv_used != null && t.kv_capacity ? (t.kv_used / t.kv_capacity) * 100 : null);
+const vramPctOf = (t) => (t.gpu_used != null && t.gpu_total ? (t.gpu_used / t.gpu_total) * 100 : null);
+const ttftOf = (turns) => turns.map((x) => x.first_token_s).filter((v) => v != null);
+
+/** Uptime-Kuma-style heartbeat bar: one beat per turn, colored by outcome. */
+function beatStrip(turns, slowS = 1) {
+	return turns
+		.map((t) => {
+			const cls = t.error || t.http_status >= 400 ? "bad" : t.first_token_s != null && t.first_token_s > slowS ? "slow" : "ok";
+			return `<i class="beat ${cls}" title="${tstr(t.started_at)} · ${t.state ?? "?"} · ttft ${nf(t.first_token_s, 2)} s · wall ${nf(t.wallclock_s, 1)} s · ${int(t.predicted_n)} tok"></i>`;
+		})
+		.join("");
+}
+
+/** Active threshold breaches. group=null = whole-page state (banner). */
+function breaches(c) {
+	const t = c.snap?.tick || {};
+	const out = [];
+	if (!c.snap) {
+		out.push({ group: null, text: "monitor unreachable", level: "bad" });
+		return out;
 	}
-	const t = snap.tick || {};
-	b.className = "badge up";
-	const stale = m.age_s != null && m.age_s > 3 ? ` · poll age ${dur(m.age_s)}` : "";
-	b.textContent = `${m.model || "?"} · ${t.model_state || "?"} · up ${dur(m.uptime_s)}${stale}`;
+	if (!c.snap.monitor?.up) {
+		out.push({ group: null, text: "Basalt down" + (c.snap.monitor?.error ? " — " + c.snap.monitor.error : ""), level: "bad" });
+		return out;
+	}
+	const p95 = percentile(ttftOf(c.turns), 95);
+	const kvPct = kvPctOf(t);
+	const vramPct = vramPctOf(t);
+	if (t.preempted_now > 0)
+		out.push({ group: "queue", text: `preemptions now: ${int(t.preempted_now)}`, level: p95 != null && p95 > THRESH.ttft[1] ? "bad" : "warn" });
+	const kvRef = lastOf(sum2(c.rate("kv_refused_admit"), c.rate("kv_refused_grow")));
+	if (kvRef > 0) out.push({ group: "queue", text: `KV refusals +${kvRef} last bucket`, level: "warn" });
+	const qRef = lastOf(sum2(c.rate("queue_refused_full"), c.rate("queue_refused_timeout")));
+	if (qRef > 0) out.push({ group: "queue", text: `queue refusals +${qRef} last bucket`, level: "warn" });
+	if (kvPct != null && kvPct >= THRESH.kv[1]) out.push({ group: "cache", text: `KV fill ${Math.round(kvPct)}% ≥ ${THRESH.kv[1]}%`, level: "bad" });
+	if (t.cache_pct != null && t.cache_pct <= THRESH.cache[1]) out.push({ group: "cache", text: `prefix cache ${pct(t.cache_pct, 0)} ≤ ${THRESH.cache[1]}%`, level: "warn" });
+	if (vramPct != null && vramPct >= THRESH.vram[1]) out.push({ group: "memory", text: `VRAM ${Math.round(vramPct)}% ≥ ${THRESH.vram[1]}%`, level: "bad" });
+	if (t.gpu_temp != null && t.gpu_temp >= THRESH.temp[1]) out.push({ group: "hardware", text: `GPU ${Math.round(t.gpu_temp)} °C ≥ ${THRESH.temp[1]} °C`, level: "bad" });
+	const errs = c.turns.slice(0, 20).filter((x) => x.error || x.http_status >= 400).length;
+	if (errs) out.push({ group: "turns", text: `${errs} errors in last 20 turns`, level: "warn" });
+	return out;
 }
 
-function renderHeadline(snap) {
-	const t = snap.tick || {};
-	const ctxPct = t.slot_ctx != null && t.max_context ? (t.slot_ctx / t.max_context) * 100 : null;
-	const kvPct = t.kv_used != null && t.kv_capacity ? (t.kv_used / t.kv_capacity) * 100 : null;
-	const stats = [
-		[t.prefill_tok_s != null ? Math.round(t.prefill_tok_s).toLocaleString() : "–", "prefill tok/s · prompt ingest"],
-		[t.decode_tok_s != null ? Math.round(t.decode_tok_s).toLocaleString() : "–", "decode tok/s · generation"],
-		[ctxPct != null ? pct(ctxPct, 0) : "–", `conversation ctx · KV ${int(t.kv_used)} cells${kvPct != null ? ` (${pct(kvPct, 0)})` : ""}`],
-		[t.gpu_used != null ? `${gib(t.gpu_used)} / ${gib(t.gpu_total)} GiB` : "–", "VRAM"],
-		[t.ram_used != null ? `${gib(t.ram_used)} / ${gib(t.ram_total)} GiB` : "–", "system RAM"],
-		[t.cache_pct != null ? pct(t.cache_pct) : "–", "prefix cache hit"],
-	];
-	$("headline").innerHTML = stats.map(([v, l]) => `<div class="stat"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+/** Kuma four-state banner, minus maintenance. */
+function bannerState(c) {
+	const b = breaches(c);
+	if (b.some((x) => x.group === null)) return { cls: "bad", title: "Degraded service", sub: b[0].text };
+	if (b.some((x) => x.level === "bad")) return { cls: "warn", title: "Partially degraded service", sub: b.map((x) => x.text).join(" · ") };
+	if (b.length) return { cls: "warn", title: "Partially degraded service", sub: b.map((x) => x.text).join(" · ") };
+	return { cls: "ok", title: "All operational", sub: "" };
 }
 
-function renderHealth(snap) {
-	const t = snap.tick || {};
-	const rows = [
-		["model state", t.model_state ?? "–"],
-		["running / waiting / slots", `${int(t.running)} / ${int(t.waiting)} / ${int(t.slots)}`],
-		["requests (Basalt activity)", `${int(t.requests_total)} total · ${int(t.in_flight)} in flight`],
-		["KV cells", `${int(t.kv_used)} used / ${int(t.kv_capacity)} ceiling · peak ${int(t.kv_peak)}`],
-		["conversation ctx (slot 0)", `${int(t.slot_ctx)} tok · ${int(t.slot_reused)} reused`],
-		["preemptions", `${int(t.preemptions_total)} total · ${int(t.preempted_now)} now`],
-		["KV-pool refusals", `admit ${int(t.kv_refused_admit)} · grow ${int(t.kv_refused_grow)}`],
-		["queue refusals", `full ${int(t.queue_refused_full)} · timeout ${int(t.queue_refused_timeout)}`],
-		["conversation cache", `${int(t.conv_parked)} parked · ${gib(t.conv_bytes)} GiB · ${int(t.conv_restores)} restores · ${int(t.conv_evictions)} evictions`],
-		["drafts accepted", `${int(t.draft_accepted)} / ${int(t.draft_total)} (${pct(t.draft_acc_pct)})`],
-		["tokens cumulative", `${int(t.prompt_tokens_total)} prompt · ${int(t.generation_tokens_total)} generation`],
-		["expert lookups by tier", `vram ${int(t.look_vram)} · ram ${int(t.look_ram)} · ssd ${int(t.look_ssd)} · peer ${int(t.look_peer)}`],
-		["expert cache hit", `${pct(t.expert_hit_pct)} · ${int(t.expert_slots)} GPU slots held`],
-		["Basalt uptime", dur(t.uptime_s)],
-	];
-	$("health").innerHTML = rows.map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span class="v2">${v}</span></div>`).join("");
+/** Stat tiles per group: value + tier color + optional meter (0-1) + spark. */
+function tilesFor(key, c) {
+	const t = c.snap?.tick || {};
+	const tt = ttftOf(c.turns);
+	const walls = c.turns.map((x) => x.wallclock_s).filter((v) => v != null);
+	const kvPct = kvPctOf(t);
+	const vramPct = vramPctOf(t);
+	const ramPct = t.ram_used != null && t.ram_total ? (t.ram_used / t.ram_total) * 100 : null;
+	const tokW = t.decode_tok_s != null && t.gpu_power ? t.decode_tok_s / t.gpu_power : null;
+	const last = c.turns[0] || {};
+	switch (key) {
+		case "serving":
+			return [
+				{ label: "TTFT p50", value: nf(percentile(tt, 50), 2) + " s" },
+				{ label: "TTFT p90", value: nf(percentile(tt, 90), 2) + " s", tierColor: tier(percentile(tt, 90), THRESH.ttft) },
+				{ label: "TTFT p99", value: nf(percentile(tt, 99), 2) + " s", tierColor: tier(percentile(tt, 99), THRESH.ttft), spark: tt.slice(-80), color: PAL.c1 },
+				{ label: "wall mean", value: walls.length ? nf(walls.reduce((a, b) => a + b, 0) / walls.length, 1) + " s" : "–" },
+			];
+		case "throughput":
+			return [
+				{ label: "prefill tok/s", value: t.prefill_tok_s != null ? Math.round(t.prefill_tok_s).toLocaleString() : "–", spark: c.col("prefill_tok_s").slice(-120), color: PAL.c1 },
+				{ label: "decode tok/s", value: t.decode_tok_s != null ? Math.round(t.decode_tok_s).toLocaleString() : "–", spark: c.col("decode_tok_s").slice(-120), color: PAL.c2 },
+				{ label: "draft accepted", value: pct(t.draft_acc_pct) },
+				{ label: "decode tok / W", value: tokW != null ? nf(tokW, 1) : "–" },
+			];
+		case "queue":
+			return [
+				{ label: "running", value: int(t.running) },
+				{ label: "waiting", value: int(t.waiting), tierColor: t.waiting > 0 ? "var(--warn)" : null },
+				{ label: "in flight", value: int(t.in_flight) },
+				{ label: "preemptions now", value: int(t.preempted_now), tierColor: t.preempted_now > 0 ? "var(--bad)" : null },
+			];
+		case "cache":
+			return [
+				{ label: "prefix cache hit", value: pct(t.cache_pct), tierColor: tier(t.cache_pct, THRESH.cache, true) },
+				{ label: "expert hit (vram tier)", value: pct(t.expert_hit_pct), tierColor: tier(t.expert_hit_pct, THRESH.cache, true) },
+				{ label: "KV fill", value: kvPct != null ? pct(kvPct, 0) : "–", meter: kvPct != null ? kvPct / 100 : null, tierColor: tier(kvPct, THRESH.kv) },
+				{ label: "conversation parked", value: int(t.conv_parked) },
+			];
+		case "memory":
+			return [
+				{ label: "VRAM", value: t.gpu_used != null ? `${gib(t.gpu_used)} / ${gib(t.gpu_total)} GiB` : "–", meter: vramPct != null ? vramPct / 100 : null, tierColor: tier(vramPct, THRESH.vram) },
+				{ label: "system RAM", value: t.ram_used != null ? `${gib(t.ram_used)} / ${gib(t.ram_total)} GiB` : "–", meter: ramPct != null ? ramPct / 100 : null },
+				{ label: "GPU expert slots", value: int(t.expert_slots) },
+			];
+		case "hardware":
+			return [
+				{ label: "GPU temp", value: t.gpu_temp != null ? Math.round(t.gpu_temp) + " °C" : "–", tierColor: tier(t.gpu_temp, THRESH.temp) },
+				{ label: "power", value: nf(t.gpu_power, 0) + " W" },
+				{ label: "util", value: t.gpu_util != null ? pct(t.gpu_util * 100, 0) : "–", meter: t.gpu_util ?? null, tierColor: tier(t.gpu_util != null ? t.gpu_util * 100 : null, THRESH.util) },
+			];
+		case "turns": {
+			const errs = c.turns.filter((x) => x.error || x.http_status >= 400).length;
+			const slow = tt.length ? c.turns.filter((x) => x.first_token_s != null && x.first_token_s > THRESH.ttft[0]).length : 0;
+			return [
+				{ label: "turns loaded", value: int(c.turns.length) },
+				{ label: "errors", value: int(errs), tierColor: errs ? "var(--bad)" : null },
+				{ label: "slow (ttft > 1 s)", value: int(slow), tierColor: slow ? "var(--warn)" : null },
+				{ label: "last turn wall", value: last.wallclock_s != null ? nf(last.wallclock_s, 1) + " s" : "–" },
+			];
+		}
+	}
+	return [];
+}
+
+function tilesFrom(list, key) {
+	return list
+		.map((t, i) => {
+			const color = t.tierColor || "var(--accent)";
+			return (
+				`<div class="tile">` +
+				`<div class="tv"${t.tierColor ? ` style="color:${color}"` : ""}>${t.value}</div>` +
+				`<div class="tl">${t.label}</div>` +
+				(t.meter != null ? `<div class="meter"><i style="width:${Math.min(100, Math.max(0, t.meter * 100))}%;background:${color}"></i></div>` : "") +
+				(t.spark ? `<svg class="spark" id="sp-${key}-${i}" preserveAspectRatio="none"></svg>` : "") +
+				`</div>`
+			);
+		})
+		.join("");
+}
+
+function wireSparksFrom(list, key) {
+	list.forEach((t, i) => {
+		if (t.spark) sparkline($(`sp-${key}-${i}`), t.spark, t.color || PAL.c1);
+	});
+}
+
+const tilesHtml = (c, key) => tilesFrom(tilesFor(key, c), key);
+const wireSparks = (c, key) => wireSparksFrom(tilesFor(key, c), key);
+
+/** Chart specs per group: [{title, spec}] fed to renderChart. */
+function chartsFor(key, c) {
+	const G = 2 ** 30;
+	if (key === "serving") {
+		const asc = [...c.turns].sort((a, b) => (a.started_at || 0) - (b.started_at || 0));
+		const pt = (k) => asc.map((x) => [x.started_at, x[k]]);
+		return [
+			{
+				title: "Time-to-first-token per turn (s) · red line = 2 s SLO",
+				spec: { unit: " s", height: 210, refs: [{ v: 2, label: "SLO 2 s" }], series: [{ name: "TTFT", color: PAL.c1, points: pt("first_token_s") }] },
+			},
+			{ title: "Wall clock per turn (s)", spec: { unit: " s", height: 210, series: [{ name: "wall clock", color: PAL.c2, points: pt("wallclock_s") }] } },
+		];
+	}
+	if (key === "throughput")
+		return [
+			{ title: "Prompt ingest (prefill) tok/s", spec: { unit: " tok/s", height: 200, series: [{ name: "prefill", color: PAL.c1, points: c.col("prefill_tok_s"), area: true }] } },
+			{ title: "Token generation (decode) tok/s", spec: { unit: " tok/s", height: 200, series: [{ name: "decode", color: PAL.c2, points: c.col("decode_tok_s"), area: true }] } },
+		];
+	if (key === "queue")
+		return [
+			{
+				title: "Running / waiting / slots",
+				spec: {
+					unit: "",
+					height: 200,
+					series: [
+						{ name: "running", color: PAL.c1, points: c.col("running") },
+						{ name: "waiting", color: PAL.c2, points: c.col("waiting") },
+						{ name: "slots", color: PAL.c3, points: c.col("slots") },
+					],
+				},
+			},
+			{
+				title: "Pressure per bucket — preemptions · KV refusals · queue refusals",
+				spec: {
+					unit: "",
+					height: 200,
+					series: [
+						{ name: "preemptions", color: PAL.c4, points: c.rate("preemptions_total") },
+						{ name: "kv refused", color: PAL.c2, points: sum2(c.rate("kv_refused_admit"), c.rate("kv_refused_grow")) },
+						{ name: "queue refused", color: PAL.c6, points: sum2(c.rate("queue_refused_full"), c.rate("queue_refused_timeout")) },
+					],
+				},
+			},
+		];
+	if (key === "cache") {
+		const cacheVals = [...c.col("cache_pct"), ...c.col("expert_hit_pct")].map((p) => p[1]).filter((v) => v != null);
+		const cacheFloor = cacheVals.length ? Math.max(0, Math.floor((Math.min(...cacheVals) - 5) / 10) * 10) : 0;
+		return [
+			{
+				title: "Cache hit ratios — prefix · expert (VRAM tier)",
+				spec: {
+					yMin: cacheFloor,
+					yMax: 100,
+					unit: "%",
+					height: 200,
+					series: [
+						{ name: "prefix-cache hit", color: PAL.c3, points: c.col("cache_pct") },
+						{ name: "expert hit (vram tier)", color: PAL.c6, points: c.col("expert_hit_pct") },
+					],
+				},
+			},
+			{
+				title: "KV cells held + conversation context (tok)",
+				spec: {
+					unit: " tok",
+					height: 200,
+					series: [
+						{ name: "KV cells held", color: PAL.c1, points: c.col("kv_used"), area: true },
+						{ name: "conversation (slot 0)", color: PAL.c4, points: c.col("slot_ctx") },
+					],
+				},
+			},
+			{
+				title: "Expert lookups per bucket by tier — vram · ram · ssd · peer",
+				spec: {
+					unit: "",
+					height: 200,
+					series: [
+						{ name: "vram", color: PAL.c1, points: c.rate("look_vram") },
+						{ name: "ram", color: PAL.c2, points: c.rate("look_ram") },
+						{ name: "ssd", color: PAL.c3, points: c.rate("look_ssd") },
+						{ name: "peer", color: PAL.c6, points: c.rate("look_peer") },
+					],
+				},
+			},
+		];
+	}
+	if (key === "memory")
+		return [
+			{
+				title: "VRAM — experts / kv / other (GiB)",
+				spec: {
+					stacked: true,
+					unit: " GiB",
+					height: 200,
+					refs: c.points.length && c.points[c.points.length - 1].gpu_total != null ? [{ v: c.points[c.points.length - 1].gpu_total / G, label: "total" }] : [],
+					series: [
+						{ name: "experts", color: PAL.c1, points: c.gibCol("gpu_experts") },
+						{ name: "kv", color: PAL.c2, points: c.gibCol("gpu_kv") },
+						{ name: "other", color: PAL.c3, points: c.gibCol("gpu_other") },
+					],
+				},
+			},
+			{
+				title: "System RAM — experts / page cache / other (GiB)",
+				spec: {
+					stacked: true,
+					unit: " GiB",
+					height: 200,
+					refs: c.points.length && c.points[c.points.length - 1].ram_total != null ? [{ v: c.points[c.points.length - 1].ram_total / G, label: "total" }] : [],
+					series: [
+						{ name: "experts", color: PAL.c1, points: c.gibCol("ram_experts") },
+						{ name: "page cache", color: PAL.c2, points: c.gibCol("ram_page_cache") },
+						{ name: "other", color: PAL.c3, points: c.gibCol("ram_other") },
+					],
+				},
+			},
+			{ title: "GPU expert slots held", spec: { height: 160, series: [{ name: "GPU expert slots", color: PAL.c5, points: c.col("expert_slots"), area: true }] } },
+		];
+	if (key === "hardware") {
+		const vramPctPts = c.points.map((p) => [p.t, p.gpu_used != null && p.gpu_total ? (p.gpu_used / p.gpu_total) * 100 : null]);
+		return [
+			{
+				title: "GPU — temp °C · power W · util %",
+				spec: {
+					height: 200,
+					series: [
+						{ name: "temp °C", color: PAL.c4, points: c.col("gpu_temp") },
+						{ name: "power W", color: PAL.c2, points: c.col("gpu_power") },
+						{ name: "util %", color: PAL.c5, points: c.points.map((p) => [p.t, p.gpu_util == null ? null : p.gpu_util * 100]) },
+					],
+				},
+			},
+			{ title: "VRAM used % · warn line 95%", spec: { yMax: 100, unit: "%", height: 200, refs: [{ v: 95, label: "warn 95%" }], series: [{ name: "VRAM %", color: PAL.c1, points: vramPctPts, area: true }] } },
+		];
+	}
+	return [];
+}
+
+function chartsHtml(c, key) {
+	const specs = chartsFor(key, c);
+	if (!specs.length) return "";
+	return `<div class="charts">` + specs.map((s, i) => `<div class="panel"><h3>${s.title}</h3><div id="ch-${key}-${i}"></div></div>`).join("") + `</div>`;
+}
+
+function wireCharts(c, key) {
+	chartsFor(key, c).forEach((s, i) => renderChart($(`ch-${key}-${i}`), s.spec));
 }
 
 const TURN_COLS = [
@@ -333,87 +645,146 @@ const TURN_COLS = [
 	["err", (t) => (t.error ? `<span class="st error">${String(t.error).slice(0, 60)}</span>` : t.http_status >= 400 ? String(t.http_status) : "")],
 ];
 
-function renderTurns() {
+function turnsHtml(turns) {
 	const head = "<thead><tr>" + TURN_COLS.map(([h, , left]) => `<th${left ? ' class="l"' : ""}>${h}</th>`).join("") + "</tr></thead>";
 	const body =
 		"<tbody>" +
-		turnsData.map((t) => "<tr>" + TURN_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(t)}</td>`).join("") + "</tr>").join("") +
+		turns.map((t) => "<tr>" + TURN_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(t)}</td>`).join("") + "</tr>").join("") +
 		"</tbody>";
-	$("turn-table").innerHTML = head + body;
+	return head + body;
 }
 
-function renderCharts() {
-	const G = 2 ** 30;
-	const bytesToGib = (b) => b / G;
-	renderChart($("ch-prefill"), {
-		unit: " tok/s",
-		series: [{ name: "prefill", color: PAL.c1, points: col("prefill_tok_s"), area: true }],
-	});
-	renderChart($("ch-decode"), {
-		unit: " tok/s",
-		series: [{ name: "decode", color: PAL.c2, points: col("decode_tok_s"), area: true }],
-	});
-	renderChart($("ch-vram"), {
-		stacked: true,
-		unit: " GiB",
-		refs: lastVal("gpu_total") != null ? [{ v: lastVal("gpu_total") / G, label: "total" }] : [],
-		series: [
-			{ name: "experts", color: PAL.c1, points: col("gpu_experts", bytesToGib) },
-			{ name: "kv", color: PAL.c2, points: col("gpu_kv", bytesToGib) },
-			{ name: "other", color: PAL.c3, points: col("gpu_other", bytesToGib) },
-		],
-	});
-	renderChart($("ch-ram"), {
-		stacked: true,
-		unit: " GiB",
-		refs: lastVal("ram_total") != null ? [{ v: lastVal("ram_total") / G, label: "total" }] : [],
-		series: [
-			{ name: "experts", color: PAL.c1, points: col("ram_experts", bytesToGib) },
-			{ name: "page cache", color: PAL.c2, points: col("ram_page_cache", bytesToGib) },
-			{ name: "other", color: PAL.c3, points: col("ram_other", bytesToGib) },
-		],
-	});
-	renderChart($("ch-ctx"), {
-		unit: " tok",
-		series: [
-			{ name: "KV cells held", color: PAL.c1, points: col("kv_used"), area: true },
-			{ name: "conversation (slot 0)", color: PAL.c4, points: col("slot_ctx") },
-		],
-	});
-	const cacheVals = [...col("cache_pct"), ...col("expert_hit_pct")].map((p) => p[1]).filter((v) => v != null);
-	const cacheFloor = cacheVals.length ? Math.max(0, Math.floor((Math.min(...cacheVals) - 5) / 10) * 10) : 0;
-	renderChart($("ch-cache"), {
-		yMin: cacheFloor,
-		yMax: 100,
-		unit: "%",
-		series: [
-			{ name: "prefix-cache hit", color: PAL.c3, points: col("cache_pct") },
-			{ name: "expert hit (vram tier)", color: PAL.c6, points: col("expert_hit_pct") },
-		],
-	});
-	renderChart($("ch-expert"), {
-		series: [{ name: "GPU expert slots", color: PAL.c5, points: col("expert_slots"), area: true }],
-	});
-	renderChart($("ch-gpu"), {
-		series: [
-			{ name: "temp °C", color: PAL.c4, points: col("gpu_temp") },
-			{ name: "power W", color: PAL.c2, points: col("gpu_power") },
-			{ name: "util %", color: PAL.c5, points: col("gpu_util", (v) => v * 100) },
-		],
-	});
-	renderLatency();
+/** Heartbeat strip + state filter pills + turns table. */
+function turnsBlock(c, filter) {
+	const keep = {
+		all: () => true,
+		completed: (t) => t.state === "completed",
+		error: (t) => t.error || t.http_status >= 400,
+		slow: (t) => t.first_token_s != null && t.first_token_s > THRESH.ttft[0],
+	}[filter];
+	const rows = c.turns.filter(keep);
+	return (
+		`<div class="beats">${beatStrip(c.turns)}</div>` +
+		`<div class="pills" id="turn-pills">${["all", "completed", "error", "slow"]
+			.map((k) => `<button class="pill ${k === filter ? "active" : ""}" data-f="${k}">${k}</button>`)
+			.join("")}</div>` +
+		`<div class="tablewrap"><table id="turn-table">${turnsHtml(rows)}</table></div>`
+	);
 }
 
-function renderLatency() {
-	const asc = [...turnsData].sort((a, b) => (a.started_at || 0) - (b.started_at || 0));
-	const pt = (key) => asc.map((t) => [t.started_at, t[key]]);
-	renderChart($("ch-lat"), {
-		unit: " s",
-		series: [
-			{ name: "TTFT", color: PAL.c1, points: pt("first_token_s") },
-			{ name: "wall clock", color: PAL.c2, points: pt("wallclock_s") },
-		],
+// -------------------------------------------------------------- app state
+
+let snap = null;
+let points = []; // history buckets from /api/history
+let turnsData = []; // turn records (newest first)
+let windowS = 3600; // chart window: seconds (0 = all)
+let filter = "all"; // turns state filter
+let spy = "serving"; // scroll-spy active group
+
+const ctx = () => ({
+	snap,
+	points,
+	turns: turnsData,
+	col: (name) => points.map((p) => [p.t, p[name] ?? null]),
+	gibCol: (name) => points.map((p) => [p.t, p[name] == null ? null : p[name] / 2 ** 30]),
+	rate: (name) => rate(points, name),
+});
+
+// -------------------------------------------------------------- renderers
+
+function renderStatus() {
+	const dot = $("dot");
+	const txt = $("status-text");
+	if (!snap) {
+		dot.className = "dot";
+		txt.textContent = "monitor unreachable";
+		return;
+	}
+	const m = snap.monitor || {};
+	const t = snap.tick || {};
+	if (!m.up) {
+		dot.className = "dot";
+		txt.textContent = "Basalt down" + (m.error ? " — " + m.error : "");
+		return;
+	}
+	dot.className = "dot up";
+	const stale = m.age_s != null && m.age_s > 3 ? ` · poll age ${dur(m.age_s)}` : "";
+	txt.textContent = `${m.model || "?"} · ${t.model_state || "?"} · up ${dur(m.uptime_s)}${stale}`;
+}
+
+function renderBanner() {
+	const b = bannerState(ctx());
+	$("banner").className = "banner " + b.cls;
+	$("banner").innerHTML = `<span class="b-title">${b.title}</span><span class="b-sub">${b.sub}</span>`;
+}
+
+function renderNav() {
+	const counts = {};
+	const worst = {};
+	for (const br of breaches(ctx())) {
+		if (!br.group) continue;
+		counts[br.group] = (counts[br.group] || 0) + 1;
+		worst[br.group] = br.level === "bad" ? "bad" : worst[br.group] || "warn";
+	}
+	$("nav").innerHTML = GROUPS.map(
+		([k, label]) =>
+			`<button data-k="${k}" class="${k === spy ? "active" : ""}">${label}${counts[k] ? `<span class="rowbadge${worst[k] === "warn" ? " warn" : ""}">${counts[k]}</span>` : ""}</button>`,
+	).join("");
+	$("nav").querySelectorAll("button").forEach((b) => {
+		b.onclick = () => document.getElementById("row-" + b.dataset.k)?.scrollIntoView({ behavior: "smooth", block: "start" });
 	});
+}
+
+function wirePills() {
+	$("turn-pills")?.querySelectorAll("button").forEach((b) => {
+		b.onclick = () => {
+			filter = b.dataset.f;
+			renderRows();
+		};
+	});
+}
+
+const io = new IntersectionObserver(
+	(entries) => {
+		for (const e of entries) {
+			if (e.isIntersecting) {
+				spy = e.target.id.slice(4);
+				renderNav();
+			}
+		}
+	},
+	{ rootMargin: "-15% 0px -70% 0px" },
+);
+
+function renderRows() {
+	const c = ctx();
+	const all = breaches(c);
+	// keep user collapse state across polls
+	const open = {};
+	for (const el of $("rows").querySelectorAll("details")) open[el.id] = el.open;
+	const rows = GROUPS.map(([k, label]) => {
+		const br = all.filter((b) => b.group === k);
+		const badge = br.length ? `<span class="rowbadge${br.some((b) => b.level === "bad") ? "" : " warn"}">${br.length}</span>` : "";
+		const body = k === "turns" ? turnsBlock(c, filter) : `<div class="tiles">${tilesHtml(c, k)}</div>` + chartsHtml(c, k);
+		const isOpen = open["row-" + k] !== false;
+		return `<details class="row" id="row-${k}"${isOpen ? " open" : ""}><summary>${label}${badge}</summary><div class="rowbody">${body}</div></details>`;
+	});
+	$("rows").innerHTML = rows.join("");
+	for (const [k] of GROUPS) {
+		if (k !== "turns") {
+			wireCharts(c, k);
+			wireSparks(c, k);
+		}
+	}
+	wirePills();
+	for (const el of $("rows").querySelectorAll("details")) io.observe(el);
+}
+
+function render() {
+	renderStatus();
+	renderBanner();
+	renderRows();
+	renderNav();
 }
 
 function renderDb(db) {
@@ -507,22 +878,18 @@ async function jpost(u, b) {
 
 async function loadSnapshot() {
 	try {
-		const s = await jget("/api/snapshot");
-		renderBadge(s);
-		renderHeadline(s);
-		renderHealth(s);
-		renderDb(s.db || {});
+		snap = await jget("/api/snapshot");
+		renderDb(snap.db || {});
 	} catch (e) {
-		const b = $("badge");
-		b.className = "badge down";
-		b.textContent = "monitor unreachable: " + e.message;
+		snap = null;
 	}
+	render();
 }
 async function loadHistory() {
 	try {
 		const h = await jget("/api/history?window=" + windowS);
 		points = h.points || [];
-		renderCharts();
+		render();
 	} catch (e) {
 		/* keep last charts */
 	}
@@ -531,8 +898,7 @@ async function loadTurns() {
 	try {
 		const t = await jget("/api/turns?limit=150");
 		turnsData = t.turns || [];
-		renderTurns();
-		renderLatency();
+		render();
 	} catch (e) {
 		/* keep last table */
 	}
@@ -559,5 +925,5 @@ setInterval(loadDb, 15000);
 let resizeRaf = 0;
 window.addEventListener("resize", () => {
 	cancelAnimationFrame(resizeRaf);
-	resizeRaf = requestAnimationFrame(renderCharts);
+	resizeRaf = requestAnimationFrame(renderRows);
 });

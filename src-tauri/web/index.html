@@ -11,77 +11,31 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <header>
-      <div class="title">
-        <h1>home-lab-monitor</h1>
-        <span class="sub">Basalt · Qwen4-35B-A3B NVFP4</span>
+    <div class="app">
+      <aside class="side">
+        <div class="brand">home-lab-monitor<div class="brand-sub">Basalt · Qwen4-35B-A3B NVFP4</div></div>
+        <div class="status">
+          <span class="dot" id="dot"></span>
+          <span id="status-text">connecting…</span>
+        </div>
+        <nav class="nav" id="nav"></nav>
+        <div class="side-prune" id="prune">
+          <label>prune before <input type="date" id="prune-date" /></label>
+          <button id="prune-estimate">Estimate</button>
+          <span id="prune-est-text"></span>
+          <button id="prune-go" class="danger" hidden>Prune now</button>
+        </div>
+        <div class="side-foot" id="db-info"></div>
+      </aside>
+      <div class="main">
+        <div class="topbar">
+          <h2>All groups</h2>
+          <div class="windows" id="windows"></div>
+        </div>
+        <div class="banner" id="banner"></div>
+        <div id="rows"></div>
       </div>
-      <div id="badge" class="badge down">connecting…</div>
-      <div id="headline" class="headline"></div>
-    </header>
-
-    <main>
-      <div class="grid">
-        <div class="card">
-          <h2>Prompt ingest (prefill) tok/s</h2>
-          <div id="ch-prefill"></div>
-        </div>
-        <div class="card">
-          <h2>Token generation (decode) tok/s</h2>
-          <div id="ch-decode"></div>
-        </div>
-        <div class="card">
-          <h2>VRAM — experts / kv / other (GiB)</h2>
-          <div id="ch-vram"></div>
-        </div>
-        <div class="card">
-          <h2>System RAM — experts / page cache / other (GiB)</h2>
-          <div id="ch-ram"></div>
-        </div>
-        <div class="card">
-          <h2>Context window — KV cells held + conversation size (tokens)</h2>
-          <div id="ch-ctx"></div>
-        </div>
-        <div class="card">
-          <h2>Cache hits — prefix-cache % · expert-cache % (VRAM tier)</h2>
-          <div id="ch-cache"></div>
-        </div>
-        <div class="card">
-          <h2>GPU expert slots held</h2>
-          <div id="ch-expert"></div>
-        </div>
-        <div class="card">
-          <h2>GPU — temp °C · power W · util %</h2>
-          <div id="ch-gpu"></div>
-        </div>
-        <div class="card">
-          <h2>Latency per turn — time-to-first-token · wall clock (s)</h2>
-          <div id="ch-lat"></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Health</h2>
-        <div id="health" class="health"></div>
-      </div>
-
-      <div class="card">
-        <h2>Turns <span class="hint">newest first · one row per turn · “new” = tokens read beyond the cached prefix</span></h2>
-        <div class="tablewrap"><table id="turn-table"></table></div>
-      </div>
-    </main>
-
-    <footer>
-      <div id="db-info">db …</div>
-      <div class="spacer"></div>
-      <div id="windows"></div>
-      <div id="prune">
-        <label>prune before <input type="date" id="prune-date" /></label>
-        <button id="prune-estimate">Estimate</button>
-        <span id="prune-est-text"></span>
-        <button id="prune-go" class="danger" hidden>Prune now</button>
-      </div>
-    </footer>
+    </div>
 
     <script src="app.js"></script>
   </body>
