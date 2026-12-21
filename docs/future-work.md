@@ -74,3 +74,14 @@
   bind failure instead. Trigger: when #17's server lands, decide whether
   unparseable hosts degrade to the default with a warning at config time
   or fail loudly at bind time.
+
+- **Hub transport fog** — the Hub is expected to reach Nodes over the LAN
+  or through SSH tunnels; transport, token auth, and Node discovery are
+  Hub-era decisions (ADR-0002) that appear in no ticket today. Trigger:
+  when a Hub ticket is filed.
+- **Hub-era store bridge** — v1 keeps sync rusqlite: the Hub's merge load
+  (N Nodes × 1 Hz) is a trivial single-writer SQLite workload; the Hub's
+  concurrency lever is the pull loop, not the driver. If that loop ever
+  goes async, bridge with tokio-rusqlite or `spawn_blocking` rather than
+  migrating drivers — the `Store` API and parity harness are
+  driver-agnostic. Trigger: the Hub pull-loop concurrency decision.
