@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>home-lab-monitor — first run</title>
+    <link rel="stylesheet" href="shell.css" />
+    <script src="shell.js"></script>
+  </head>
+  <body>
+    <form id="wizard">
+      <h1>Welcome to home-lab-monitor</h1>
+      <p class="sub">Three questions to start monitoring. Change any of them later in Settings.</p>
+
+      <div class="q">
+        <label for="basalt-url">1 · Basalt URL</label>
+        <div class="row">
+          <input id="basalt-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8080" />
+          <button id="test" type="button">Test connection</button>
+        </div>
+        <p class="hint" id="test-status" aria-live="polite"></p>
+      </div>
+
+      <div class="q">
+        <label for="node-name">2 · Node name</label>
+        <input id="node-name" type="text" spellcheck="false" />
+        <p class="hint">Stamped into the database once your data is recorded.</p>
+      </div>
+
+      <div class="q">
+        <label class="check" for="autostart">
+          <input id="autostart" type="checkbox" />
+          3 · Start at login
+        </label>
+        <p class="hint">Takes effect at the next login; toggle it anytime in Settings.</p>
+      </div>
+
+      <div class="actions">
+        <button id="finish" type="submit" class="active">Finish</button>
+        <button id="skip" type="button" class="ghost">Skip</button>
+      </div>
+      <p class="hint" id="error" aria-live="polite"></p>
+    </form>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+
+      invoke("wizard_initial")
+        .then((s) => {
+          $("basalt-url").value = s.basaltUrl;
+          $("node-name").value = s.nodeName;
+          $("autostart").checked = s.autostart;
+        })
+        .catch((e) => setStatus($("error"), String(e), "bad"));
+
+      $("test").addEventListener("click", async () => {
+        setStatus($("test-status"), "Testing…");
+        try {
+          await invoke("wizard_test", { basaltUrl: $("basalt-url").value });
+          setStatus($("test-status"), "Connected.", "ok");
+        } catch (e) {
+          setStatus($("test-status"), String(e), "bad");
+        }
+      });
+
+      $("wizard").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        finish(false);
+      });
+      $("skip").addEventListener("click", () => finish(true));
+
+      async function finish(skip) {
+        $("finish").disabled = true;
+        $("skip").disabled = true;
+        setStatus($("error"), "");
+        try {
+          // Skip (or empty answers) fall back to resolved defaults on
+          // the Rust side. On success Rust closes this window and opens
+          // the dashboard; this page stays mounted until then.
+          await invoke(
+            "wizard_finish",
+            skip
+              ? { autostart: false }
+              : {
+                  basaltUrl: $("basalt-url").value,
+                  nodeName: $("node-name").value,
+                  autostart: $("autostart").checked,
+                },
+          );
+        } catch (e) {
+          setStatus($("error"), String(e), "bad");
+          $("finish").disabled = false;
+          $("skip").disabled = false;
+        }
+      }
+    </script>
+  </body>
+</html>

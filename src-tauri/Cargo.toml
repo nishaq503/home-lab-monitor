@@ -14,6 +14,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # default fast path is 1 ULP off on some inputs — parity-visible).
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 tauri = { version = "2.13", features = ["tray-icon", "linux-ksni"] }
+tauri-plugin-autostart = "^2"
 tauri-plugin-single-instance = "2.5"
 thiserror = "2.0.21"
 tiny_http = "0.12"

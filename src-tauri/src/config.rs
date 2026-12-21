@@ -356,6 +356,13 @@ pub fn config_dir() -> Option<PathBuf> {
     config_base().map(|base| base.join(APP_DIR_NAME))
 }
 
+/// Path to `config.toml` inside the per-platform config dir; `None` when
+/// the platform provides no config base. The first-run wizard gate and the
+/// settings merge-save both key off this file (ADR-0003).
+pub fn config_file_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(CONFIG_FILE_NAME))
+}
+
 /// Per-platform data dir: where default `db_path` lives.
 pub fn data_dir() -> Option<PathBuf> {
     data_base().map(|base| base.join(APP_DIR_NAME))
@@ -413,6 +420,97 @@ pub fn load_from(config_dir: &Path, flags: &Flags, defaults: &Defaults) -> Resol
         warnings: io_warnings.into_iter().chain(resolution.warnings).collect(),
         non_loopback_host: resolution.non_loopback_host,
     }
+}
+
+/// Merge the two general-tier keys (`basalt_url`, `node_name`) into
+/// existing `config.toml` text (ticket #19, ADR-0003: "saves merge into
+/// the file, preserving hand-edited advanced keys"). Line-based text
+/// surgery, not a re-serialize: each general key is replaced in place
+/// (canonical `key = "value"` form) or inserted at the end of the
+/// top-level region — before the first table header — so advanced keys,
+/// comments, and layout survive verbatim. A missing or blank file becomes
+/// a fresh two-key document.
+pub fn merge_general(existing: Option<&str>, basalt_url: &str, node_name: &str) -> String {
+    let mut lines: Vec<String> = match existing {
+        Some(text) if !text.trim().is_empty() => {
+            let mut v: Vec<String> = text.lines().map(str::to_owned).collect();
+            // Trailing-newline slot so joins never eat the file's last break.
+            if !text.ends_with('\n') {
+                v.push(String::new());
+            }
+            v
+        }
+        _ => Vec::new(),
+    };
+    // Top-level region ends at the first table header, else at the end.
+    let mut region_end = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .unwrap_or(lines.len());
+    for (key, value) in [("basalt_url", basalt_url), ("node_name", node_name)] {
+        let line = format!("{} = {}", key, toml_string(value));
+        if let Some(at) = lines
+            .iter()
+            .take(region_end)
+            .position(|l| is_key_line(l, key))
+        {
+            lines[at] = line;
+        } else {
+            lines.insert(region_end, line);
+            region_end += 1;
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// True when `line` assigns top-level `key` (`key = ...`, any indent or
+/// spacing, comment lines never match).
+fn is_key_line(line: &str, key: &str) -> bool {
+    line.trim_start()
+        .strip_prefix(key)
+        .and_then(|rest| rest.trim_start().strip_prefix('='))
+        .is_some()
+}
+
+/// TOML basic string: quotes and backslashes escaped, everything else
+/// verbatim (UI text fields carry no control characters).
+fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Save the general-tier keys to `config.toml` at `path`: read the
+/// existing text (missing file → fresh document), [`merge_general`], write
+/// back, creating parent directories.
+///
+/// # Errors
+///
+/// Read or write failure — message names the path and the OS error.
+pub fn save_general(path: &Path, basalt_url: &str, node_name: &str) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let merged = merge_general(existing.as_deref(), basalt_url, node_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, merged).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Parse raw argv into [`Flags`]: `--flag value` or `--flag=value` for every
@@ -911,5 +1009,80 @@ mod tests {
         assert!(parse_flags(&args(&["--port", "99999"])).is_err()); // out of u16
         assert!(parse_flags(&args(&["--tick", "abc"])).is_err());
         assert!(parse_flags(&args(&["--http-timeout", "nan-x"])).is_err());
+    }
+
+    // --- ticket #19: settings merge-save (general tier → file) ---
+
+    #[test]
+    fn merge_general_creates_document_when_no_file() {
+        assert_eq!(
+            merge_general(None, "http://basalt.lan:8080", "lab-node"),
+            "basalt_url = \"http://basalt.lan:8080\"\nnode_name = \"lab-node\"\n"
+        );
+    }
+
+    #[test]
+    fn merge_general_replaces_general_keys_in_place_preserving_the_rest() {
+        let existing =
+            "# hand-edited\nbasalt_url = \"http://old:1\"\ntick_s = 2\n# tail\nnode_name=\"x\"\n";
+        let merged = merge_general(Some(existing), "http://new:2", "lab-node");
+        assert_eq!(
+            merged,
+            "# hand-edited\nbasalt_url = \"http://new:2\"\ntick_s = 2\n# tail\nnode_name = \"lab-node\"\n"
+        );
+    }
+
+    #[test]
+    fn merge_general_inserts_missing_keys_before_first_table() {
+        let existing = "tick_s = 1.5\n[extra]\nx = 1\n";
+        let merged = merge_general(Some(existing), "http://b:8080", "n");
+        assert_eq!(
+            merged,
+            "tick_s = 1.5\nbasalt_url = \"http://b:8080\"\nnode_name = \"n\"\n[extra]\nx = 1\n"
+        );
+    }
+
+    #[test]
+    fn merge_general_treats_blank_file_as_new() {
+        assert_eq!(
+            merge_general(Some("  \n"), "http://b:8080", "n"),
+            "basalt_url = \"http://b:8080\"\nnode_name = \"n\"\n"
+        );
+    }
+
+    #[test]
+    fn merge_general_escapes_quotes_and_backslashes() {
+        let merged = merge_general(None, "http://a\"b", "n\\ode");
+        assert_eq!(
+            merged,
+            "basalt_url = \"http://a\\\"b\"\nnode_name = \"n\\\\ode\"\n"
+        );
+    }
+
+    #[test]
+    fn config_file_path_joins_config_dir() {
+        if let Some(dir) = config_dir() {
+            assert_eq!(
+                config_file_path().as_deref(),
+                Some(dir.join(CONFIG_FILE_NAME).as_path())
+            );
+        }
+    }
+
+    #[test]
+    fn save_general_writes_merged_file_creating_parents() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("nested").join(CONFIG_FILE_NAME);
+        save_general(&path, "http://b:8080", "n").expect("save");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "basalt_url = \"http://b:8080\"\nnode_name = \"n\"\n"
+        );
+        // Second save merges into the written file, not over it.
+        save_general(&path, "http://b2:1", "n").expect("save again");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "basalt_url = \"http://b2:1\"\nnode_name = \"n\"\n"
+        );
     }
 }
