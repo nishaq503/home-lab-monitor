@@ -1,10 +1,9 @@
-//! Engine collectors: the Engine seam of ADR-0002 (reservation 3).
+//! Engine collectors: Engine seam of ADR-0002 (reservation 3).
 //!
-//! All Basalt-specific knowledge — the Prometheus families, `/v1/status`,
-//! `/slots`, the `/api/monitor` ring — lives here; the store and the future
-//! server stay engine-agnostic. [`EngineCollector`] is the trait the runtime
-//! registry ([`create`]) selects from; [`BasaltCollector`] is the only
-//! registered impl in v1.
+//! All Basalt-specific knowledge — Prometheus families, `/v1/status`,
+//! `/slots`, `/api/monitor` ring — lives here; store and future server stay
+//! engine-agnostic. [`EngineCollector`] is the trait runtime registry
+//! ([`create`]) selects from; [`BasaltCollector`] only registered impl in v1.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,66 +16,66 @@ use thiserror::Error;
 use crate::config::DEFAULT_HTTP_TIMEOUT_S;
 use crate::store::{Store, Tick, Turn, now_secs, round3};
 
-/// One poll pass's output: the gauge Tick, the turn records harvested in the
-/// same pass (best-effort: empty when the engine's request ring is
-/// unavailable), and the raw `/v1/status` payload whose fields the poll loop
-/// exposes through [`Poller::snapshot`].
+/// One poll pass's output: gauge Tick, turn records harvested same pass
+/// (best-effort: empty when engine's request ring unavailable), raw
+/// `/v1/status` payload whose fields poll loop exposes through
+/// [`Poller::snapshot`].
 #[derive(Debug)]
 pub struct Harvest {
-    /// The gauge tick, `ts` stamped at harvest time.
+    /// Gauge tick, `ts` stamped at harvest time.
     pub tick: Tick,
-    /// Turns from the engine's request ring; empty when the ring is unavailable.
+    /// Turns from engine's request ring; empty when ring unavailable.
     pub turns: Vec<Turn>,
-    /// The raw engine-status payload of the successful pass.
+    /// Raw engine-status payload of successful pass.
     pub status: Value,
 }
 
-/// The Engine-collector trait (ADR-0002 seam 3): one impl per engine, selected
-/// at runtime from the registry by [`create`]. `Send + Sync`: the poll loop
-/// and the server's handler threads share the collector's home through
-/// [`Poller`], so impls must be thread-safe (BasaltCollector's ureq agent,
-/// regexes, and strings are).
+/// Engine-collector trait (ADR-0002 seam 3): one impl per engine, selected
+/// at runtime from registry by [`create`]. `Send + Sync`: poll loop and
+/// server's handler threads share collector's home through [`Poller`], so
+/// impls must be thread-safe (BasaltCollector's ureq agent, regexes, and
+/// strings are).
 pub trait EngineCollector: Send + Sync {
-    /// The registry name; [`ENGINES`] is the `--engine` vocabulary.
+    /// Registry name; [`ENGINES`] is `--engine` vocabulary.
     fn name(&self) -> &'static str;
 
-    /// One poll pass: fetch the engine surface and build the Tick and Turns.
+    /// One poll pass: fetch engine surface, build Tick and Turns.
     ///
     /// # Errors
     ///
-    /// [`CollectorError`] when the engine surface is unreachable, answers an
-    /// error status, or returns a malformed payload. Best-effort sources
-    /// (slots, request ring) never fail the pass.
+    /// [`CollectorError`] when engine surface unreachable, answers error
+    /// status, or returns malformed payload. Best-effort sources (slots,
+    /// request ring) never fail the pass.
     fn harvest(&self) -> Result<Harvest, CollectorError>;
 }
 
-/// Why a harvest (or construction) failed.
+/// Why harvest (or construction) failed.
 #[derive(Debug, Error)]
 pub enum CollectorError {
-    /// The engine's HTTP surface was unreachable or answered an error status.
+    /// Engine's HTTP surface unreachable or answered error status.
     #[error("http error: {0}")]
     Http(#[from] ureq::Error),
-    /// A response body was not valid JSON for its endpoint.
+    /// Response body not valid JSON for its endpoint.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    /// `/v1/status` returned a non-object payload.
+    /// `/v1/status` returned non-object payload.
     #[error("unexpected /v1/status payload")]
     BadStatus,
-    /// A Prometheus pattern failed to compile; the patterns are const, so this
-    /// is unreachable in practice.
+    /// Prometheus pattern failed to compile; patterns are const, so this is
+    /// unreachable in practice.
     #[error("prometheus pattern: {0}")]
     Pattern(#[from] regex::Error),
-    /// An engine id outside the registry vocabulary.
+    /// Engine id outside registry vocabulary.
     #[error("unknown engine \"{0}\"")]
     UnknownEngine(String),
 }
 
-/// Engine ids the runtime registry can construct — the `--engine` vocabulary.
-/// The config layer validates flag values against this list.
+/// Engine ids runtime registry can construct — `--engine` vocabulary.
+/// Config layer validates flag values against this list.
 pub const ENGINES: &[&str] = &["basalt"];
 
-/// Construct the registered collector for `engine` (ADR-0002 seam 3: runtime
-/// registry; [`BasaltCollector`] is the only impl in v1).
+/// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
+/// registry; [`BasaltCollector`] only impl in v1).
 ///
 /// # Errors
 ///
@@ -93,8 +92,8 @@ pub fn create(
     }
 }
 
-/// The monitor's poll-loop state, read by [`Poller::snapshot`] while the loop
-/// runs: liveness plus the last fully successful pass's status payload.
+/// Monitor's poll-loop state, read by [`Poller::snapshot`] while loop runs:
+/// liveness plus last fully successful pass's status payload.
 #[derive(Default)]
 struct PollerState {
     up: bool,
@@ -103,10 +102,10 @@ struct PollerState {
     status: Option<Value>,
 }
 
-/// The poll loop: drives an [`EngineCollector`] once per tick, persists each
-/// pass through the store, and serves the live liveness/status state as the
-/// `/api/snapshot` `monitor` payload — the Python-era `Collector`, split
-/// from the Engine trait so the seam stays harvest-only.
+/// Poll loop: drives [`EngineCollector`] once per tick, persists each pass
+/// through store, serves live liveness/status state as `/api/snapshot`
+/// `monitor` payload — Python-era `Collector`, split from Engine trait so
+/// seam stays harvest-only.
 pub struct Poller {
     collector: Box<dyn EngineCollector>,
     store: Arc<Store>,
@@ -115,8 +114,8 @@ pub struct Poller {
 }
 
 impl Poller {
-    /// Assemble the loop from a registered collector, the store to persist
-    /// through, and the resolved tick interval in seconds.
+    /// Assemble loop from registered collector, store to persist through,
+    /// resolved tick interval in seconds.
     pub fn new(collector: Box<dyn EngineCollector>, store: Arc<Store>, tick_s: f64) -> Self {
         Self {
             collector,
@@ -126,10 +125,10 @@ impl Poller {
         }
     }
 
-    /// One pass: harvest, persist, record the outcome. Failures never
-    /// propagate — they surface as `up: false` plus the error text, the
-    /// Python-era run-loop bookkeeping (a Basalt outage or a DB write
-    /// failure degrades the liveness signal instead of killing the loop).
+    /// One pass: harvest, persist, record outcome. Failures never
+    /// propagate — surface as `up: false` plus error text, Python-era
+    /// run-loop bookkeeping (Basalt outage or DB write failure degrades
+    /// liveness signal instead of killing loop).
     pub fn poll_once(&self) {
         let result = self
             .collector
@@ -157,10 +156,10 @@ impl Poller {
         }
     }
 
-    /// The poll loop: one pass per `tick_s`, minus the pass's own elapsed
-    /// time (floored at 50 ms — the Python-era wait). Blocks until the
-    /// process ends; that is the stop signal. The desktop shell keeps
-    /// polling while the dashboard window is hidden (close ≠ quit).
+    /// Poll loop: one pass per `tick_s`, minus pass's own elapsed time
+    /// (floored at 50 ms — Python-era wait). Blocks until process ends;
+    /// that is stop signal. Desktop shell keeps polling while dashboard
+    /// window hidden (close ≠ quit).
     pub fn run(&self) {
         loop {
             let t0 = now_secs();
@@ -170,9 +169,9 @@ impl Poller {
         }
     }
 
-    /// The `/api/snapshot` `monitor` payload: liveness fields plus the last
-    /// successful pass's status fields — exactly the Python-era
-    /// `Collector.snapshot()` keys; status fields absent from the payload
+    /// `/api/snapshot` `monitor` payload: liveness fields plus last
+    /// successful pass's status fields — exactly Python-era
+    /// `Collector.snapshot()` keys; status fields absent from payload
     /// are null.
     pub fn snapshot(&self) -> Value {
         let g = self.lock_state();
@@ -195,9 +194,9 @@ impl Poller {
         })
     }
 
-    /// The state lock. The guarded fields are plain data, so a poisoned
-    /// lock (reachable only through a panic elsewhere in the process) still
-    /// holds a consistent snapshot; recovering is safe.
+    /// State lock. Guarded fields are plain data, so poisoned lock
+    /// (reachable only through panic elsewhere in process) still holds
+    /// consistent snapshot; recovering is safe.
     fn lock_state(&self) -> MutexGuard<'_, PollerState> {
         self.state
             .lock()
@@ -205,14 +204,14 @@ impl Poller {
     }
 }
 
-/// Prometheus sample line (name, optional labels, value); the Python-era
+/// Prometheus sample line (name, optional labels, value); Python-era
 /// `_PROM_LINE`.
 const PROM_LINE_PATTERN: &str =
     r#"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+("[^"]*"|\'[^\']*\'|[^\s]+)\s*$"#;
-/// Prometheus label pair `name="value"`; the Python-era `_PROM_LABEL`.
+/// Prometheus label pair `name="value"`; Python-era `_PROM_LABEL`.
 const PROM_LABEL_PATTERN: &str = r#"(\w+)="([^"]*)""#;
 
-/// Basalt's collector: the only registered Engine impl in v1.
+/// Basalt's collector: only registered Engine impl in v1.
 pub struct BasaltCollector {
     agent: ureq::Agent,
     base_url: String,
@@ -221,15 +220,15 @@ pub struct BasaltCollector {
 }
 
 impl BasaltCollector {
-    /// Construct a collector for the Basalt at `basalt_url` (no trailing
-    /// slash), with a per-request HTTP timeout.
+    /// Construct collector for Basalt at `basalt_url` (no trailing slash),
+    /// with per-request HTTP timeout.
     ///
     /// # Errors
     ///
     /// Pattern compilation failure — const patterns, unreachable in practice.
     pub fn new(basalt_url: &str, http_timeout_s: f64) -> Result<Self, CollectorError> {
-        // Config validates the timeout (finite, > 0); the guard keeps the
-        // public constructor panic-free for out-of-contract values.
+        // Config validates timeout (finite, > 0); guard keeps public
+        // constructor panic-free for out-of-contract values.
         let timeout_s = if http_timeout_s.is_finite() && http_timeout_s > 0.0 {
             http_timeout_s
         } else {
@@ -279,7 +278,7 @@ impl EngineCollector for BasaltCollector {
             return Err(CollectorError::BadStatus);
         }
 
-        // Slots are a bonus: never fail the tick over them.
+        // Slots are a bonus: never fail tick over them.
         let slot: Option<Value> = self
             .get_json("/slots")
             .ok()
@@ -287,7 +286,7 @@ impl EngineCollector for BasaltCollector {
 
         let tick = build_tick(&metrics, &status, slot.as_ref());
 
-        // Turn harvest is best-effort too.
+        // Turn harvest best-effort too.
         let turns = self
             .get_json("/api/monitor")
             .ok()
@@ -309,7 +308,7 @@ impl EngineCollector for BasaltCollector {
 }
 
 /// Parsed Prometheus families: metric name → rows, in exposition order. A
-/// row is a label map plus the sample value.
+/// row is label map plus sample value.
 type Series = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
 
 /// Parsed Prometheus families: metric name → (labels, value) rows.
@@ -317,8 +316,8 @@ struct Metrics {
     series: Series,
 }
 
-/// Parse Prometheus text exposition into name → (labels, value) rows, the
-/// Python-era `parse_prometheus`: comments and malformed lines are skipped,
+/// Parse Prometheus text exposition into name → (labels, value) rows,
+/// Python-era `parse_prometheus`: comments and malformed lines skipped,
 /// values must parse as floats.
 fn parse_prometheus(text: &str, line_re: &Regex, label_re: &Regex) -> Metrics {
     let mut series: Series = Series::new();
@@ -355,16 +354,16 @@ fn parse_prometheus(text: &str, line_re: &Regex, label_re: &Regex) -> Metrics {
 }
 
 impl Metrics {
-    /// Sum over label sets (single-GPU, single-model: just the value); None
-    /// when the family is absent.
+    /// Sum over label sets (single-GPU, single-model: just value); None
+    /// when family absent.
     fn total(&self, name: &str) -> Option<f64> {
         self.series
             .get(name)
             .map(|rows| rows.iter().map(|(_, v)| *v).sum())
     }
 
-    /// Label value → sample value for a labeled family; later rows win (the
-    /// Python dict semantics).
+    /// Label value → sample value for labeled family; later rows win
+    /// (Python dict semantics).
     fn by_label(&self, name: &str, label: &str) -> HashMap<String, f64> {
         self.series.get(name).map_or_else(HashMap::new, |rows| {
             rows.iter()
@@ -374,8 +373,8 @@ impl Metrics {
     }
 }
 
-/// Derive the load state from status plus an optional live slot, the
-/// Python-era `_derive_state`.
+/// Derive load state from status plus optional live slot, Python-era
+/// `_derive_state`.
 fn derive_state(status: &Value, slot: Option<&Value>) -> String {
     let loading = truthy(status.get("loading"));
     if loading || !truthy(status.get("loaded")) {
@@ -400,16 +399,16 @@ fn derive_state(status: &Value, slot: Option<&Value>) -> String {
     "idle".to_owned()
 }
 
-/// Percent of a whole rounded to 3 decimals, the Python-era `_pct`: a None
-/// part or a zero/missing whole gives None.
+/// Percent of whole rounded to 3 decimals, Python-era `_pct`: None part
+/// or zero/missing whole gives None.
 fn pct(part: Option<f64>, whole: Option<f64>) -> Option<f64> {
     let whole = whole.filter(|w| *w != 0.0)?;
     let part = part?;
     Some(round3(part / whole * 100.0))
 }
 
-/// Build the Tick from parsed metrics, status, and an optional live slot, the
-/// Python-era `_build_tick`; `ts` is stamped at harvest time.
+/// Build Tick from parsed metrics, status, optional live slot, Python-era
+/// `_build_tick`; `ts` stamped at harvest time.
 fn build_tick(metrics: &Metrics, status: &Value, slot: Option<&Value>) -> Tick {
     let mut tick = Tick {
         ts: now_secs(),
@@ -508,7 +507,7 @@ fn build_tick(metrics: &Metrics, status: &Value, slot: Option<&Value>) -> Tick {
     tick
 }
 
-/// Map one `/api/monitor` request object to a Turn, the Python-era
+/// Map one `/api/monitor` request object to a Turn, Python-era
 /// `_turn_row`.
 fn turn_row(r: &Value) -> Turn {
     let usage = r.get("usage");
@@ -546,7 +545,7 @@ fn turn_row(r: &Value) -> Turn {
     }
 }
 
-/// Python truthiness for an optional JSON value: missing/null/false/0/""/[]/{}
+/// Python truthiness for optional JSON value: missing/null/false/0/""/[]/{}
 /// are false.
 fn truthy(v: Option<&Value>) -> bool {
     match v {
@@ -559,13 +558,13 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// Optional float from a JSON value.
+/// Optional float from JSON value.
 fn opt_f64(v: Option<&Value>) -> Option<f64> {
     v.and_then(Value::as_f64)
 }
 
-/// Optional integer from a JSON value. Basalt sends integers for every
-/// integer-typed field; a float here would mean a wire-format change.
+/// Optional integer from JSON value. Basalt sends integers for every
+/// integer-typed field; float here would mean wire-format change.
 fn opt_i64(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_i64)
 }
@@ -693,7 +692,7 @@ basalt_quoted \"5\"\n";
         assert_eq!(t.wallclock_s, Some(3.0));
         assert_eq!(t.first_token_s, Some(0.5));
 
-        // Missing fields stay None; a falsy stream flag stores 0.
+        // Missing fields stay None; falsy stream flag stores 0.
         let t2 = turn_row(&serde_json::json!({"id": "req-10", "stream": false}));
         assert_eq!(t2.stream, Some(0));
         assert_eq!(t2.started_at, None);
@@ -712,8 +711,8 @@ basalt_quoted \"5\"\n";
         ));
     }
 
-    /// A test double for the Engine seam: fails `fail_times` harvests with
-    /// [`CollectorError::BadStatus`], then serves a fixed status payload.
+    /// Test double for Engine seam: fails `fail_times` harvests with
+    /// [`CollectorError::BadStatus`], then serves fixed status payload.
     struct FakeEngine {
         fail_times: AtomicUsize,
         attempts: AtomicUsize,
@@ -775,14 +774,14 @@ basalt_quoted \"5\"\n";
         assert_eq!(s["model"], Value::Null);
         assert_eq!(s["concurrency"], Value::Null);
 
-        // A failed pass: still down, error recorded, nothing persisted.
+        // Failed pass: still down, error recorded, nothing persisted.
         poller.poll_once();
         let s = poller.snapshot();
         assert_eq!(s["up"], json!(false));
         assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
         assert_eq!(store.db_info().expect("db info").ticks, 0);
 
-        // The succeeding pass: up, error cleared, status exposed, tick persisted.
+        // Succeeding pass: up, error cleared, status exposed, tick persisted.
         poller.poll_once();
         poller.poll_once();
         let s = poller.snapshot();

@@ -1,23 +1,23 @@
 //! Headless entry point: `home-lab-monitor [--headless] [config flags]`.
 //!
-//! Wires the four core modules — config, store, collector, server — into the
-//! running monitor: resolve the configuration, open the store, start the
-//! poll loop on its own thread, bind the dashboard, and serve until the
-//! process ends. `--headless` is accepted but inert until the desktop shell
-//! (ticket #18) makes the GUI the default; a bare invocation already runs the
-//! monitor, so the parity harness drives this binary directly.
+//! Wires four core modules — config, store, collector, server — into the
+//! running monitor: resolve configuration, open store, start poll loop on
+//! its own thread, bind dashboard, serve until process ends. `--headless`
+//! accepted but inert until desktop shell (ticket #18) makes GUI default;
+//! bare invocation already runs monitor, so parity harness drives this
+//! binary directly.
 //!
-//! Logging goes to stdout via [`home_lab_monitor::init_logging`]; a fatal
-//! startup error returns `Err` so the runtime prints it to stderr and exits
-//! non-zero (no `println!`/`exit` — the crate's lint gate forbids them).
+//! Logging goes to stdout via [`home_lab_monitor::init_logging`]; fatal
+//! startup error returns `Err` so runtime prints it to stderr, exits
+//! non-zero (no `println!`/`exit` — crate's lint gate forbids them).
 
 use std::sync::Arc;
 
 use home_lab_monitor::{collector, config, server, store};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Mode flags belong to the entry point, not `parse_flags`; strip them
-    // before the config boundary. `--headless` is a no-op until #18.
+    // Mode flags belong to entry point, not `parse_flags`; strip them
+    // before config boundary. `--headless` no-op until #18.
     let args: Vec<String> = std::env::args()
         .skip(1)
         .filter(|a| a != "--headless")
@@ -40,9 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.tick_s,
     ));
 
-    // The poll loop runs for the life of the process; its stop signal is the
-    // process ending (the Python-era `collector.start()`/`stop()` bracket).
-    // When `main` returns the runtime exits and this thread dies with it.
+    // Poll loop runs for life of process; its stop signal is process
+    // ending (Python-era `collector.start()`/`stop()` bracket). When `main`
+    // returns, runtime exits and this thread dies with it.
     let poller_thread = Arc::clone(&poller);
     std::thread::spawn(move || poller_thread.run());
 
