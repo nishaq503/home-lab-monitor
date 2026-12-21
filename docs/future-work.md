@@ -161,3 +161,22 @@
   current). Trigger: the next macOS image retirement (macos-15/26 will
   follow) — bump the pin, or switch to floating `macos-latest` if it
   recurs.
+
+- **Footprint trend unverified on a real runner until the first
+  `main` run** — GitHub cannot dispatch a workflow that is not on the
+  default branch, and the schedule fires from `main` only, so the
+  nightly job (ticket #23) first executes after integration/issue-13
+  lands. Local verification covers the sampler (unit tests), the
+  record-step git plumbing (self-test against a throwaway remote), and
+  the packaged app under Xvfb with a watcher-less session bus; the
+  runner-side pieces stay unverified until then: the ubuntu-22.04 apt
+  set, tauri-action, jq, and the app surviving Xvfb + no
+  StatusNotifierWatcher on that image (the tray must stay invisible,
+  not crash). Trigger: the first scheduled run on `main` — confirm the
+  `footprint-trend` branch received its first two lines; a launch
+  failure there means the app does not tolerate the SNI-less
+  environment (fix: stub watcher or tolerate-and-record).
+- **Footprint sampler is Python** — `scripts/footprint.py` is
+  stdlib-only Python, matching the parity-harness era; it retires with
+  the backend. Trigger: #24 (Python retirement) — port the sampler to
+  Rust or shell in the same ticket.

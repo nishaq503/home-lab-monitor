@@ -1,0 +1,168 @@
+name: Footprint trend
+
+# Nightly idle-memory trend of the packaged Linux app (ticket #23,
+# spec #13 story 37): tree PSS (smaps_rollup summed over the process
+# tree) with main-process private RSS secondary, median of 3 samples
+# at 60 s idle, Basalt up and Basalt down, against the deb built from
+# this commit. Every run appends one JSON line per scenario to
+# footprint.jsonl on the `footprint-trend` branch.
+#
+# Recorded, never a gate (ADR-0001): the job fails only when the
+# measurement itself fails — build, launch, dashboard readiness —
+# never on the numbers; runner memory noise would make a threshold
+# flaky.
+#
+# The schedule fires from the default branch only, so the trend
+# starts recording once this lands on `main`.
+
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: footprint-trend
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    # ubuntu-22.04 x86_64: the same runner the x86_64 release artifacts
+    # build on, so the trend stays comparable across releases.
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      # The ci.yml rust job's system set plus Xvfb and a session bus:
+      # the runner has no desktop session, and the app needs a display
+      # (the window) and D-Bus (single-instance plugin, linux-ksni
+      # tray). Without a StatusNotifierWatcher the tray stays
+      # invisible — that is fine; the app must survive it, and the
+      # residency protocol stays manual (spec #13: CI runners cannot
+      # host the SNI tray environment).
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb dbus
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100"
+      - uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: src-tauri
+          args: --bundles deb
+      - name: Extract the packaged deb
+        run: dpkg-deb -x src-tauri/target/release/bundle/deb/*.deb "$RUNNER_TEMP/pkg"
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - name: Sync Python dev tools
+        run: uv sync --frozen
+      - name: Measure idle footprint (Basalt up, then down)
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/pkg/usr/bin/home-lab-monitor"
+          # Isolated XDG dirs: the config.toml below is what gates the
+          # first-run wizard, and the runner's own HOME stays untouched.
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          export XDG_DATA_HOME="$RUNNER_TEMP/data"
+          mkdir -p "$XDG_CONFIG_HOME/home-lab-monitor"
+
+          # Display + session bus: no desktop session on the runner.
+          Xvfb :99 -screen 0 1280x800x24 &
+          xvfb_pid=$!
+          export DISPLAY=:99
+          dbus-daemon --session --print-address=1 --print-pid=1 --fork >"$RUNNER_TEMP/dbus.out"
+          export DBUS_SESSION_BUS_ADDRESS=$(head -1 "$RUNNER_TEMP/dbus.out")
+          dbus_pid=$(tail -1 "$RUNNER_TEMP/dbus.out")
+
+          # Stub Basalt: the parity fixture server, random port, URL on
+          # stdout. It stands in for the lab's Basalt, which CI cannot
+          # reach.
+          uv run python -m tests.parity stub >"$RUNNER_TEMP/stub.log" 2>&1 &
+          stub_pid=$!
+          stub_url=""
+          for _ in $(seq 30); do
+            stub_url=$(grep -m1 -o 'http://[^ ]*' "$RUNNER_TEMP/stub.log" || true)
+            [ -n "$stub_url" ] && break
+            sleep 1
+          done
+          if [ -z "$stub_url" ]; then
+            echo "::error::stub Basalt never printed a URL"
+            cat "$RUNNER_TEMP/stub.log"
+            exit 1
+          fi
+
+          cat >"$XDG_CONFIG_HOME/home-lab-monitor/config.toml" <<EOF
+          basalt_url = "$stub_url"
+          db_path = "$RUNNER_TEMP/monitor.db"
+          port = 8090
+          EOF
+
+          port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+          run_scenario() {
+            "$app" &
+            local app_pid=$!
+            uv run python scripts/footprint.py measure \
+              --pid "$app_pid" --url http://127.0.0.1:8090/ \
+              --wait 60 --samples 3 >"$RUNNER_TEMP/$1.json"
+            kill "$app_pid" 2>/dev/null || true
+            wait "$app_pid" 2>/dev/null || true
+            sleep 2 # let the single-instance D-Bus name go before relaunch
+          }
+
+          run_scenario basalt-up
+
+          # Basalt down: kill the stub and verify the port is closed, so
+          # the scenario measures the documented worst-case polling
+          # state (docs/research/freeze-python-backend.md §4).
+          pkill -f 'tests\.parity stub' 2>/dev/null || true
+          kill "$stub_pid" 2>/dev/null || true
+          stub_port=${stub_url##*:}
+          for _ in $(seq 20); do
+            port_open "$stub_port" || break
+            sleep 0.5
+          done
+
+          run_scenario basalt-down
+
+          kill "$xvfb_pid" "$dbus_pid" 2>/dev/null || true
+      - name: Record the trend
+        run: |
+          set -euo pipefail
+          ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          sha=$(git rev-parse --short=7 HEAD)
+          line() {
+            jq -c --arg scenario "$1" --arg ts "$ts" --arg sha "$sha" \
+              '. + {scenario: $scenario, ts: $ts, commit: $sha}' "$RUNNER_TEMP/$1.json"
+          }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin footprint-trend >/dev/null 2>&1; then
+            git fetch --depth=1 origin footprint-trend
+            git checkout -q -b footprint-trend FETCH_HEAD
+          else
+            git checkout -q --orphan footprint-trend
+            git rm -rq --cached .
+          fi
+          { line basalt-up; line basalt-down; } >> footprint.jsonl
+          git add footprint.jsonl
+          git commit -q -m "footprint: $ts ($sha)"
+          git push -q origin footprint-trend
+          {
+            echo "## Footprint trend — $ts"
+            echo
+            echo "| scenario | tree PSS (KiB) | private RSS (KiB) | processes |"
+            echo "| --- | --- | --- | --- |"
+            for f in basalt-up basalt-down; do
+              jq -r --arg s "$f" '"| \($s) | \(.median_tree_pss_kib) | \(.median_private_rss_kib) | \(.pids | length) |"' "$RUNNER_TEMP/$f.json"
+            done
+            echo
+            echo "### Recent history (\`footprint-trend\` branch)"
+            echo
+            echo '```json'
+            tail -n 7 footprint.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
