@@ -42,9 +42,11 @@
   API and DB rows/schema, but not the error contract (404/400 JSON shapes) or
   static-asset byte parity. Trigger: when the first Rust slice lands, or
   before the retirement gate (spec #13 contract 3).
-- **Harness CI gating** — baseline/diff is a manual command
-  (`uv run python -m tests.parity baseline`). Trigger: when the second port
-  slice lands, wire `unittest discover` plus a diff-against-baseline into CI.
+- **Harness CI gating** — wired at #16: the `python` CI job runs unittest
+  discover; the `rust` job's `cargo test` includes `src-tauri/tests/parity.rs`,
+  which harvests from the stub Basalt, persists via the Rust store, and diffs
+  `db/` rows + schema against the baseline (`--db-only`). The six-route API
+  half of the diff stays manual until the Rust server exists. Trigger: #17.
 - **Monitor CLI flag coupling** — the Rust config loader (ticket #15)
   pins the flag surface: Python-era names kept (`--basalt-url`, `--db`,
   `--port`, `--tick`), new keys join (`--host`, `--node-name`,
@@ -58,16 +60,14 @@
   behavior; any legitimate Python monitor fix requires re-baselining
   (`rm -rf tests/parity/baseline && uv run python -m tests.parity baseline`).
   Trigger: any Python backend behavior change before retirement.
-- **Rust CI gating** — `src-tauri` has no CI checks yet: `cargo test`,
-  `cargo clippy`, and `cargo fmt --check` are local-only (all green at
-  #15). The rust-magic-linter standard preset denies `unwrap`/`expect`/
-  `panic` on every target under `cargo clippy --all-targets`; test setup
-  IO uses `expect` (6 sites) and pedantic warns on the
-  `assert!(x.is_empty())` style (10 sites) — all invisible to the
-  default-targets gate the repo uses today. Trigger: when #16 lands (the
-  second port slice), wire cargo test + clippy into CI alongside the
-  harness gating and settle the test-lint policy (exempt test code,
-  restructure the setups, or relax the preset).
+- **Rust CI gating** — wired at #16: the `rust` job runs `cargo fmt --check`,
+  `cargo clippy`, and `cargo test` (unit + doc + parity harness) in
+  `src-tauri`. Still open: the gate is default-targets only —
+  `cargo clippy --all-targets` errors on test-setup `expect` (the preset
+  denies it on every target) and pedantic-warns on `assert_is_empty` style
+  checks in tests. Trigger: settle the test-lint policy (exempt test code
+  from the preset, restructure the setups, or relax it) before the
+  retirement gate.
 - **Bind-time host validation** — the config loader honors any non-empty
   `host` and raises the non-loopback signal; a host that does not parse
   as an address is not rejected at config time and would surface as a

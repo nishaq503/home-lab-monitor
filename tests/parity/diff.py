@@ -170,17 +170,28 @@ def _diff_schema(a: dict[str, Any], b: dict[str, Any], out: list[str]) -> None:
             out.append(f"db/schema.json indexes.{name}: undeclared new index")
 
 
-def diff_bundles(base_dir: Path, cand_dir: Path) -> list[str]:
-    """Compare two capture bundles; returns the list of divergences (empty = green)."""
+def diff_bundles(base_dir: Path, cand_dir: Path, db_only: bool = False) -> list[str]:
+    """Compare two capture bundles; returns the list of divergences (empty = green).
+
+    ``db_only`` compares just the ``db/`` rows and schema — for cores that
+    write the store but expose no HTTP API yet (ticket #16); the monitor-run
+    metadata (meta.json fixture hashes, api/ files) does not exist, so those
+    checks are skipped.
+    """
     base, cand = Path(base_dir), Path(cand_dir)
     out: list[str] = []
-    try:
-        fa, fb = _load(base / "meta.json"), _load(cand / "meta.json")
-    except (OSError, json.JSONDecodeError) as e:
-        return [f"meta.json: unreadable ({e})"]
-    if fa.get("fixture_sha256") != fb.get("fixture_sha256"):
-        return ["meta.fixture_sha256: bundles were captured against different fixtures; comparison is meaningless"]
-    for rel in (*_API_FILES, *_ROW_FILES):
+    rels: tuple[str, ...]
+    if db_only:
+        rels = _ROW_FILES
+    else:
+        try:
+            fa, fb = _load(base / "meta.json"), _load(cand / "meta.json")
+        except (OSError, json.JSONDecodeError) as e:
+            return [f"meta.json: unreadable ({e})"]
+        if fa.get("fixture_sha256") != fb.get("fixture_sha256"):
+            return ["meta.fixture_sha256: bundles were captured against different fixtures; comparison is meaningless"]
+        rels = (*_API_FILES, *_ROW_FILES)
+    for rel in rels:
         try:
             a, b = _load(base / rel), _load(cand / rel)
         except (OSError, json.JSONDecodeError) as e:

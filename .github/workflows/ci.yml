@@ -23,3 +23,40 @@ jobs:
         run: uv sync --frozen
       - name: Run hooks
         run: uvx prek run --all-files
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - name: Sync Python dev tools
+        run: uv sync --frozen
+      - name: Unit + harness tests
+        run: uv run python -m unittest discover -s tests -t .
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      # The parity test spawns the Python stub server.
+      - name: Sync Python dev tools
+        run: uv sync --frozen
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100"
+      - name: Format check
+        run: cargo fmt --check
+        working-directory: src-tauri
+      # shortcut: default targets only; --all-targets trips test-only expect()
+      # policy tension recorded in docs/future-work.md
+      - name: Clippy
+        run: cargo clippy
+        working-directory: src-tauri
+      - name: Test (unit, doc, parity harness)
+        run: cargo test
+        working-directory: src-tauri

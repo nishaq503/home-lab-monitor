@@ -50,6 +50,21 @@ class DiffTest(unittest.TestCase):
     def test_two_real_captures_are_green(self) -> None:
         self.assertEqual(diff_bundles(self.a, self.b), [])
 
+    def test_db_only_diffs_rows_and_schema_without_meta(self) -> None:
+        # Ticket #16: a store-only core run has no monitor — the candidate lacks meta/api.
+        p = self._mutated("db-only-cand")
+        shutil.rmtree(p / "api")
+        (p / "meta.json").unlink()
+        self.assertEqual(diff_bundles(self.a, p, db_only=True), [])
+        # Full mode still requires the monitor-run metadata.
+        self.assertTrue(any("meta" in d for d in diff_bundles(self.a, p)))
+        # Row mutations stay caught in db_only mode.
+        rows = _load(p / "db/ticks.json")
+        for r in rows:
+            r["gpu_used"] = 1.0
+        _save(p / "db/ticks.json", rows)
+        self.assertTrue(any("gpu_used" in d for d in diff_bundles(self.a, p, db_only=True)))
+
     def test_value_mutation_is_red(self) -> None:
         p = self._mutated()
         rows = _load(p / "db/ticks.json")

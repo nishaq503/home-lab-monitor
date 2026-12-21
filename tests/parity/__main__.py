@@ -1,10 +1,13 @@
-"""Parity harness CLI: ``uv run python -m tests.parity {capture,diff,baseline}``.
+"""Parity harness CLI: ``uv run python -m tests.parity {capture,diff,baseline,stub}``.
 
 - ``capture`` drives any monitor (Python today, the Rust core tomorrow) against
   StubBasalt and records its observable outputs into a bundle directory.
-- ``diff`` compares two bundles; ADR-0002 seam divergences are whitelisted.
+- ``diff`` compares two bundles; ADR-0002 seam divergences are whitelisted;
+  ``--db-only`` compares just the db/ rows and schema (store-only candidates).
 - ``baseline`` captures the Python-monitor baseline twice and diffs the runs:
   green proves the baseline is reproducible.
+- ``stub`` serves the fixtures standalone (prints the URL, runs until killed):
+  store-only parity runs (ticket #16) harvest against it without a monitor.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from pathlib import Path
 
 from .capture import CaptureError, CaptureOptions, capture_bundle
 from .diff import diff_bundles
+from .stub_basalt import StubBasalt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MONITOR = [sys.executable, "-m", "home_lab_monitor"]
@@ -31,7 +35,7 @@ def _cmd_capture(args: argparse.Namespace) -> int:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    diffs = diff_bundles(args.base, args.candidate)
+    diffs = diff_bundles(args.base, args.candidate, db_only=args.db_only)
     if diffs:
         print(f"RED: {len(diffs)} divergence(s) between {args.base} and {args.candidate}:")
         for d in diffs:
@@ -63,6 +67,18 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_stub(args: argparse.Namespace) -> int:
+    server = StubBasalt(args.host)
+    print(f"http://{args.host}:{server.server_address[1]}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m tests.parity", description="Stub-Basalt parity harness (ticket #14).")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -87,12 +103,21 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("diff", help="compare two capture bundles")
     d.add_argument("base", type=Path)
     d.add_argument("candidate", type=Path)
+    d.add_argument(
+        "--db-only",
+        action="store_true",
+        help="compare just the db/ rows and schema (store-only candidates lack meta/api)",
+    )
     d.set_defaults(func=_cmd_diff)
 
     b = sub.add_parser("baseline", help="capture the Python-monitor baseline twice and diff: green = reproducible")
     b.add_argument("--out", type=Path, default=DEFAULT_BASELINE)
     add_run_flags(b)
     b.set_defaults(func=_cmd_baseline)
+
+    s = sub.add_parser("stub", help="serve StubBasalt fixtures standalone; prints the URL, runs until killed")
+    s.add_argument("--host", default="127.0.0.1")
+    s.set_defaults(func=_cmd_stub)
 
     args = p.parse_args(argv)
     try:

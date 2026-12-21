@@ -28,6 +28,8 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use crate::collector::ENGINES;
+
 /// Default Basalt base URL.
 pub const DEFAULT_BASALT_URL: &str = "http://127.0.0.1:8080";
 /// Default seconds between Basalt polls.
@@ -42,8 +44,6 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_HTTP_TIMEOUT_S: f64 = 3.0;
 /// Default (and only) engine id in v1.
 pub const DEFAULT_ENGINE: &str = "basalt";
-// shortcut: v1 hardcodes the engine list; the #16 collector registry should own it
-const KNOWN_ENGINES: &[&str] = &["basalt"];
 
 /// Resolved runtime configuration: every schema key with a valid value.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,7 +153,7 @@ pub fn resolve(toml: Option<&str>, flags: &Flags, defaults: &Defaults) -> Resolu
         &mut warnings,
     );
     let engine = engine.to_lowercase();
-    let engine = if KNOWN_ENGINES.contains(&engine.as_str()) {
+    let engine = if ENGINES.contains(&engine.as_str()) {
         engine
     } else {
         warnings.push(format!(

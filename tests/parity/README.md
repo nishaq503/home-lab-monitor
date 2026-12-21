@@ -10,7 +10,8 @@ regression suite (ADR-0001 byte-parity contract, ADR-0002 whitelist).
 ```sh
 uv run python -m tests.parity baseline              # capture the Python-monitor baseline twice, diff → green = reproducible
 uv run python -m tests.parity capture --out DIR     # capture one bundle (add --monitor CMD... to drive another implementation)
-uv run python -m tests.parity diff BASE CANDIDATE   # compare bundles; exit 0 green, 1 red
+uv run python -m tests.parity diff BASE CANDIDATE   # compare bundles; exit 0 green, 1 red (add --db-only for store-only candidates: rows+schema, no meta/api)
+uv run python -m tests.parity stub                   # serve fixtures standalone (prints URL until killed); store-only parity runs harvest against it
 uv run python -m unittest discover -s tests -t .    # harness tests (drive real monitors; ~5 s)
 ```
 
