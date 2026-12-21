@@ -6,8 +6,16 @@ rust-version = "1.100"
 
 [dependencies]
 hostname = "0.4.2"
+regex = "1.13.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
+# arbitrary_precision: Number keeps the source literal and as_f64/as_i64
+# std-parse it, so JSON floats match Python-era bits exactly (serde_json's
+# default fast path is 1 ULP off on some inputs — parity-visible).
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+thiserror = "2.0.21"
 toml = "1.2.3"
+ureq = "3.6.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

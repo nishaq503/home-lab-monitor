@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import threading
 import unittest
 import urllib.request
@@ -51,6 +53,23 @@ class StubBasaltTest(unittest.TestCase):
         for path, fixture in ROUTES.items():
             with urllib.request.urlopen(self.base + path, timeout=5) as resp:
                 self.assertEqual(resp.read(), (FIXTURES / fixture).read_bytes(), msg=path)
+
+    def test_stub_subcommand_prints_url_and_serves(self) -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "tests.parity", "stub"],
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            url = proc.stdout.readline().strip()
+            self.assertRegex(url, r"^http://127\.0\.0\.1:\d+$")
+            with urllib.request.urlopen(url + "/v1/status", timeout=5) as resp:
+                self.assertEqual(resp.read(), (FIXTURES / "status.json").read_bytes())
+        finally:
+            proc.terminate()
+            proc.communicate()
 
     def test_metrics_fixture_covers_every_consumed_family(self) -> None:
         collector_src = (REPO_ROOT / "home_lab_monitor" / "collector.py").read_text(encoding="utf-8")

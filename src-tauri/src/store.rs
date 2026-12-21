@@ -1,0 +1,1516 @@
+//! SQLite store: one-second gauge **Ticks** and per-request **Turn** rows,
+//! node-scoped per the ADR-0002 reservations.
+//!
+//! The DDL matches the Python era verbatim for every shared column; the
+//! reserved additions are the `node TEXT NOT NULL` column, composite
+//! `(node, ts)` / `(node, id)` primary keys with `ON CONFLICT` upserts, the
+//! small `meta` table (Node-name stamp), and migration state in
+//! `PRAGMA user_version`. A legacy Python-era `monitor.db` undergoes a
+//! one-time, data-preserving rebuild on first open; the Node name is
+//! stamped exactly once — the caller-supplied name seeds only DBs that lack
+//! one, identity is thereafter read from the DB.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::Connection;
+use serde::Serialize;
+
+/// Migration state version stored in `PRAGMA user_version`; the Rust core
+/// bumps a legacy DB to this after its one-time rebuild.
+const MIGRATION_VERSION: i64 = 1;
+
+/// Tick data columns in schema order with their SQLite type. `ts REAL`
+/// heads the table; `model_state` is the only TEXT gauge and the ten REAL
+/// entries are the only non-integer numerics — everything else is INTEGER,
+/// exactly as the Python-era DDL declared them.
+const TICK_COLUMNS: [(&str, &str); 52] = [
+    ("prefill_tok_s", "REAL"),
+    ("decode_tok_s", "REAL"),
+    ("slot_tok_s", "REAL"),
+    ("kv_used", "INTEGER"),
+    ("kv_capacity", "INTEGER"),
+    ("kv_peak", "INTEGER"),
+    ("max_context", "INTEGER"),
+    ("slot_ctx", "INTEGER"),
+    ("slot_reused", "INTEGER"),
+    ("cache_pct", "REAL"),
+    ("gpu_used", "INTEGER"),
+    ("gpu_total", "INTEGER"),
+    ("gpu_peak", "INTEGER"),
+    ("gpu_experts", "INTEGER"),
+    ("gpu_kv", "INTEGER"),
+    ("gpu_other", "INTEGER"),
+    ("gpu_util", "REAL"),
+    ("gpu_temp", "REAL"),
+    ("gpu_power", "REAL"),
+    ("ram_used", "INTEGER"),
+    ("ram_total", "INTEGER"),
+    ("ram_experts", "INTEGER"),
+    ("ram_page_cache", "INTEGER"),
+    ("ram_other", "INTEGER"),
+    ("look_vram", "INTEGER"),
+    ("look_ram", "INTEGER"),
+    ("look_ssd", "INTEGER"),
+    ("look_peer", "INTEGER"),
+    ("expert_hit_pct", "REAL"),
+    ("expert_slots", "INTEGER"),
+    ("preemptions_total", "INTEGER"),
+    ("preempted_now", "INTEGER"),
+    ("kv_refused_admit", "INTEGER"),
+    ("kv_refused_grow", "INTEGER"),
+    ("queue_refused_full", "INTEGER"),
+    ("queue_refused_timeout", "INTEGER"),
+    ("running", "INTEGER"),
+    ("waiting", "INTEGER"),
+    ("slots", "INTEGER"),
+    ("conv_parked", "INTEGER"),
+    ("conv_bytes", "INTEGER"),
+    ("conv_restores", "INTEGER"),
+    ("conv_evictions", "INTEGER"),
+    ("draft_total", "INTEGER"),
+    ("draft_accepted", "INTEGER"),
+    ("draft_acc_pct", "REAL"),
+    ("prompt_tokens_total", "INTEGER"),
+    ("generation_tokens_total", "INTEGER"),
+    ("model_state", "TEXT"),
+    ("uptime_s", "REAL"),
+    ("requests_total", "INTEGER"),
+    ("in_flight", "INTEGER"),
+];
+
+/// Turn data columns in schema order with their SQLite type. `id` (Basalt's
+/// request id) is the second column after `node` and part of the PK.
+const TURN_COLUMNS: [(&str, &str); 23] = [
+    ("id", "TEXT"),
+    ("started_at", "REAL"),
+    ("finished_at", "REAL"),
+    ("state", "TEXT"),
+    ("http_status", "INTEGER"),
+    ("path", "TEXT"),
+    ("stream", "INTEGER"),
+    ("error", "TEXT"),
+    ("prompt_tokens", "INTEGER"),
+    ("cached_tokens", "INTEGER"),
+    ("completion_tokens", "INTEGER"),
+    ("reasoning_tokens", "INTEGER"),
+    ("prompt_n", "INTEGER"),
+    ("cache_n", "INTEGER"),
+    ("prompt_ms", "REAL"),
+    ("prompt_per_second", "REAL"),
+    ("predicted_n", "INTEGER"),
+    ("predicted_ms", "REAL"),
+    ("predicted_per_second", "REAL"),
+    ("wallclock_s", "REAL"),
+    ("first_token_s", "REAL"),
+    ("draft_n", "INTEGER"),
+    ("draft_n_accepted", "INTEGER"),
+];
+
+/// The 26 columns `/api/history` returns per bucket, in payload order.
+const HISTORY_COLUMNS: [&str; 26] = [
+    "prefill_tok_s",
+    "decode_tok_s",
+    "slot_tok_s",
+    "kv_used",
+    "kv_capacity",
+    "slot_ctx",
+    "cache_pct",
+    "gpu_used",
+    "gpu_total",
+    "gpu_experts",
+    "gpu_kv",
+    "gpu_other",
+    "gpu_util",
+    "gpu_temp",
+    "gpu_power",
+    "ram_used",
+    "ram_total",
+    "ram_experts",
+    "ram_page_cache",
+    "ram_other",
+    "expert_hit_pct",
+    "expert_slots",
+    "conv_bytes",
+    "running",
+    "waiting",
+    "draft_acc_pct",
+];
+
+/// Explicit index from the Python-era DDL; the stored SQL text is part of
+/// the parity contract.
+const INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_turns_started ON turns (started_at);";
+
+/// Reserved meta table: the once-stamped Node name lives here (whitelisted
+/// in parity diffs by ADR-0002).
+const META_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+/// `node_name` key in the meta table.
+const NODE_KEY: &str = "node_name";
+
+/// Store failures: SQLite, filesystem, or a poisoned internal lock.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// A SQLite failure.
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// A filesystem failure (directory creation).
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// The store's connection mutex was poisoned by a failed writer.
+    #[error("store lock poisoned")]
+    Poisoned,
+}
+
+/// One persisted gauge sample: `ts` (unix seconds) plus the 52 Basalt-shaped
+/// columns. Fields mirror the `ticks` DDL one-to-one; numeric fields are
+/// `f64` and SQLite column affinity normalizes them to INTEGER/REAL exactly
+/// as the Python era did. `None` is SQL NULL.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Tick {
+    /// Harvest time, unix seconds.
+    pub ts: f64,
+    /// Sum of `basalt_prefill_tokens_per_second`.
+    pub prefill_tok_s: Option<f64>,
+    /// Sum of `basalt_decode_tokens_per_second`.
+    pub decode_tok_s: Option<f64>,
+    /// Live slot `tok_s`, when a slot reported.
+    pub slot_tok_s: Option<f64>,
+    /// Sum of `basalt_kv_cache_used_tokens`.
+    pub kv_used: Option<f64>,
+    /// Sum of `basalt_kv_cache_capacity_tokens`.
+    pub kv_capacity: Option<f64>,
+    /// Sum of `basalt_kv_cache_used_tokens_peak`.
+    pub kv_peak: Option<f64>,
+    /// Sum of `basalt_max_context_tokens`.
+    pub max_context: Option<f64>,
+    /// Live slot `ctx_used`.
+    pub slot_ctx: Option<f64>,
+    /// Live slot `reused`.
+    pub slot_reused: Option<f64>,
+    /// Prefix-cache hit percent of query tokens, 3 dp.
+    pub cache_pct: Option<f64>,
+    /// Sum of `basalt_gpu_memory_used_bytes`.
+    pub gpu_used: Option<f64>,
+    /// Sum of `basalt_gpu_memory_total_bytes`.
+    pub gpu_total: Option<f64>,
+    /// Sum of `basalt_gpu_memory_used_bytes_peak`.
+    pub gpu_peak: Option<f64>,
+    /// `basalt_gpu_memory_part_bytes` with part="experts".
+    pub gpu_experts: Option<f64>,
+    /// `basalt_gpu_memory_part_bytes` with part="kv".
+    pub gpu_kv: Option<f64>,
+    /// `basalt_gpu_memory_part_bytes` with part="other".
+    pub gpu_other: Option<f64>,
+    /// Sum of `basalt_gpu_utilization_ratio`.
+    pub gpu_util: Option<f64>,
+    /// Sum of `basalt_gpu_temperature_celsius`.
+    pub gpu_temp: Option<f64>,
+    /// Sum of `basalt_gpu_power_watts`.
+    pub gpu_power: Option<f64>,
+    /// Sum of `basalt_ram_used_bytes`.
+    pub ram_used: Option<f64>,
+    /// Sum of `basalt_ram_total_bytes`.
+    pub ram_total: Option<f64>,
+    /// `basalt_ram_part_bytes` with part="experts".
+    pub ram_experts: Option<f64>,
+    /// `basalt_ram_part_bytes` with part="page_cache".
+    pub ram_page_cache: Option<f64>,
+    /// `basalt_ram_part_bytes` with part="other".
+    pub ram_other: Option<f64>,
+    /// `basalt_expert_lookups_total` with tier="vram".
+    pub look_vram: Option<f64>,
+    /// `basalt_expert_lookups_total` with tier="ram".
+    pub look_ram: Option<f64>,
+    /// `basalt_expert_lookups_total` with tier="ssd".
+    pub look_ssd: Option<f64>,
+    /// `basalt_expert_lookups_total` with tier="peer".
+    pub look_peer: Option<f64>,
+    /// VRAM lookups as percent of nonzero all-tier lookups, 3 dp.
+    pub expert_hit_pct: Option<f64>,
+    /// Sum of `basalt_gpu_expert_slots`.
+    pub expert_slots: Option<f64>,
+    /// Sum of `basalt_preemptions_total`.
+    pub preemptions_total: Option<f64>,
+    /// Sum of `basalt_requests_preempted`.
+    pub preempted_now: Option<f64>,
+    /// `basalt_kv_refused_total` with reason="admit".
+    pub kv_refused_admit: Option<f64>,
+    /// `basalt_kv_refused_total` with reason="grow".
+    pub kv_refused_grow: Option<f64>,
+    /// `basalt_queue_refused_total` with reason="full".
+    pub queue_refused_full: Option<f64>,
+    /// `basalt_queue_refused_total` with reason="timeout".
+    pub queue_refused_timeout: Option<f64>,
+    /// Sum of `basalt_requests_running`.
+    pub running: Option<f64>,
+    /// Sum of `basalt_requests_waiting`.
+    pub waiting: Option<f64>,
+    /// Sum of `basalt_request_slots`.
+    pub slots: Option<f64>,
+    /// Sum of `basalt_conversation_cache_parked`.
+    pub conv_parked: Option<f64>,
+    /// Sum of `basalt_conversation_cache_bytes`.
+    pub conv_bytes: Option<f64>,
+    /// Sum of `basalt_conversation_cache_restores_total`.
+    pub conv_restores: Option<f64>,
+    /// Sum of `basalt_conversation_cache_evictions_total`.
+    pub conv_evictions: Option<f64>,
+    /// Sum of `basalt_draft_tokens_total`.
+    pub draft_total: Option<f64>,
+    /// Sum of `basalt_draft_tokens_accepted_total`.
+    pub draft_accepted: Option<f64>,
+    /// Accepted drafts as percent of total drafts, 3 dp.
+    pub draft_acc_pct: Option<f64>,
+    /// Sum of `basalt_prompt_tokens_total`.
+    pub prompt_tokens_total: Option<f64>,
+    /// Sum of `basalt_generation_tokens_total`.
+    pub generation_tokens_total: Option<f64>,
+    /// Derived load state: "loading", "unloaded", "asleep", the live slot
+    /// state, "busy", or "idle".
+    pub model_state: Option<String>,
+    /// Status `uptime_s`.
+    pub uptime_s: Option<f64>,
+    /// Status `activity.requests`.
+    pub requests_total: Option<f64>,
+    /// Status `activity.in_flight`.
+    pub in_flight: Option<f64>,
+}
+
+/// One persisted Basalt request record: a `turns` row minus `node` (the
+/// store stamps that). Mirrors the `/api/monitor` turn fields; `None` is
+/// SQL NULL.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Turn {
+    /// Basalt request id; the upsert key. Empty ids are filtered out.
+    pub id: String,
+    /// Request start, unix seconds.
+    pub started_at: Option<f64>,
+    /// Request finish, unix seconds.
+    pub finished_at: Option<f64>,
+    /// Terminal state from Basalt ("done", "failed", ...).
+    pub state: Option<String>,
+    /// HTTP status code.
+    pub http_status: Option<i64>,
+    /// Request path.
+    pub path: Option<String>,
+    /// Streaming flag (0/1).
+    pub stream: Option<i64>,
+    /// Failure text, when the turn failed.
+    pub error: Option<String>,
+    /// Prompt tokens.
+    pub prompt_tokens: Option<i64>,
+    /// Cached (prefix-hit) prompt tokens.
+    pub cached_tokens: Option<i64>,
+    /// Completion tokens.
+    pub completion_tokens: Option<i64>,
+    /// Reasoning tokens.
+    pub reasoning_tokens: Option<i64>,
+    /// Prompt token count as reported by Basalt.
+    pub prompt_n: Option<i64>,
+    /// Cache token count as reported by Basalt.
+    pub cache_n: Option<i64>,
+    /// Prefill duration in milliseconds.
+    pub prompt_ms: Option<f64>,
+    /// Prefill tokens per second.
+    pub prompt_per_second: Option<f64>,
+    /// Predicted (completion) token count.
+    pub predicted_n: Option<i64>,
+    /// Decode duration in milliseconds.
+    pub predicted_ms: Option<f64>,
+    /// Decode tokens per second.
+    pub predicted_per_second: Option<f64>,
+    /// Total wallclock seconds.
+    pub wallclock_s: Option<f64>,
+    /// Time to first token, seconds.
+    pub first_token_s: Option<f64>,
+    /// Draft tokens offered (speculative decoding).
+    pub draft_n: Option<i64>,
+    /// Draft tokens accepted.
+    pub draft_n_accepted: Option<i64>,
+}
+
+/// The `/api/history` payload: the window the points span (the `window_s`
+/// parameter echoed for empty stores), the bucket width in seconds, and
+/// the bucketed points, oldest first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct History {
+    /// Window in seconds; `None` echoes the caller's parameter when empty.
+    pub window_s: Option<f64>,
+    /// Bucket width in seconds, at least 1.0.
+    pub bucket_s: f64,
+    /// Bucketed points, oldest first.
+    pub points: Vec<HistoryPoint>,
+}
+
+/// One history bucket: bucket start `t` plus the per-column averages,
+/// rounded to 3 decimals; `None` where the bucket had no samples.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryPoint {
+    /// Bucket start, unix seconds.
+    pub t: f64,
+    /// AVG of `prefill_tok_s` in the bucket.
+    pub prefill_tok_s: Option<f64>,
+    /// AVG of `decode_tok_s` in the bucket.
+    pub decode_tok_s: Option<f64>,
+    /// AVG of `slot_tok_s` in the bucket.
+    pub slot_tok_s: Option<f64>,
+    /// AVG of `kv_used` in the bucket.
+    pub kv_used: Option<f64>,
+    /// AVG of `kv_capacity` in the bucket.
+    pub kv_capacity: Option<f64>,
+    /// AVG of `slot_ctx` in the bucket.
+    pub slot_ctx: Option<f64>,
+    /// AVG of `cache_pct` in the bucket.
+    pub cache_pct: Option<f64>,
+    /// AVG of `gpu_used` in the bucket.
+    pub gpu_used: Option<f64>,
+    /// AVG of `gpu_total` in the bucket.
+    pub gpu_total: Option<f64>,
+    /// AVG of `gpu_experts` in the bucket.
+    pub gpu_experts: Option<f64>,
+    /// AVG of `gpu_kv` in the bucket.
+    pub gpu_kv: Option<f64>,
+    /// AVG of `gpu_other` in the bucket.
+    pub gpu_other: Option<f64>,
+    /// AVG of `gpu_util` in the bucket.
+    pub gpu_util: Option<f64>,
+    /// AVG of `gpu_temp` in the bucket.
+    pub gpu_temp: Option<f64>,
+    /// AVG of `gpu_power` in the bucket.
+    pub gpu_power: Option<f64>,
+    /// AVG of `ram_used` in the bucket.
+    pub ram_used: Option<f64>,
+    /// AVG of `ram_total` in the bucket.
+    pub ram_total: Option<f64>,
+    /// AVG of `ram_experts` in the bucket.
+    pub ram_experts: Option<f64>,
+    /// AVG of `ram_page_cache` in the bucket.
+    pub ram_page_cache: Option<f64>,
+    /// AVG of `ram_other` in the bucket.
+    pub ram_other: Option<f64>,
+    /// AVG of `expert_hit_pct` in the bucket.
+    pub expert_hit_pct: Option<f64>,
+    /// AVG of `expert_slots` in the bucket.
+    pub expert_slots: Option<f64>,
+    /// AVG of `conv_bytes` in the bucket.
+    pub conv_bytes: Option<f64>,
+    /// AVG of `running` in the bucket.
+    pub running: Option<f64>,
+    /// AVG of `waiting` in the bucket.
+    pub waiting: Option<f64>,
+    /// AVG of `draft_acc_pct` in the bucket.
+    pub draft_acc_pct: Option<f64>,
+}
+
+/// The `/api/db` payload: database size on disk and row counts/spans.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DbInfo {
+    /// Size of the DB file plus its `-wal`/`-shm` siblings, in bytes.
+    pub file_bytes: u64,
+    /// Stored ticks.
+    pub ticks: i64,
+    /// Stored turns.
+    pub turns: i64,
+    /// Oldest tick/turn timestamp across both tables, if any.
+    pub oldest_ts: Option<f64>,
+    /// Newest tick/turn timestamp across both tables, if any.
+    pub newest_ts: Option<f64>,
+}
+
+/// What a prune would remove, plus an approximate reclaim estimate.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PruneEstimate {
+    /// The cutoff: rows older than this are removed.
+    pub before: f64,
+    /// Ticks older than the cutoff.
+    pub ticks: i64,
+    /// Turns older than the cutoff.
+    pub turns: i64,
+    /// Total stored rows.
+    pub total_rows: i64,
+    /// Current database size in bytes.
+    pub file_bytes: u64,
+    /// Approximate bytes the prune would reclaim (file size spread evenly
+    /// over all rows); never negative.
+    pub est_bytes_reclaimed: i64,
+}
+
+/// The result of a prune: rows deleted and the size change.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PruneResult {
+    /// Ticks deleted.
+    pub deleted_ticks: usize,
+    /// Turns deleted.
+    pub deleted_turns: usize,
+    /// Database size before the prune, in bytes.
+    pub bytes_before: u64,
+    /// Database size after the prune (post-VACUUM), in bytes.
+    pub bytes_after: u64,
+}
+
+/// Node-scoped SQLite store. One connection behind a mutex serves writes
+/// and reads (WAL mode keeps them concurrent, as in the Python era); the
+/// Node name is read from the `meta` table at open and stamped on every
+/// row.
+pub struct Store {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+    node: String,
+}
+
+impl Store {
+    /// Open (creating if needed) the DB at `path`. `node_name` seeds the
+    /// meta table only when the DB lacks a Node name; the stamped identity
+    /// is read from the DB on every later open.
+    pub fn open(path: &Path, node_name: &str) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < MIGRATION_VERSION {
+            if is_legacy(&conn)? {
+                rebuild_legacy(&mut conn, node_name)?;
+            } else {
+                conn.execute_batch(&fresh_schema())?;
+            }
+            stamp_node_name(&conn, node_name)?;
+            conn.execute_batch(&format!("PRAGMA user_version = {MIGRATION_VERSION}"))?;
+        }
+        let node = if let Some(name) = stored_node_name(&conn)? {
+            name
+        } else {
+            stamp_node_name(&conn, node_name)?;
+            node_name.to_owned()
+        };
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+            node,
+        })
+    }
+
+    /// The Node name this store's rows carry (stamped once, read from the DB).
+    pub fn node_name(&self) -> &str {
+        &self.node
+    }
+
+    /// Persist one Tick; re-recording the same `ts` replaces the row
+    /// (`ON CONFLICT(node, ts)`), as `INSERT OR REPLACE` did in Python.
+    pub fn record_tick(&self, tick: &Tick) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            &tick_upsert_sql(),
+            rusqlite::params_from_iter(tick_values(&self.node, tick)),
+        )?;
+        Ok(())
+    }
+
+    /// The newest Tick for this store's Node, if any.
+    pub fn latest_tick(&self) -> Result<Option<Tick>, StoreError> {
+        let conn = self.lock()?;
+        let cols = TICK_COLUMNS
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT ts, {cols} FROM ticks WHERE node = ? ORDER BY ts DESC LIMIT 1"
+        ))?;
+        let mut rows = stmt.query_map([self.node.as_str()], row_to_tick)?;
+        match rows.next() {
+            Some(tick) => Ok(Some(tick?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Persist turns; blank ids are dropped (the Python-era truthiness
+    /// filter) and an id already stored for this Node is replaced in place
+    /// (`ON CONFLICT(node, id)`).
+    pub fn upsert_turns(&self, turns: &[Turn]) -> Result<(), StoreError> {
+        let rows: Vec<&Turn> = turns.iter().filter(|t| !t.id.is_empty()).collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let sql = turn_upsert_sql();
+        for turn in rows {
+            conn.execute(
+                &sql,
+                rusqlite::params_from_iter(turn_values(&self.node, turn)),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The newest turns for this store's Node, newest `started_at` first,
+    /// capped at `limit` (the Python-era default is 100).
+    pub fn turns(&self, limit: i64) -> Result<Vec<Turn>, StoreError> {
+        let conn = self.lock()?;
+        let cols = TURN_COLUMNS
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {cols} FROM turns WHERE node = ? ORDER BY started_at DESC LIMIT ?"
+        ))?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.node.as_str(), limit], row_to_turn)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Bucketed tick history: newest `window_s` seconds (None/0 =
+    /// everything), averaged into at most `max_points` buckets of at least
+    /// one second, values rounded to 3 decimals — the Python-era
+    /// `/api/history` payload shape.
+    pub fn history(&self, window_s: Option<f64>, max_points: u32) -> Result<History, StoreError> {
+        let now = now_secs();
+        let conn = self.lock()?;
+        let (lo, n): (Option<f64>, i64) = conn.query_row(
+            "SELECT MIN(ts), COUNT(*) FROM ticks WHERE node = ?",
+            [self.node.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if n == 0 {
+            return Ok(History {
+                window_s,
+                bucket_s: 1.0,
+                points: Vec::new(),
+            });
+        }
+        let span = match window_s {
+            Some(w) if w > 0.0 => w,
+            _ => (now - lo.unwrap_or(now)).max(1.0),
+        };
+        let since = now - span;
+        let bucket = (span / f64::from(max_points.max(1))).max(1.0);
+        let mut stmt = conn.prepare(&history_sql())?;
+        let points = stmt
+            .query_map(
+                rusqlite::params![bucket, bucket, self.node.as_str(), since],
+                row_to_point,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(History {
+            window_s: Some(span),
+            bucket_s: bucket,
+            points,
+        })
+    }
+
+    /// The `/api/db` payload: on-disk size (including the WAL siblings)
+    /// and row counts with oldest/newest spans.
+    pub fn db_info(&self) -> Result<DbInfo, StoreError> {
+        let conn = self.lock()?;
+        let size = db_bytes(&self.path);
+        let (tn, tlo, thi): (i64, Option<f64>, Option<f64>) = conn.query_row(
+            "SELECT COUNT(*), MIN(ts), MAX(ts) FROM ticks WHERE node = ?",
+            [self.node.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (un, ulo, uhi): (i64, Option<f64>, Option<f64>) = conn.query_row(
+            "SELECT COUNT(*), MIN(started_at), MAX(started_at) FROM turns WHERE node = ?",
+            [self.node.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(DbInfo {
+            file_bytes: size,
+            ticks: tn,
+            turns: un,
+            oldest_ts: [tlo, ulo].into_iter().flatten().reduce(f64::min),
+            newest_ts: [thi, uhi].into_iter().flatten().reduce(f64::max),
+        })
+    }
+
+    /// Rows older than `before` plus an approximate reclaim estimate: the
+    /// current file size spread evenly over all rows — good enough to
+    /// decide whether to prune, and clearly an estimate.
+    pub fn prune_estimate(&self, before: f64) -> Result<PruneEstimate, StoreError> {
+        let conn = self.lock()?;
+        let ticks_n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ticks WHERE node = ? AND ts < ?",
+            rusqlite::params![self.node.as_str(), before],
+            |r| r.get(0),
+        )?;
+        let turns_n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM turns WHERE node = ? AND started_at < ?",
+            rusqlite::params![self.node.as_str(), before],
+            |r| r.get(0),
+        )?;
+        let total: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM ticks WHERE node = ?) \
+             + (SELECT COUNT(*) FROM turns WHERE node = ?)",
+            rusqlite::params![self.node.as_str(), self.node.as_str()],
+            |r| r.get(0),
+        )?;
+        let size = db_bytes(&self.path);
+        let est = if total > 0 {
+            // i128 keeps Python's exact int(size * (ticks + turns) / total);
+            // the try_from only fails in the unreachable >i64-estimate range.
+            let scaled = i128::from(size) * i128::from(ticks_n + turns_n);
+            i64::try_from(scaled / i128::from(total)).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(PruneEstimate {
+            before,
+            ticks: ticks_n,
+            turns: turns_n,
+            total_rows: total,
+            file_bytes: size,
+            est_bytes_reclaimed: est.max(0),
+        })
+    }
+
+    /// Delete everything older than `before` and VACUUM to reclaim the
+    /// space — the Python-era prune.
+    pub fn prune(&self, before: f64) -> Result<PruneResult, StoreError> {
+        let bytes_before = db_bytes(&self.path);
+        let conn = self.lock()?;
+        let deleted_ticks = conn.execute(
+            "DELETE FROM ticks WHERE node = ? AND ts < ?",
+            rusqlite::params![self.node.as_str(), before],
+        )?;
+        let deleted_turns = conn.execute(
+            "DELETE FROM turns WHERE node = ? AND started_at < ?",
+            rusqlite::params![self.node.as_str(), before],
+        )?;
+        conn.execute_batch("VACUUM")?;
+        Ok(PruneResult {
+            deleted_ticks,
+            deleted_turns,
+            bytes_before,
+            bytes_after: db_bytes(&self.path),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.conn.lock().map_err(|_| StoreError::Poisoned)
+    }
+}
+
+/// The full fresh-DB schema: both tables, the Python-era index, and meta.
+fn fresh_schema() -> String {
+    format!(
+        "{}{}{}{}",
+        ticks_ddl("ticks"),
+        turns_ddl("turns"),
+        INDEX_SQL,
+        META_SQL
+    )
+}
+
+fn ticks_ddl(table: &str) -> String {
+    let mut sql =
+        format!("CREATE TABLE IF NOT EXISTS {table} (\n    node TEXT NOT NULL,\n    ts REAL,\n");
+    sql.push_str(&column_defs(&TICK_COLUMNS));
+    sql.push_str("    PRIMARY KEY (node, ts)\n);");
+    sql
+}
+
+fn turns_ddl(table: &str) -> String {
+    let mut sql = format!("CREATE TABLE IF NOT EXISTS {table} (\n    node TEXT NOT NULL,\n");
+    sql.push_str(&column_defs(&TURN_COLUMNS));
+    sql.push_str("    PRIMARY KEY (node, id)\n);");
+    sql
+}
+
+fn column_defs(cols: &[(&str, &str)]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (c, t) in cols {
+        let _ = writeln!(out, "    {c} {t},");
+    }
+    out
+}
+
+/// The ticks upsert: `ON CONFLICT(node, ts)` replaces the row in place —
+/// the Python-era `INSERT OR REPLACE` semantics, expressed per ADR-0002.
+fn tick_upsert_sql() -> String {
+    let mut cols = vec!["node", "ts"];
+    cols.extend(TICK_COLUMNS.iter().map(|(c, _)| *c));
+    let placeholders = "?,".repeat(cols.len()).trim_end_matches(',').to_owned();
+    let updates = TICK_COLUMNS
+        .iter()
+        .map(|(c, _)| format!("{c} = excluded.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "INSERT INTO ticks ({}) VALUES ({}) ON CONFLICT(node, ts) DO UPDATE SET {}",
+        cols.join(", "),
+        placeholders,
+        updates
+    )
+}
+
+/// Bind values for the ticks upsert, in column order.
+fn tick_values<'a>(node: &'a dyn rusqlite::ToSql, tick: &'a Tick) -> Vec<&'a dyn rusqlite::ToSql> {
+    vec![
+        node,
+        &tick.ts,
+        &tick.prefill_tok_s,
+        &tick.decode_tok_s,
+        &tick.slot_tok_s,
+        &tick.kv_used,
+        &tick.kv_capacity,
+        &tick.kv_peak,
+        &tick.max_context,
+        &tick.slot_ctx,
+        &tick.slot_reused,
+        &tick.cache_pct,
+        &tick.gpu_used,
+        &tick.gpu_total,
+        &tick.gpu_peak,
+        &tick.gpu_experts,
+        &tick.gpu_kv,
+        &tick.gpu_other,
+        &tick.gpu_util,
+        &tick.gpu_temp,
+        &tick.gpu_power,
+        &tick.ram_used,
+        &tick.ram_total,
+        &tick.ram_experts,
+        &tick.ram_page_cache,
+        &tick.ram_other,
+        &tick.look_vram,
+        &tick.look_ram,
+        &tick.look_ssd,
+        &tick.look_peer,
+        &tick.expert_hit_pct,
+        &tick.expert_slots,
+        &tick.preemptions_total,
+        &tick.preempted_now,
+        &tick.kv_refused_admit,
+        &tick.kv_refused_grow,
+        &tick.queue_refused_full,
+        &tick.queue_refused_timeout,
+        &tick.running,
+        &tick.waiting,
+        &tick.slots,
+        &tick.conv_parked,
+        &tick.conv_bytes,
+        &tick.conv_restores,
+        &tick.conv_evictions,
+        &tick.draft_total,
+        &tick.draft_accepted,
+        &tick.draft_acc_pct,
+        &tick.prompt_tokens_total,
+        &tick.generation_tokens_total,
+        &tick.model_state,
+        &tick.uptime_s,
+        &tick.requests_total,
+        &tick.in_flight,
+    ]
+}
+
+/// Map a `SELECT ts, <TICK_COLUMNS>` row to a `Tick`; INTEGER-affinity
+/// columns coerce to `f64` as rusqlite does natively.
+fn row_to_tick(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tick> {
+    Ok(Tick {
+        ts: row.get(0)?,
+        prefill_tok_s: row.get(1)?,
+        decode_tok_s: row.get(2)?,
+        slot_tok_s: row.get(3)?,
+        kv_used: row.get(4)?,
+        kv_capacity: row.get(5)?,
+        kv_peak: row.get(6)?,
+        max_context: row.get(7)?,
+        slot_ctx: row.get(8)?,
+        slot_reused: row.get(9)?,
+        cache_pct: row.get(10)?,
+        gpu_used: row.get(11)?,
+        gpu_total: row.get(12)?,
+        gpu_peak: row.get(13)?,
+        gpu_experts: row.get(14)?,
+        gpu_kv: row.get(15)?,
+        gpu_other: row.get(16)?,
+        gpu_util: row.get(17)?,
+        gpu_temp: row.get(18)?,
+        gpu_power: row.get(19)?,
+        ram_used: row.get(20)?,
+        ram_total: row.get(21)?,
+        ram_experts: row.get(22)?,
+        ram_page_cache: row.get(23)?,
+        ram_other: row.get(24)?,
+        look_vram: row.get(25)?,
+        look_ram: row.get(26)?,
+        look_ssd: row.get(27)?,
+        look_peer: row.get(28)?,
+        expert_hit_pct: row.get(29)?,
+        expert_slots: row.get(30)?,
+        preemptions_total: row.get(31)?,
+        preempted_now: row.get(32)?,
+        kv_refused_admit: row.get(33)?,
+        kv_refused_grow: row.get(34)?,
+        queue_refused_full: row.get(35)?,
+        queue_refused_timeout: row.get(36)?,
+        running: row.get(37)?,
+        waiting: row.get(38)?,
+        slots: row.get(39)?,
+        conv_parked: row.get(40)?,
+        conv_bytes: row.get(41)?,
+        conv_restores: row.get(42)?,
+        conv_evictions: row.get(43)?,
+        draft_total: row.get(44)?,
+        draft_accepted: row.get(45)?,
+        draft_acc_pct: row.get(46)?,
+        prompt_tokens_total: row.get(47)?,
+        generation_tokens_total: row.get(48)?,
+        model_state: row.get(49)?,
+        uptime_s: row.get(50)?,
+        requests_total: row.get(51)?,
+        in_flight: row.get(52)?,
+    })
+}
+
+/// The turns upsert: `ON CONFLICT(node, id)` replaces the row in place —
+/// the Python-era `INSERT OR REPLACE` semantics, expressed per ADR-0002.
+fn turn_upsert_sql() -> String {
+    let mut cols = vec!["node"];
+    cols.extend(TURN_COLUMNS.iter().map(|(c, _)| *c));
+    let placeholders = "?,".repeat(cols.len()).trim_end_matches(',').to_owned();
+    let updates = TURN_COLUMNS
+        .iter()
+        .map(|(c, _)| format!("{c} = excluded.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "INSERT INTO turns ({}) VALUES ({}) ON CONFLICT(node, id) DO UPDATE SET {}",
+        cols.join(", "),
+        placeholders,
+        updates
+    )
+}
+
+/// Bind values for the turns upsert, in column order.
+fn turn_values<'a>(node: &'a dyn rusqlite::ToSql, turn: &'a Turn) -> Vec<&'a dyn rusqlite::ToSql> {
+    vec![
+        node,
+        &turn.id,
+        &turn.started_at,
+        &turn.finished_at,
+        &turn.state,
+        &turn.http_status,
+        &turn.path,
+        &turn.stream,
+        &turn.error,
+        &turn.prompt_tokens,
+        &turn.cached_tokens,
+        &turn.completion_tokens,
+        &turn.reasoning_tokens,
+        &turn.prompt_n,
+        &turn.cache_n,
+        &turn.prompt_ms,
+        &turn.prompt_per_second,
+        &turn.predicted_n,
+        &turn.predicted_ms,
+        &turn.predicted_per_second,
+        &turn.wallclock_s,
+        &turn.first_token_s,
+        &turn.draft_n,
+        &turn.draft_n_accepted,
+    ]
+}
+
+/// Map a `SELECT <TURN_COLUMNS>` row to a `Turn`.
+fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
+    Ok(Turn {
+        id: row.get(0)?,
+        started_at: row.get(1)?,
+        finished_at: row.get(2)?,
+        state: row.get(3)?,
+        http_status: row.get(4)?,
+        path: row.get(5)?,
+        stream: row.get(6)?,
+        error: row.get(7)?,
+        prompt_tokens: row.get(8)?,
+        cached_tokens: row.get(9)?,
+        completion_tokens: row.get(10)?,
+        reasoning_tokens: row.get(11)?,
+        prompt_n: row.get(12)?,
+        cache_n: row.get(13)?,
+        prompt_ms: row.get(14)?,
+        prompt_per_second: row.get(15)?,
+        predicted_n: row.get(16)?,
+        predicted_ms: row.get(17)?,
+        predicted_per_second: row.get(18)?,
+        wallclock_s: row.get(19)?,
+        first_token_s: row.get(20)?,
+        draft_n: row.get(21)?,
+        draft_n_accepted: row.get(22)?,
+    })
+}
+
+/// The bucketed history query, Python-era shape plus the Node filter.
+fn history_sql() -> String {
+    let aggs = HISTORY_COLUMNS
+        .iter()
+        .map(|c| format!("AVG({c}) AS {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT CAST(ts / ? AS INTEGER) * ? AS t, {aggs} \
+         FROM ticks WHERE node = ? AND ts >= ? GROUP BY t ORDER BY t"
+    )
+}
+
+/// One AVG column of a history bucket, rounded to 3 decimals.
+fn avg3(row: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<f64>> {
+    row.get::<_, Option<f64>>(i).map(|v| v.map(round3))
+}
+
+/// Map a history row to a `HistoryPoint`.
+fn row_to_point(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryPoint> {
+    Ok(HistoryPoint {
+        t: row.get(0)?,
+        prefill_tok_s: avg3(row, 1)?,
+        decode_tok_s: avg3(row, 2)?,
+        slot_tok_s: avg3(row, 3)?,
+        kv_used: avg3(row, 4)?,
+        kv_capacity: avg3(row, 5)?,
+        slot_ctx: avg3(row, 6)?,
+        cache_pct: avg3(row, 7)?,
+        gpu_used: avg3(row, 8)?,
+        gpu_total: avg3(row, 9)?,
+        gpu_experts: avg3(row, 10)?,
+        gpu_kv: avg3(row, 11)?,
+        gpu_other: avg3(row, 12)?,
+        gpu_util: avg3(row, 13)?,
+        gpu_temp: avg3(row, 14)?,
+        gpu_power: avg3(row, 15)?,
+        ram_used: avg3(row, 16)?,
+        ram_total: avg3(row, 17)?,
+        ram_experts: avg3(row, 18)?,
+        ram_page_cache: avg3(row, 19)?,
+        ram_other: avg3(row, 20)?,
+        expert_hit_pct: avg3(row, 21)?,
+        expert_slots: avg3(row, 22)?,
+        conv_bytes: avg3(row, 23)?,
+        running: avg3(row, 24)?,
+        waiting: avg3(row, 25)?,
+        draft_acc_pct: avg3(row, 26)?,
+    })
+}
+
+/// Unix seconds from the system clock.
+pub(crate) fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or_default(|d| d.as_secs_f64())
+}
+
+/// Round to 3 decimals like Python's `round(v, 3)`.
+///
+/// Formatting rounds the exact double value; scaling by 1000 first
+/// double-rounds (measured: 15.1664999999999992 × 1000 lands exactly on
+/// the tie and rounds up to 15.167 instead of 15.166).
+pub(crate) fn round3(v: f64) -> f64 {
+    format!("{v:.3}").parse().unwrap_or(v)
+}
+
+/// Size of the DB file plus its WAL/SHM siblings: in WAL mode most data
+/// lives in `-wal` until a checkpoint, so reporting only the main file
+/// would understate the database the user is pruning.
+fn db_bytes(path: &Path) -> u64 {
+    ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| {
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(suffix);
+            std::fs::metadata(&candidate).map_or(0, |m| m.len())
+        })
+        .sum()
+}
+
+fn stamp_node_name(conn: &Connection, node_name: &str) -> Result<(), StoreError> {
+    conn.execute(
+        &format!("INSERT OR IGNORE INTO meta (key, value) VALUES ('{NODE_KEY}', ?)"),
+        [node_name],
+    )?;
+    Ok(())
+}
+
+fn stored_node_name(conn: &Connection) -> Result<Option<String>, StoreError> {
+    match conn.query_row(
+        &format!("SELECT value FROM meta WHERE key = '{NODE_KEY}'"),
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// True when the DB carries Python-era tables: a `ticks` table without the
+/// reserved `node` column.
+fn is_legacy(conn: &Connection) -> Result<bool, StoreError> {
+    let has_ticks: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='ticks'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_ticks {
+        return Ok(false);
+    }
+    let has_node: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('ticks') WHERE name='node'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(!has_node)
+}
+
+/// One-time data-preserving rebuild of legacy Python-era tables: rename
+/// aside, recreate with the `node` column and composite PKs (the fresh
+/// schema), copy every row under the flag's Node name, drop the originals.
+/// Atomic: a failure mid-way rolls the whole migration back.
+fn rebuild_legacy(conn: &mut Connection, node_name: &str) -> Result<(), StoreError> {
+    let txn = conn.transaction()?;
+    txn.execute_batch(
+        "ALTER TABLE ticks RENAME TO ticks_legacy;
+         ALTER TABLE turns RENAME TO turns_legacy;
+         DROP INDEX IF EXISTS idx_turns_started;",
+    )?;
+    txn.execute_batch(&fresh_schema())?;
+    txn.execute(
+        &legacy_copy_sql("ticks", &["ts"], &TICK_COLUMNS),
+        [node_name],
+    )?;
+    txn.execute(&legacy_copy_sql("turns", &[], &TURN_COLUMNS), [node_name])?;
+    txn.execute_batch("DROP TABLE ticks_legacy; DROP TABLE turns_legacy;")?;
+    txn.commit()?;
+    Ok(())
+}
+
+/// `INSERT INTO <table> (node, <extra>, <cols>) SELECT ?, ... FROM
+/// <table>_legacy`, built from the shared column lists.
+fn legacy_copy_sql(table: &str, extra: &[&str], cols: &[(&str, &str)]) -> String {
+    let names = extra
+        .iter()
+        .map(|c| (*c).to_string())
+        .chain(cols.iter().map(|(c, _)| (*c).to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {table} (node, {names}) SELECT ?, {names} FROM {table}_legacy")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn baseline_schema() -> serde_json::Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/parity/baseline/db/schema.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).expect("baseline schema.json"))
+            .expect("baseline schema parses")
+    }
+
+    type ColInfo = (String, String, i64, Option<String>, i64);
+
+    fn table_info(conn: &rusqlite::Connection, table: &str) -> Vec<ColInfo> {
+        conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .expect("table_info pragma")
+            .query_map([], |row| {
+                Ok((
+                    row.get("name")?,
+                    row.get("type")?,
+                    row.get("notnull")?,
+                    row.get("dflt_value")?,
+                    row.get("pk")?,
+                ))
+            })
+            .expect("table_info query")
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn fresh_store_schema_is_python_plus_reservations() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+        let _store = Store::open(&path, "test-node").expect("open fresh store");
+        let base = baseline_schema();
+        let conn = rusqlite::Connection::open(&path).expect("reopen");
+
+        for table in ["ticks", "turns"] {
+            let cand = table_info(&conn, table);
+            let base_cols = base["tables"][table]["columns"]
+                .as_array()
+                .expect("baseline columns");
+            // Shared columns: type, notnull and default match the baseline exactly.
+            for bc in base_cols {
+                let name = bc[0].as_str().expect("baseline col name");
+                let row = cand
+                    .iter()
+                    .find(|c| c.0 == name)
+                    .unwrap_or_else(|| panic!("{table}.{name} missing in candidate"));
+                assert_eq!(
+                    row.1,
+                    bc[1].as_str().expect("baseline type"),
+                    "{table}.{name} type"
+                );
+                assert_eq!(
+                    row.2,
+                    bc[2].as_i64().expect("baseline notnull"),
+                    "{table}.{name} notnull"
+                );
+                assert_eq!(
+                    row.3,
+                    bc[3].as_str().map(str::to_owned),
+                    "{table}.{name} default"
+                );
+            }
+            // Reserved addition: `node` only — TEXT NOT NULL.
+            let extra: Vec<&str> = cand
+                .iter()
+                .map(|c| c.0.as_str())
+                .filter(|n| !base_cols.iter().any(|bc| bc[0].as_str() == Some(n)))
+                .collect();
+            assert_eq!(extra, ["node"], "{table}: undeclared new columns");
+            let node = cand.iter().find(|c| c.0 == "node").expect("node column");
+            assert_eq!((node.1.as_str(), node.2), ("TEXT", 1), "node column shape");
+            // Composite PKs: the baseline PK columns plus `node`, node first.
+            let base_pk: Vec<&str> = base_cols
+                .iter()
+                .filter(|bc| bc[4].as_i64().unwrap_or(0) > 0)
+                .map(|bc| bc[0].as_str().expect("baseline pk name"))
+                .collect();
+            let cand_pk: Vec<&str> = cand
+                .iter()
+                .filter(|c| c.4 > 0)
+                .map(|c| c.0.as_str())
+                .collect();
+            let mut expect_pk = vec!["node"];
+            expect_pk.extend(base_pk);
+            assert_eq!(cand_pk, expect_pk, "{table} pk order");
+        }
+
+        // Indexes: same set, same stored SQL text.
+        let cand_idx: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT name, sql FROM sqlite_master \
+                 WHERE type='index' AND sql IS NOT NULL ORDER BY name",
+            )
+            .expect("index stmt")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("index query")
+            .map(Result::unwrap)
+            .collect();
+        let base_idx = base["indexes"].as_object().expect("baseline indexes");
+        assert_eq!(cand_idx.len(), base_idx.len(), "index count");
+        for (name, sql) in &cand_idx {
+            let want = base_idx
+                .get(name.as_str())
+                .unwrap_or_else(|| panic!("undeclared new index {name}"))
+                .as_str()
+                .expect("index sql");
+            assert_eq!(sql, want, "index {name} sql");
+        }
+
+        // Reserved meta table + migration state owned by the core.
+        let has_meta: bool = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .expect("meta count")
+            > 0;
+        assert!(has_meta, "meta table is reserved");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn latest_tick_roundtrips_and_upserts_on_conflict() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
+        assert!(store.latest_tick().expect("empty latest").is_none());
+
+        let older = Tick {
+            ts: 100.0,
+            prefill_tok_s: Some(1.5),
+            ..Tick::default()
+        };
+        let newer = Tick {
+            ts: 200.0,
+            decode_tok_s: Some(2.5),
+            kv_used: Some(0.0),
+            model_state: Some("idle".to_owned()),
+            ..Tick::default()
+        };
+        store.record_tick(&older).expect("record older");
+        store.record_tick(&newer).expect("record newer");
+        assert_eq!(store.latest_tick().expect("latest").expect("some"), newer);
+
+        // INTEGER affinity normalizes bound floats exactly as the Python era did.
+        {
+            let conn = store.lock().expect("lock");
+            let typeof_kv: String = conn
+                .query_row(
+                    "SELECT typeof(kv_used) FROM ticks WHERE ts = 200.0",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("typeof");
+            assert_eq!(typeof_kv, "integer", "INTEGER affinity on 0.0");
+        }
+
+        // Re-recording the same ts upserts in place — one row per ts, the
+        // Python-era INSERT OR REPLACE semantics.
+        let replaced = Tick {
+            ts: 200.0,
+            kv_capacity: Some(262144.0),
+            ..Tick::default()
+        };
+        store.record_tick(&replaced).expect("upsert same ts");
+        assert_eq!(
+            store.latest_tick().expect("latest").expect("some"),
+            replaced
+        );
+        let conn = store.lock().expect("lock");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn turns_upsert_filters_blank_ids_and_read_back_newest_first() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
+        assert!(store.turns(10).expect("turns").is_empty());
+
+        let first = Turn {
+            id: "req-1".to_owned(),
+            started_at: Some(100.0),
+            state: Some("done".to_owned()),
+            ..Turn::default()
+        };
+        let second = Turn {
+            id: "req-2".to_owned(),
+            started_at: Some(200.0),
+            http_status: Some(200),
+            predicted_n: Some(12),
+            ..Turn::default()
+        };
+        let blank = Turn {
+            id: String::new(),
+            started_at: Some(300.0),
+            ..Turn::default()
+        };
+        store.upsert_turns(&[first.clone(), blank]).expect("upsert");
+        // Blank ids are filtered (Python-era truthiness): one row, `first`.
+        assert_eq!(store.turns(10).expect("turns"), vec![first.clone()]);
+
+        // Re-upserting the same id replaces the row (ON CONFLICT(node, id)).
+        let mut first = first;
+        first.state = Some("done-again".to_owned());
+        store
+            .upsert_turns(&[first.clone(), second.clone()])
+            .expect("upsert again");
+        let got = store.turns(10).expect("turns");
+        assert_eq!(got, vec![second, first]);
+        assert_eq!(got[1].state.as_deref(), Some("done-again"));
+
+        // The limit caps the read.
+        assert_eq!(store.turns(1).expect("limited").len(), 1);
+    }
+
+    #[test]
+    fn history_buckets_averages_and_rounds_to_three_dp() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
+
+        // Empty store: the Python-era empty payload shape.
+        let empty = store.history(None, 600).expect("history");
+        assert_eq!(
+            empty,
+            History {
+                window_s: None,
+                bucket_s: 1.0,
+                points: vec![]
+            }
+        );
+
+        let base = now_secs().floor();
+        // Two ticks share the floor(base-3) bucket (AVG rounds to 15.166),
+        // one lands alone in the floor(base-2) bucket.
+        for (ts, prefill) in [(base - 3.0, 10.0), (base - 2.5, 20.333), (base - 2.0, 30.0)] {
+            store
+                .record_tick(&Tick {
+                    ts,
+                    prefill_tok_s: Some(prefill),
+                    ..Tick::default()
+                })
+                .expect("record tick");
+        }
+
+        let hist = store.history(Some(10.0), 600).expect("history");
+        assert_eq!(hist.window_s, Some(10.0));
+        assert_eq!(hist.bucket_s, 1.0);
+        assert_eq!(hist.points.len(), 2);
+        assert_eq!(hist.points[0].t, base - 3.0);
+        assert_eq!(hist.points[0].prefill_tok_s, Some(15.166));
+        assert_eq!(hist.points[1].t, base - 2.0);
+        assert_eq!(hist.points[1].prefill_tok_s, Some(30.0));
+        // Columns without samples in a bucket stay None.
+        assert_eq!(hist.points[0].decode_tok_s, None);
+    }
+
+    #[test]
+    fn db_info_reports_size_and_spans_and_prune_reclaims() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+        let store = Store::open(&path, "test-node").expect("open");
+
+        // Empty: counts zero, spans None, size covers the created file.
+        let info = store.db_info().expect("db_info");
+        assert_eq!(info.ticks, 0);
+        assert_eq!(info.turns, 0);
+        assert_eq!(info.oldest_ts, None);
+        assert_eq!(info.newest_ts, None);
+        assert!(info.file_bytes > 0);
+
+        let base = now_secs().floor();
+        for ts in [base - 100.0, base - 50.0, base - 10.0] {
+            store
+                .record_tick(&Tick {
+                    ts,
+                    ..Tick::default()
+                })
+                .expect("tick");
+        }
+        store
+            .upsert_turns(&[Turn {
+                id: "old".to_owned(),
+                started_at: Some(base - 100.0),
+                ..Turn::default()
+            }])
+            .expect("turns");
+
+        let info = store.db_info().expect("db_info");
+        assert_eq!(info.ticks, 3);
+        assert_eq!(info.turns, 1);
+        assert_eq!(info.oldest_ts, Some(base - 100.0));
+        assert_eq!(info.newest_ts, Some(base - 10.0));
+
+        // Estimate: 2 of 4 rows are older than the cutoff; the estimate
+        // spreads the file size evenly (int(size * 2 / 4)).
+        let est = store.prune_estimate(base - 60.0).expect("estimate");
+        assert_eq!(est.ticks, 1);
+        assert_eq!(est.turns, 1);
+        assert_eq!(est.total_rows, 4);
+        assert_eq!(
+            est.est_bytes_reclaimed,
+            (est.file_bytes as f64 / 2.0) as i64
+        );
+
+        // Prune removes exactly the old rows.
+        let res = store.prune(base - 60.0).expect("prune");
+        assert_eq!(res.deleted_ticks, 1);
+        assert_eq!(res.deleted_turns, 1);
+        let info = store.db_info().expect("db_info after");
+        assert_eq!(info.ticks, 2);
+        assert_eq!(info.turns, 0);
+        assert_eq!(info.oldest_ts, Some(base - 50.0));
+    }
+
+    #[test]
+    fn legacy_db_rebuilds_rows_preserved_and_node_stamped_once() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+
+        // A Python-era DB: full column sets, no `node`, no meta, user_version 0.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("legacy conn");
+            let tick_cols = TICK_COLUMNS
+                .iter()
+                .map(|(c, t)| format!("{c} {t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let turn_cols = TURN_COLUMNS[1..]
+                .iter()
+                .map(|(c, t)| format!("{c} {t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_batch(&format!(
+                "CREATE TABLE ticks (ts REAL PRIMARY KEY, {tick_cols});
+                 CREATE TABLE turns (id TEXT PRIMARY KEY, {turn_cols});
+                 CREATE INDEX idx_turns_started ON turns (started_at);
+                 INSERT INTO ticks (ts, prefill_tok_s, model_state) VALUES
+                     (100.0, 12.5, 'idle'), (200.0, NULL, NULL);
+                 INSERT INTO turns (id, started_at, state) VALUES ('req-1', 150.0, 'done');"
+            ))
+            .expect("legacy schema");
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("version");
+            assert_eq!(version, 0);
+        }
+
+        let store = Store::open(&path, "legacy-node").expect("migrate");
+        assert_eq!(store.node_name(), "legacy-node");
+
+        // Every legacy row survived, stamped with the Node name.
+        let conn = rusqlite::Connection::open(&path).expect("reopen");
+        let rows: Vec<(String, f64, Option<f64>)> = conn
+            .prepare("SELECT node, ts, prefill_tok_s FROM ticks ORDER BY ts")
+            .expect("select")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("legacy-node".to_owned(), 100.0, Some(12.5)),
+                ("legacy-node".to_owned(), 200.0, None)
+            ]
+        );
+        let idx_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='idx_turns_started'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("index sql");
+        assert_eq!(
+            idx_sql,
+            "CREATE INDEX idx_turns_started ON turns (started_at)"
+        );
+
+        // The store reads its rows through the Node filter.
+        let turns = store.turns(10).expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, "req-1");
+        assert_eq!(
+            store.latest_tick().expect("latest").expect("some").ts,
+            200.0
+        );
+
+        // Migration state: version 1, and a second open with a different
+        // flag name keeps the stamped Node (the flag seeds only DBs lacking
+        // one).
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version after");
+        assert_eq!(version, 1);
+        drop(store);
+        let again = Store::open(&path, "other-node").expect("other reopen");
+        assert_eq!(again.node_name(), "legacy-node");
+        assert!(again.latest_tick().expect("latest").is_some());
+    }
+}
