@@ -119,13 +119,6 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
-    "rust-magic-linter": {
-      "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
-      "computedHash": "7f3c8dfc79e9ebe78f98e6f599e499c38382b9f57f1955f6c2e94251d1918d5b",
-      "skillPath": "skills/rust-magic-linter/SKILL.md",
-      "source": "nishaq503/agents-skills",
-      "sourceType": "github"
-    },
     "rust-skills": {
       "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
       "computedHash": "eb4cf75480d31d48bd1ff4f4ac7d9eabe19b50e294d3166fc558b9d8adf526c4",
