@@ -14,7 +14,7 @@ Single-context layout: GLOSSARY.md and docs/adr/ at the repo root. See `docs/age
 
 ### Git workflow
 
-Clean linear history across all branches: features build on `integration/<issue>` branches cut from `main`; tickets branch off those, then rebase + squash-merge back. See `docs/agents/git-workflow.md`.
+Clean linear history across all branches: features build on `integration/<issue>` branches cut from `main`; tickets branch off those, then rebase + squash-merge back. Always run `prek run --all-files` before every commit. See `docs/agents/git-workflow.md`.
 
 ## Definition of Done
 

@@ -26,3 +26,4 @@ Result: the integration branch's history is one linear commit per ticket.
 - Never create a merge commit: ticket branches are always rebase + squash-merged, never plain-merged.
 - Never merge onto a stale head: always rebase onto the target branch's _current_ head first.
 - `pull.rebase = true` is set in this repo so `git pull` never creates a merge commit.
+- Always run `prek run --all-files` before a commit, including squash-merge commits (gates itemized under Definition of Done in `AGENTS.md`).
