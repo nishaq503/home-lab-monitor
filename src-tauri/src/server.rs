@@ -303,7 +303,12 @@ fn content_type(path: &str) -> &'static str {
 /// Static file: content type by suffix, `Cache-Control: no-store` (dashboard
 /// must never serve stale bytes after update).
 fn file_response(bytes: &'static [u8], ctype: &'static str) -> ResponseBox {
-    let resp = Response::from_data(bytes.to_vec()).boxed();
+    // tiny_http switches to chunked transfer encoding at 32 KiB by default;
+    // assets are known-size, so never chunk — the verbatim-bytes contract
+    // (and the raw-wire parity test) needs Content-Length at any size.
+    let resp = Response::from_data(bytes.to_vec())
+        .with_chunked_threshold(usize::MAX)
+        .boxed();
     let resp = header(resp, "Content-Type", ctype);
     header(resp, "Cache-Control", "no-store")
 }

@@ -365,9 +365,11 @@ function breaches(c) {
 	const qRef = lastOf(sum2(c.rate("queue_refused_full"), c.rate("queue_refused_timeout")));
 	if (qRef > 0) out.push({ group: "queue", text: `queue refusals +${qRef} last bucket`, level: "warn" });
 	if (kvPct != null && kvPct >= THRESH.kv[1]) out.push({ group: "cache", text: `KV fill ${Math.round(kvPct)}% ≥ ${THRESH.kv[1]}%`, level: "bad" });
-	if (t.cache_pct != null && t.cache_pct <= THRESH.cache[1]) out.push({ group: "cache", text: `prefix cache ${pct(t.cache_pct, 0)} ≤ ${THRESH.cache[1]}%`, level: "warn" });
+	if (t.cache_pct != null && t.cache_pct <= THRESH.cache[1])
+		out.push({ group: "cache", text: `prefix cache ${pct(t.cache_pct, 0)} ≤ ${THRESH.cache[1]}%`, level: "warn" });
 	if (vramPct != null && vramPct >= THRESH.vram[1]) out.push({ group: "memory", text: `VRAM ${Math.round(vramPct)}% ≥ ${THRESH.vram[1]}%`, level: "bad" });
-	if (t.gpu_temp != null && t.gpu_temp >= THRESH.temp[1]) out.push({ group: "hardware", text: `GPU ${Math.round(t.gpu_temp)} °C ≥ ${THRESH.temp[1]} °C`, level: "bad" });
+	if (t.gpu_temp != null && t.gpu_temp >= THRESH.temp[1])
+		out.push({ group: "hardware", text: `GPU ${Math.round(t.gpu_temp)} °C ≥ ${THRESH.temp[1]} °C`, level: "bad" });
 	const errs = c.turns.slice(0, 20).filter((x) => x.error || x.http_status >= 400).length;
 	if (errs) out.push({ group: "turns", text: `${errs} errors in last 20 turns`, level: "warn" });
 	return out;
@@ -402,8 +404,18 @@ function tilesFor(key, c) {
 			];
 		case "throughput":
 			return [
-				{ label: "prefill tok/s", value: t.prefill_tok_s != null ? Math.round(t.prefill_tok_s).toLocaleString() : "–", spark: c.col("prefill_tok_s").slice(-120), color: PAL.c1 },
-				{ label: "decode tok/s", value: t.decode_tok_s != null ? Math.round(t.decode_tok_s).toLocaleString() : "–", spark: c.col("decode_tok_s").slice(-120), color: PAL.c2 },
+				{
+					label: "prefill tok/s",
+					value: t.prefill_tok_s != null ? Math.round(t.prefill_tok_s).toLocaleString() : "–",
+					spark: c.col("prefill_tok_s").slice(-120),
+					color: PAL.c1,
+				},
+				{
+					label: "decode tok/s",
+					value: t.decode_tok_s != null ? Math.round(t.decode_tok_s).toLocaleString() : "–",
+					spark: c.col("decode_tok_s").slice(-120),
+					color: PAL.c2,
+				},
 				{ label: "draft accepted", value: pct(t.draft_acc_pct) },
 				{ label: "decode tok / W", value: tokW != null ? nf(tokW, 1) : "–" },
 			];
@@ -423,7 +435,12 @@ function tilesFor(key, c) {
 			];
 		case "memory":
 			return [
-				{ label: "VRAM", value: t.gpu_used != null ? `${gib(t.gpu_used)} / ${gib(t.gpu_total)} GiB` : "–", meter: vramPct != null ? vramPct / 100 : null, tierColor: tier(vramPct, THRESH.vram) },
+				{
+					label: "VRAM",
+					value: t.gpu_used != null ? `${gib(t.gpu_used)} / ${gib(t.gpu_total)} GiB` : "–",
+					meter: vramPct != null ? vramPct / 100 : null,
+					tierColor: tier(vramPct, THRESH.vram),
+				},
 				{ label: "system RAM", value: t.ram_used != null ? `${gib(t.ram_used)} / ${gib(t.ram_total)} GiB` : "–", meter: ramPct != null ? ramPct / 100 : null },
 				{ label: "GPU expert slots", value: int(t.expert_slots) },
 			];
@@ -431,7 +448,12 @@ function tilesFor(key, c) {
 			return [
 				{ label: "GPU temp", value: t.gpu_temp != null ? Math.round(t.gpu_temp) + " °C" : "–", tierColor: tier(t.gpu_temp, THRESH.temp) },
 				{ label: "power", value: nf(t.gpu_power, 0) + " W" },
-				{ label: "util", value: t.gpu_util != null ? pct(t.gpu_util * 100, 0) : "–", meter: t.gpu_util ?? null, tierColor: tier(t.gpu_util != null ? t.gpu_util * 100 : null, THRESH.util) },
+				{
+					label: "util",
+					value: t.gpu_util != null ? pct(t.gpu_util * 100, 0) : "–",
+					meter: t.gpu_util ?? null,
+					tierColor: tier(t.gpu_util != null ? t.gpu_util * 100 : null, THRESH.util),
+				},
 			];
 		case "turns": {
 			const errs = c.turns.filter((x) => x.error || x.http_status >= 400).length;
@@ -488,8 +510,14 @@ function chartsFor(key, c) {
 	}
 	if (key === "throughput")
 		return [
-			{ title: "Prompt ingest (prefill) tok/s", spec: { unit: " tok/s", height: 200, series: [{ name: "prefill", color: PAL.c1, points: c.col("prefill_tok_s"), area: true }] } },
-			{ title: "Token generation (decode) tok/s", spec: { unit: " tok/s", height: 200, series: [{ name: "decode", color: PAL.c2, points: c.col("decode_tok_s"), area: true }] } },
+			{
+				title: "Prompt ingest (prefill) tok/s",
+				spec: { unit: " tok/s", height: 200, series: [{ name: "prefill", color: PAL.c1, points: c.col("prefill_tok_s"), area: true }] },
+			},
+			{
+				title: "Token generation (decode) tok/s",
+				spec: { unit: " tok/s", height: 200, series: [{ name: "decode", color: PAL.c2, points: c.col("decode_tok_s"), area: true }] },
+			},
 		];
 	if (key === "queue")
 		return [
@@ -591,7 +619,10 @@ function chartsFor(key, c) {
 					],
 				},
 			},
-			{ title: "GPU expert slots held", spec: { height: 160, series: [{ name: "GPU expert slots", color: PAL.c5, points: c.col("expert_slots"), area: true }] } },
+			{
+				title: "GPU expert slots held",
+				spec: { height: 160, series: [{ name: "GPU expert slots", color: PAL.c5, points: c.col("expert_slots"), area: true }] },
+			},
 		];
 	if (key === "hardware") {
 		const vramPctPts = c.points.map((p) => [p.t, p.gpu_used != null && p.gpu_total ? (p.gpu_used / p.gpu_total) * 100 : null]);
@@ -607,7 +638,16 @@ function chartsFor(key, c) {
 					],
 				},
 			},
-			{ title: "VRAM used % · warn line 95%", spec: { yMax: 100, unit: "%", height: 200, refs: [{ v: 95, label: "warn 95%" }], series: [{ name: "VRAM %", color: PAL.c1, points: vramPctPts, area: true }] } },
+			{
+				title: "VRAM used % · warn line 95%",
+				spec: {
+					yMax: 100,
+					unit: "%",
+					height: 200,
+					refs: [{ v: 95, label: "warn 95%" }],
+					series: [{ name: "VRAM %", color: PAL.c1, points: vramPctPts, area: true }],
+				},
+			},
 		];
 	}
 	return [];
@@ -620,7 +660,9 @@ function chartsHtml(c, key) {
 }
 
 function wireCharts(c, key) {
-	chartsFor(key, c).forEach((s, i) => renderChart($(`ch-${key}-${i}`), s.spec));
+	chartsFor(key, c).forEach((s, i) => {
+		renderChart($(`ch-${key}-${i}`), s.spec);
+	});
 }
 
 const TURN_COLS = [
@@ -730,18 +772,22 @@ function renderNav() {
 		([k, label]) =>
 			`<button data-k="${k}" class="${k === spy ? "active" : ""}">${label}${counts[k] ? `<span class="rowbadge${worst[k] === "warn" ? " warn" : ""}">${counts[k]}</span>` : ""}</button>`,
 	).join("");
-	$("nav").querySelectorAll("button").forEach((b) => {
-		b.onclick = () => document.getElementById("row-" + b.dataset.k)?.scrollIntoView({ behavior: "smooth", block: "start" });
-	});
+	$("nav")
+		.querySelectorAll("button")
+		.forEach((b) => {
+			b.onclick = () => document.getElementById("row-" + b.dataset.k)?.scrollIntoView({ behavior: "smooth", block: "start" });
+		});
 }
 
 function wirePills() {
-	$("turn-pills")?.querySelectorAll("button").forEach((b) => {
-		b.onclick = () => {
-			filter = b.dataset.f;
-			renderRows();
-		};
-	});
+	$("turn-pills")
+		?.querySelectorAll("button")
+		.forEach((b) => {
+			b.onclick = () => {
+				filter = b.dataset.f;
+				renderRows();
+			};
+		});
 }
 
 const io = new IntersectionObserver(
