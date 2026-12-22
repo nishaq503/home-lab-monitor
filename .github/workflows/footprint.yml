@@ -48,6 +48,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
+      # Dependency cache, same config as ci.yml: nightly runs restore warm
+      # from the previous night's save (first run after this lands is cold).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
       - uses: tauri-apps/tauri-action@v0
         with:
           projectPath: src-tauri

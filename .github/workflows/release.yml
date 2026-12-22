@@ -34,6 +34,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
+      # Cache the release-profile dependency build (same config as ci.yml).
+      # The matrix legs key separately: the cache key embeds the rustc host.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
       - name: Tag matches single-sourced Cargo version
         working-directory: src-tauri
         run: |
@@ -78,6 +83,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
+      # Dependency cache, same config as ci.yml.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
       - uses: tauri-apps/tauri-action@v0
         with:
           projectPath: src-tauri
@@ -96,6 +105,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
+      # Dependency cache, same config as ci.yml.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
       - uses: tauri-apps/tauri-action@v0
         with:
           projectPath: src-tauri
