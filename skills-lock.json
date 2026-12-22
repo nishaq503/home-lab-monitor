@@ -140,6 +140,13 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
+    "technical-writing": {
+      "commit": "191e368ff5fe22f3bffb7ca6fffe9b483b7cb094",
+      "computedHash": "1486470edd93438b8f47b4b49defb04dd703cf588ff0d36ee4798c53ab4ae34a",
+      "skillPath": "skills/technical-writing/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "verify-and-stop": {
       "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
       "computedHash": "130048a85c3d028f9e8bb9fa923143b11b55511c9c43ab3f155b6c8022e48f56",
@@ -151,6 +158,13 @@
       "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
       "computedHash": "06a01b840b54691c52a158e4f6da070eb7442743c6c7bb202ad39b5ccf312c10",
       "skillPath": "skills/wayfinder/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "writing-changelogs": {
+      "commit": "191e368ff5fe22f3bffb7ca6fffe9b483b7cb094",
+      "computedHash": "1cb25dfd84ff9dd023ce2c504fc932a41cb1bd6b1176ee2d2ac77d6e90bc4b79",
+      "skillPath": "skills/writing-changelogs/SKILL.md",
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     }
