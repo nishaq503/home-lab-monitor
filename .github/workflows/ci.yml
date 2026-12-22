@@ -8,6 +8,12 @@ on:
   # integration branch ahead of main) without waiting for a main push.
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs only; a main run must complete — the DoD
+  # requires the tagged commit's CI to be green.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   prek:
     runs-on: ubuntu-latest
@@ -22,6 +28,12 @@ jobs:
           # The cargo hooks need the components; the action installs
           # compiler-only by default.
           components: rustfmt, clippy
+      # Cache the Tauri dependency build (src-tauri/target + cargo registry),
+      # keyed on toolchain + Cargo.lock. App-only changes restore warm and the
+      # cargo hooks rebuild just this crate, not the dependency graph.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
       - name: Install shfmt
         run: |
           mkdir -p "$HOME/.local/bin"
