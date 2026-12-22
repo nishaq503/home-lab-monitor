@@ -35,6 +35,13 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
+    "github-actions-efficiency": {
+      "commit": "41ed78fbe7b692e2f384074b66fbb2548832bdac",
+      "computedHash": "15405de389e31c04379f33206f3bc0038ce48c50ec53fc766bc9abc5d17dc808",
+      "skillPath": "skills/github-actions-efficiency/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "grill-with-docs": {
       "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
       "computedHash": "02e258f41d210f9b2e7cce9faf62b3c59e8fcebe5d2736369c3cd07d471324f8",
