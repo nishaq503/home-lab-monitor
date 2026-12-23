@@ -77,6 +77,13 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
+    "implement-spec": {
+      "commit": "1cf577ad472585d03f8eec2c9beba6ee19ea7f85",
+      "computedHash": "aed533d8a40e62bb09a6a498e5739e0f30dd7b6ebf72249a195ba91496a7791a",
+      "skillPath": "skills/implement-spec/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "improve-codebase-architecture": {
       "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
       "computedHash": "ba3c687d1f7e318ce14494332edac52d2ee8acc79ed5026b2772ee2fbc4212d3",
