@@ -47,3 +47,8 @@ repos:
         language: system
         entry: shfmt -w
         types: [shell]
+  - repo: https://github.com/nishaq503/prek-hooks
+    rev: v0.1.0
+    hooks:
+      - id: ban-rust-comments
+        args: ["--ban-docs"]
