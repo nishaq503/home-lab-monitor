@@ -622,3 +622,16 @@
   `model` stays null on an idle vLLM. Trigger: the dashboard needs the
   model name before the first request → probe `/v1/models`
   (auth-covered when `--api-key`) or accept a config-declared name.
+- **SGLang info-surface fields inferred (#88)** — the model identity
+  reads `model_path` from `/server_info` (the server-args dump; #51
+  verified the endpoint and its key redaction, not the field name),
+  and `/v1/loads`' `process_start_time` stays unmapped (unit/format
+  unverified, so `uptime_s` is NULL rather than guessed). Trigger: a
+  live SGLang node shows a null model, or uptime becomes a wanted
+  signal → pin the fields against the running version (probe
+  `/model_info` for identity).
+- **SGLang per-stage queues are status-only (#88)** — the additive
+  `stage_queues` status key (the `num_*_queue_reqs` gauges, #51) does
+  not ride the frozen `/api/snapshot` `monitor` payload. Trigger: a
+  dashboard or rule (#89) wants per-stage backpressure → surface the
+  key additively.

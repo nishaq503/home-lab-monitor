@@ -6,7 +6,7 @@
 //! stay engine-agnostic. [`EngineCollector`] is the trait runtime
 //! registry ([`create`]) selects from; registered impls:
 //! [`BasaltCollector`], [`OllamaCollector`], [`LlamaCollector`],
-//! [`VllmCollector`].
+//! [`VllmCollector`], [`SglangCollector`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -79,17 +79,16 @@ pub enum CollectorError {
     /// Engine id outside registry vocabulary.
     #[error("unknown engine \"{0}\"")]
     UnknownEngine(String),
-    /// Known engine id whose collector has not landed yet (#88):
-    /// the run refuses at startup naming the Engine — a declared
-    /// Engine is never silently dropped (ticket #60's rule).
-    #[error("collector for engine \"{0}\" has not landed yet (#88)")]
+    /// Known engine id whose collector has not landed yet: the run
+    /// refuses at startup naming the Engine — a declared Engine is
+    /// never silently dropped (ticket #60's rule).
+    #[error("collector for engine \"{0}\" has not landed yet")]
     NotImplemented(String),
 }
 
 /// Known engine ids (spec #57 registry): the `--engine` and `[[engines]]`
-/// vocabulary. The config layer validates against this list; collectors
-/// exist for `basalt`, `ollama`, `llama.cpp` (both modes) and `vllm`;
-/// #88 lands the rest.
+/// vocabulary. The config layer validates against this list; every id
+/// here has a registered collector (#85–#88).
 pub const ENGINES: &[&str] = &[
     "basalt",
     "ollama",
@@ -116,15 +115,16 @@ pub fn liveness_path(engine: &str) -> Option<&'static str> {
 }
 
 /// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
-/// registry; [`BasaltCollector`], [`OllamaCollector`],
-/// [`LlamaCollector`] and [`VllmCollector`] registered).
+/// registry; [`BasaltCollector`], [`OllamaCollector`], [`LlamaCollector`],
+/// [`VllmCollector`] and [`SglangCollector`] registered).
 ///
 /// # Errors
 ///
 /// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`],
-/// [`CollectorError::NotImplemented`] for known ids whose collector has
-/// not landed yet (#88), or pattern compilation failure (const
-/// patterns — unreachable in practice).
+/// [`CollectorError::NotImplemented`] for a known id whose collector
+/// has not landed (none today — every [`ENGINES`] id is registered),
+/// or pattern compilation failure (const patterns — unreachable in
+/// practice).
 pub fn create(
     engine: &str,
     url: &str,
@@ -140,6 +140,11 @@ pub fn create(
             http_timeout_s,
             engine_read_token("vllm"),
         )?)),
+        "sglang" => Ok(Box::new(SglangCollector::new(
+            url,
+            http_timeout_s,
+            engine_read_token("sglang"),
+        )?)),
         other if ENGINES.contains(&other) => Err(CollectorError::NotImplemented(other.to_owned())),
         other => Err(CollectorError::UnknownEngine(other.to_owned())),
     }
@@ -147,9 +152,11 @@ pub fn create(
 
 /// The Node-local 0600 store's read token for `engine` (ADR-0007):
 /// present = the Engine runs with `--api-key`. An absent store or
-/// token — or a read failure — degrades to no Bearer header (vLLM's
-/// poll endpoints are auth-exempt even with the flag, #50), with a
-/// warn so a misprovisioned store is visible, never silent.
+/// token — or a read failure — degrades to no Bearer header (an
+/// Engine without the flag never asks for one: vLLM's poll endpoints
+/// stay auth-exempt even with it, #50; SGLang's `/v1/loads` +
+/// `/server_info` only guard when it is set, #51), with a warn so a
+/// misprovisioned store is visible, never silent.
 fn engine_read_token(engine: &str) -> Option<Secret> {
     match crate::secrets::NodeSecrets::open_default() {
         Ok(store) => match store.engine_token(engine) {
@@ -1052,7 +1059,7 @@ impl LlamaCollector {
             "engine": version,
             "loaded": true,
         });
-        add_metrics_hint(&mut status, metrics_disabled);
+        add_metrics_hint(&mut status, metrics_disabled, LLAMA_METRICS_FLAG);
 
         Ok(Harvest {
             tick,
@@ -1160,7 +1167,7 @@ impl LlamaCollector {
             // Additive: per-loaded-model state, catalog order.
             "models": rows,
         });
-        add_metrics_hint(&mut status, metrics_disabled);
+        add_metrics_hint(&mut status, metrics_disabled, LLAMA_METRICS_FLAG);
 
         Ok(Harvest {
             tick,
@@ -1258,11 +1265,11 @@ fn str_field(obj: Option<&Value>, key: &str) -> Option<String> {
 
 /// The metrics-off hint's additive status keys: `metrics_disabled`
 /// whenever known, the enable flag alongside it when disabled.
-fn add_metrics_hint(status: &mut Value, disabled: Option<bool>) {
+fn add_metrics_hint(status: &mut Value, disabled: Option<bool>, flag: &str) {
     if let Some(off) = disabled {
         status["metrics_disabled"] = json!(off);
         if off {
-            status["metrics_enable_flag"] = json!(LLAMA_METRICS_FLAG);
+            status["metrics_enable_flag"] = json!(flag);
         }
     }
 }
@@ -1503,6 +1510,300 @@ fn build_vllm_tick(metrics: Option<&Metrics>, model_state: &str) -> Tick {
     }
 }
 
+/// SGLang's collector: `/metrics` (opt-in `--enable-metrics`) +
+/// `/v1/loads` (the always-on JSON poll surface) + `/server_info`
+/// (spec #57 poll plan, source #51).
+///
+/// Live-verified facts baked in (1.0.1, #51): families carry the
+/// `sglang:` prefix; `/metrics` is **default-off** — the route is
+/// unregistered without the flag and answers 404, a degradation
+/// (state gauges from the always-on `/v1/loads` + NULL metrics +
+/// hint), never a CRITICAL; lazily-created families
+/// (`cached_tokens_total`, `num_aborted_requests_total`, …) appear
+/// only after the triggering event — an idle scrape missing them is
+/// normal, never an error. `/metrics` + `/health` are probe-exempt
+/// (open even with keys set, #51); `/v1/loads` + `/server_info`
+/// carry the stored Bearer only when `--api-key` is set (ADR-0007).
+/// `frontend_queue_depth` does not exist; the real per-stage signals
+/// are the `num_*_queue_reqs` gauges (mapped additively below) plus
+/// `per_stage_req_latency_seconds{stage}` — the latter is a quantile
+/// input #94 populates the nine additive columns from.
+pub struct SglangCollector {
+    agent: ureq::Agent,
+    base_url: String,
+    /// The Bearer credential from the Node-local 0600 store
+    /// (ADR-0007), present when the Engine runs with `--api-key`.
+    /// Read once at construction; `Secret`'s redacted Debug keeps it
+    /// out of logs, and it never rides a tick. Rides `/v1/loads` +
+    /// `/server_info` only — `/metrics` + `/health` are probe-exempt.
+    api_token: Option<Secret>,
+    line_re: Regex,
+    label_re: Regex,
+    /// Last observed metrics-disabled state; the hint logs only on
+    /// transition (a 1 Hz warn would be log spam — the additive
+    /// snapshot field carries the steady state).
+    metrics_off: Mutex<Option<bool>>,
+}
+
+/// The launch flag that enables the metrics endpoint — the hint's
+/// "engine flag to enable" (spec #57 §Degradation).
+const SGLANG_METRICS_FLAG: &str = "--enable-metrics";
+
+/// The exposition namespace SGLang prefixes every family with
+/// (`sglang:num_running_reqs`, #51); stripped at parse so bare
+/// spellings match too.
+const SGLANG_NAMESPACE: &str = "sglang:";
+
+impl SglangCollector {
+    /// Construct collector for SGLang at `base_url` (no trailing
+    /// slash), with per-request HTTP timeout and the store-held
+    /// Bearer token (`None` when no token is stored).
+    ///
+    /// # Errors
+    ///
+    /// Pattern compilation failure — const patterns, unreachable in
+    /// practice.
+    pub fn new(
+        base_url: &str,
+        http_timeout_s: f64,
+        api_token: Option<Secret>,
+    ) -> Result<Self, CollectorError> {
+        Ok(Self {
+            agent: http_agent(http_timeout_s),
+            base_url: base_url.to_owned(),
+            api_token,
+            line_re: Regex::new(PROM_LINE_PATTERN)?,
+            label_re: Regex::new(PROM_LABEL_PATTERN)?,
+            metrics_off: Mutex::new(None),
+        })
+    }
+
+    fn get(&self, path: &str, bearer: bool) -> Result<Fetch, CollectorError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut request = self.agent.get(url);
+        if bearer {
+            // The token exists only when the Engine runs with
+            // `--api-key` (#51's auth model: the flag guards the
+            // regular API, and `/v1/loads` + `/server_info` are
+            // regular routes). `/metrics` + `/health` stay
+            // probe-exempt and never carry it.
+            if let Some(token) = &self.api_token {
+                request = request.header("Authorization", format!("Bearer {}", token.expose()));
+            }
+        }
+        match request.call() {
+            Ok(mut response) => Ok(Fetch::Body(response.body_mut().read_to_string()?)),
+            Err(ureq::Error::StatusCode(code)) => Ok(Fetch::Status(code)),
+            Err(e) => Err(CollectorError::Http(e)),
+        }
+    }
+
+    /// Required GET: a non-2xx answer fails the pass (the liveness
+    /// rule); the status becomes the error.
+    fn get_required(&self, path: &str) -> Result<String, CollectorError> {
+        match self.get(path, false)? {
+            Fetch::Body(body) => Ok(body),
+            Fetch::Status(code) => Err(CollectorError::Http(ureq::Error::StatusCode(code))),
+        }
+    }
+
+    /// Best-effort JSON GET: any failure (status or malformed body) is
+    /// `None` — the bonus-endpoint rule never fails the tick.
+    fn get_json(&self, path: &str, bearer: bool) -> Result<Option<Value>, CollectorError> {
+        match self.get(path, bearer)? {
+            Fetch::Body(body) => Ok(serde_json::from_str(&body).ok()),
+            Fetch::Status(_) => Ok(None),
+        }
+    }
+
+    /// Parse one exposition and strip the namespace prefix, so family
+    /// lookups match either spelling.
+    fn parse_metrics(&self, text: &str) -> Metrics {
+        let mut metrics = parse_prometheus(text, &self.line_re, &self.label_re);
+        metrics.series = metrics
+            .series
+            .into_iter()
+            .map(|(name, rows)| {
+                (
+                    name.strip_prefix(SGLANG_NAMESPACE)
+                        .unwrap_or(&name)
+                        .to_owned(),
+                    rows,
+                )
+            })
+            .collect();
+        metrics
+    }
+
+    /// The metrics-off hint, logged only on the transition into the
+    /// disabled state (the steady state rides the additive snapshot
+    /// field; a 1 Hz warn would be log spam); a poisoned lock degrades
+    /// the hint, never the pass.
+    fn log_metrics_hint(&self, disabled: bool) {
+        let mut last = self
+            .metrics_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if disabled && *last != Some(true) {
+            tracing::warn!(
+                engine = self.name(),
+                "sglang /metrics is default-off; start the server with {SGLANG_METRICS_FLAG} to enable"
+            );
+        }
+        *last = Some(disabled);
+    }
+}
+
+impl EngineCollector for SglangCollector {
+    fn name(&self) -> &'static str {
+        "sglang"
+    }
+
+    fn harvest(&self) -> Result<Harvest, CollectorError> {
+        // Liveness first — /health is the shell's connection-test
+        // probe (liveness_path) and probe-exempt (#51); an
+        // unreachable server fails the pass here, never silently.
+        self.get_required("/health")?;
+        // /v1/loads: the always-on JSON poll surface (#51) — version
+        // (churn-guard meta) plus the per-rank state gauges that keep
+        // the tick alive when /metrics is off. Bonus: never fails the
+        // pass.
+        let loads = self.get_json("/v1/loads", true)?;
+        let version = str_field(loads.as_ref(), "version");
+        // /server_info: the server-args dump (keys redacted, #51) —
+        // the launch model path is the identity of this restart-
+        // static server. Bonus: never fails the pass.
+        let server_info = self.get_json("/server_info", true)?;
+        let model = str_field(server_info.as_ref(), "model_path");
+        // /metrics is default-off (the route is unregistered without
+        // --enable-metrics and answers 404, #51): any non-2xx answer
+        // degrades — tick persists, metrics NULL, liveness up (spec
+        // #57 §Degradation) — never fails the pass. Probe-exempt.
+        let (metrics, metrics_disabled) = match self.get("/metrics", false)? {
+            Fetch::Body(text) => (Some(self.parse_metrics(&text)), false),
+            Fetch::Status(_) => (None, true),
+        };
+        self.log_metrics_hint(metrics_disabled);
+
+        // State gauges: the metrics exposition first; the always-on
+        // /v1/loads ranks are the fallback that keeps them alive when
+        // metrics are off (spec #57 §Degradation: the tick persists
+        // with state gauges).
+        let running = metrics
+            .as_ref()
+            .and_then(|m| m.total("num_running_reqs"))
+            .or_else(|| sum_loads(loads.as_ref(), "num_running_reqs"));
+        let waiting = metrics
+            .as_ref()
+            .and_then(|m| m.total("num_queue_reqs"))
+            .or_else(|| sum_loads(loads.as_ref(), "num_waiting_reqs"));
+        let model_state = if running.is_some_and(|v| v > 0.0) {
+            "busy"
+        } else {
+            // No activity visibility (metrics degraded, or quiet):
+            // idle, the Ollama convention.
+            "idle"
+        };
+        let tick = build_sglang_tick(metrics.as_ref(), running, waiting, model_state);
+
+        let mut status = json!({
+            // Frozen monitor keys: what the dashboard reads. `engine`
+            // carries the version (ADR-0002's Basalt convention).
+            "model": model,
+            "engine": version,
+            // A server answering /health serves its single restart-
+            // static model (#51: model swap = restart).
+            "loaded": true,
+        });
+        add_metrics_hint(&mut status, Some(metrics_disabled), SGLANG_METRICS_FLAG);
+        // The real per-stage queue signals (#51: the `num_*_queue_reqs`
+        // gauges — `frontend_queue_depth` does not exist). Additive:
+        // exposed families only; an idle scrape maps none, and an
+        // engine without metrics has no expositions at all.
+        if let Some(queues) = stage_queues(metrics.as_ref()) {
+            status["stage_queues"] = queues;
+        }
+
+        Ok(Harvest {
+            tick,
+            // No request ring exists (#51): turns stay empty.
+            turns: Vec::new(),
+            status,
+            meta: version_meta(self.name(), version),
+        })
+    }
+}
+
+/// Sum one per-dp-rank `/v1/loads` field across ranks (the ranks are
+/// the multi-DP expositions' rows; the monitor is single-model, so
+/// ranks sum — the `Metrics::total` convention).
+fn sum_loads(loads: Option<&Value>, field: &str) -> Option<f64> {
+    let values: Vec<f64> = loads?
+        .get("loads")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|rank| rank.get(field).and_then(Value::as_f64))
+        .collect();
+    (!values.is_empty()).then(|| values.iter().copied().sum())
+}
+
+/// The `num_*_queue_reqs` gauges as one map (family name → value),
+/// None when the scrape exposes none — the lazy-feature rule reads
+/// absence as no signal, never an error (#51).
+fn stage_queues(metrics: Option<&Metrics>) -> Option<Value> {
+    let mut queues = serde_json::Map::new();
+    for (name, rows) in &metrics?.series {
+        if name.starts_with("num_") && name.ends_with("_queue_reqs") {
+            queues.insert(
+                name.clone(),
+                json!(rows.iter().map(|(_, v)| *v).sum::<f64>()),
+            );
+        }
+    }
+    (!queues.is_empty()).then(|| Value::Object(queues))
+}
+
+/// Build the SGLang Tick from the scraped exposition plus the state
+/// gauges (metrics-first, `/v1/loads` fallback). Mapping per #51's
+/// live-verified names and `docs/research/engine-metric-surfaces.md`
+/// §5: queue gauges, token totals, KV used/capacity, generation
+/// throughput, the request counter; cache share via cached ⊆ prompt.
+/// The latency histograms (TTFT/TPOT/e2e/per-stage) are the quantile
+/// inputs #94 populates the nine additive columns from — the Tick
+/// carries no quantile fields yet, so they stay NULL here. Lazily-
+/// created families (`cached_tokens_total`, …) absent from an idle
+/// scrape stay NULL — never fabricated. What SGLang does not expose
+/// — GPU memory/temp/power/util, RAM, slots, a prefill-rate gauge,
+/// cumulative draft counters (only active-config gauges) — stays NULL
+/// too. `ts` stamped at harvest time.
+fn build_sglang_tick(
+    metrics: Option<&Metrics>,
+    running: Option<f64>,
+    waiting: Option<f64>,
+    model_state: &str,
+) -> Tick {
+    let family = |name: &str| metrics.and_then(|m| m.total(name));
+    let cached = family("cached_tokens_total");
+    let prompt_total = family("prompt_tokens_total");
+    Tick {
+        ts: now_secs(),
+        // The one throughput gauge SGLang has (no prefill-rate gauge).
+        decode_tok_s: family("gen_throughput"),
+        kv_used: family("kv_used_tokens"),
+        kv_capacity: family("max_total_num_tokens"),
+        cache_pct: pct(cached, prompt_total),
+        running,
+        // In-flight = running (llama.cpp's convention: one gauge).
+        in_flight: running,
+        waiting,
+        requests_total: family("num_requests_total"),
+        prompt_tokens_total: prompt_total,
+        generation_tokens_total: family("generation_tokens_total"),
+        model_state: Some(model_state.to_owned()),
+        ..Tick::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1659,13 +1960,8 @@ basalt_quoted \"5\"\n";
         assert_eq!(r.name(), "llama.cpp-router");
         let v = create("vllm", "http://127.0.0.1:9", 3.0).expect("vllm");
         assert_eq!(v.name(), "vllm");
-        // Known id without a collector yet (#88): refuses until it
-        // lands — honestly distinguished from an id outside the
-        // registry vocabulary.
-        assert!(matches!(
-            create("sglang", "http://127.0.0.1:9", 3.0),
-            Err(CollectorError::NotImplemented(_))
-        ));
+        let s = create("sglang", "http://127.0.0.1:9", 3.0).expect("sglang");
+        assert_eq!(s.name(), "sglang");
         assert!(matches!(
             create("not-an-engine", "http://127.0.0.1:9", 3.0),
             Err(CollectorError::UnknownEngine(_))
@@ -2868,5 +3164,323 @@ basalt_quoted \"5\"\n";
         assert_eq!(s["model"], json!("Qwen3-1.7B"));
         assert_eq!(s["loaded"], json!(true));
         assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+
+    /// Fake SGLang HTTP server: fixed routes, records every request's
+    /// path + Authorization header (the bearer-split assertions).
+    struct FakeSglang {
+        url: String,
+        requests: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    }
+
+    impl FakeSglang {
+        fn start(routes: &[(&str, u16, &str)]) -> Self {
+            let server = Server::http("127.0.0.1:0").expect("bind fake sglang");
+            let port = match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            };
+            let url = format!("http://127.0.0.1:{port}");
+            let routes: Vec<(String, u16, String)> = routes
+                .iter()
+                .map(|(u, status, body)| ((*u).to_owned(), *status, (*body).to_owned()))
+                .collect();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let logged = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    let path = request.url().to_owned();
+                    let auth = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("authorization"))
+                        .map(|h| h.value.to_string());
+                    let response = match routes.iter().find(|(u, _, _)| *u == path) {
+                        Some((_, status, body)) => {
+                            Response::from_data(body.as_bytes().to_vec()).with_status_code(*status)
+                        }
+                        None => Response::from_data(Vec::new()).with_status_code(404),
+                    };
+                    logged.lock().expect("requests lock").push((path, auth));
+                    let _ = request.respond(response);
+                }
+            });
+            Self { url, requests }
+        }
+
+        /// Requested (path, Authorization header) pairs, in order.
+        fn requests(&self) -> Vec<(String, Option<String>)> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    /// The `/metrics` exposition spelled with #51's live-verified
+    /// names (`sglang:` prefix): the mapped gauges/counters, the
+    /// `num_*_queue_reqs` stage gauges, and one latency-histogram row
+    /// (#94's quantile input, unparsed here). `lazy` drops the
+    /// lazily-created families (`cached_tokens_total`,
+    /// `num_aborted_requests_total`, `get_loads_duration_seconds`) —
+    /// the idle-scrape shape. Values chosen so every mapped column
+    /// has an obvious expectation.
+    fn sglang_metrics_fixture(lazy: bool) -> String {
+        let cached = if lazy {
+            ""
+        } else {
+            "sglang:cached_tokens_total{cache_source=\"device\"} 25\n"
+        };
+        format!(
+            "# HELP sglang:num_running_reqs The number of running requests.\n\
+             sglang:num_running_reqs 2\n\
+             sglang:num_queue_reqs 1\n\
+             sglang:num_prefill_bootstrap_queue_reqs 0\n\
+             sglang:num_decode_transfer_queue_reqs 0\n\
+             sglang:num_grammar_queue_reqs 3\n\
+             {cached}\
+             sglang:prompt_tokens_total 100\n\
+             sglang:generation_tokens_total 50\n\
+             sglang:num_requests_total{{engine_type=\"unified\",is_streaming=\"false\",model_name=\"Qwen3-0.6B\"}} 9\n\
+             sglang:kv_used_tokens 400\n\
+             sglang:max_total_num_tokens 1000\n\
+             sglang:gen_throughput 100.5\n\
+             sglang:e2e_request_latency_seconds_bucket{{le=\"1.0\",engine_type=\"unified\",is_streaming=\"false\",model_name=\"Qwen3-0.6B\"}} 3\n"
+        )
+    }
+
+    /// The `/v1/loads` payload (#51's live shape): version + two
+    /// dp-rank `loads[]` entries, so the state-gauge sums are obvious.
+    const SGLANG_LOADS_BODY: &str = r#"{"version":"0.5.7","accelerator":"NVIDIA GeForce RTX 5080","num_accelerators":2,"process_start_time":1766450000.0,"loads":[{"num_running_reqs":2,"num_waiting_reqs":1,"num_waiting_uncached_tokens":120,"num_unreceived_reqs":0,"token_usage":0.4,"gen_throughput":60.0,"cache_hit_rate":0.5,"recent_cache_hit_rate":0.4,"total_received_reqs":9,"total_received_tokens":150,"max_total_num_tokens":1000,"max_running_requests":537},{"num_running_reqs":1,"num_waiting_reqs":0,"num_waiting_uncached_tokens":0,"num_unreceived_reqs":0,"token_usage":0.3,"gen_throughput":40.5,"cache_hit_rate":0.5,"recent_cache_hit_rate":0.4,"total_received_reqs":4,"total_received_tokens":80,"max_total_num_tokens":1000,"max_running_requests":537}]}"#;
+
+    /// The `/server_info` server-args dump (#51: admin/api keys
+    /// redacted) — the launch model path is the model identity.
+    const SGLANG_SERVER_INFO_BODY: &str = r#"{"model_path":"/srv/models/qwen3-0.6b-fp8","mem_fraction_static":0.64,"context_len":40960}"#;
+
+    /// The metrics-on path: #51-exact families map onto the tick;
+    /// the version rides the meta + frozen `engine` key; the model
+    /// comes from `/server_info`. The plan's endpoints are exactly
+    /// what a pass polls, in order, and with no stored token no
+    /// request carries an Authorization header.
+    #[test]
+    fn sglang_harvest_maps_the_superset_and_nulls_the_gaps() {
+        let fake = FakeSglang::start(&[
+            ("/health", 200, ""),
+            ("/v1/loads", 200, SGLANG_LOADS_BODY),
+            ("/server_info", 200, SGLANG_SERVER_INFO_BODY),
+            ("/metrics", 200, &sglang_metrics_fixture(false)),
+        ]);
+        let collector = SglangCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+
+        let t = &h.tick;
+        assert_eq!(t.running, Some(2.0));
+        assert_eq!(t.in_flight, Some(2.0));
+        assert_eq!(t.waiting, Some(1.0));
+        assert_eq!(t.prompt_tokens_total, Some(100.0));
+        assert_eq!(t.generation_tokens_total, Some(50.0));
+        // cached ⊆ prompt total: 25/100.
+        assert_eq!(t.cache_pct, Some(25.0));
+        assert_eq!(t.kv_used, Some(400.0));
+        assert_eq!(t.kv_capacity, Some(1000.0));
+        assert_eq!(t.decode_tok_s, Some(100.5));
+        assert_eq!(t.requests_total, Some(9.0));
+        assert_eq!(t.model_state.as_deref(), Some("busy"));
+        // Gaps: no prefill-rate gauge, no slots, no GPU/RAM fields,
+        // no uptime, no cumulative draft counters (#51).
+        assert_eq!(t.prefill_tok_s, None);
+        assert_eq!(t.slots, None);
+        assert_eq!(t.gpu_used, None);
+        assert_eq!(t.uptime_s, None);
+        assert_eq!(t.draft_total, None);
+
+        // The plan's endpoints, in order, no Authorization.
+        let requests = fake.requests();
+        let paths: Vec<&str> = requests.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["/health", "/v1/loads", "/server_info", "/metrics"]);
+        assert!(requests.iter().all(|(_, auth)| auth.is_none()));
+
+        // Status: model from /server_info, version from /v1/loads in
+        // `engine` (ADR-0002 convention), metrics enabled.
+        assert_eq!(h.status["model"], json!("/srv/models/qwen3-0.6b-fp8"));
+        assert_eq!(h.status["engine"], json!("0.5.7"));
+        assert_eq!(h.status["loaded"], json!(true));
+        assert_eq!(h.status["metrics_disabled"], json!(false));
+        assert_eq!(
+            h.meta,
+            vec![("engine_version:sglang".to_owned(), "0.5.7".to_owned())]
+        );
+        assert_eq!(h.turns.len(), 0);
+    }
+
+    /// An idle scrape missing the lazy families (#51:
+    /// `cached_tokens_total` and friends appear only after the
+    /// triggering event) neither errors nor flags engine-down: the
+    /// pass succeeds, the absent family's column stays NULL, and the
+    /// poller keeps the Engine up with the tick persisted.
+    #[test]
+    fn sglang_idle_scrape_missing_lazy_families_neither_errors_nor_flags_down() {
+        let fake = FakeSglang::start(&[
+            ("/health", 200, ""),
+            ("/v1/loads", 200, SGLANG_LOADS_BODY),
+            ("/server_info", 200, SGLANG_SERVER_INFO_BODY),
+            ("/metrics", 200, &sglang_metrics_fixture(true)),
+        ]);
+        let collector = SglangCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        // The lazy family is absent: cache share NULL, no error.
+        assert_eq!(h.tick.cache_pct, None);
+        // Present families still map.
+        assert_eq!(h.tick.running, Some(2.0));
+        assert_eq!(h.tick.requests_total, Some(9.0));
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["sglang"]).expect("open"),
+        );
+        let poller = Poller::new(
+            vec![Box::new(
+                SglangCollector::new(&fake.url, 3.0, None).expect("collector"),
+            )],
+            Arc::clone(&store),
+            1.0,
+        );
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(true));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+
+    /// A metrics-off engine (SGLang's default — `/metrics` answers
+    /// 404 without `--enable-metrics`, #51) shows the hint, never a
+    /// CRITICAL (spec #57 §Degradation): the tick persists with the
+    /// `/v1/loads` state gauges, metrics columns NULL, liveness up,
+    /// and the enable flag beside the hint.
+    #[test]
+    fn sglang_metrics_off_degrades_with_a_hint() {
+        let fake = FakeSglang::start(&[
+            ("/health", 200, ""),
+            ("/v1/loads", 200, SGLANG_LOADS_BODY),
+            ("/server_info", 200, SGLANG_SERVER_INFO_BODY),
+            ("/metrics", 404, ""),
+        ]);
+        let collector = SglangCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.status["metrics_disabled"], json!(true));
+        assert_eq!(h.status["metrics_enable_flag"], json!("--enable-metrics"));
+        // Metrics columns NULL — never fabricated.
+        assert_eq!(h.tick.prompt_tokens_total, None);
+        assert_eq!(h.tick.cache_pct, None);
+        assert_eq!(h.tick.decode_tok_s, None);
+        // State gauges survive via the always-on /v1/loads (two
+        // ranks: 2+1 running, 1+0 waiting).
+        assert_eq!(h.tick.running, Some(3.0));
+        assert_eq!(h.tick.waiting, Some(1.0));
+        assert_eq!(h.tick.model_state.as_deref(), Some("busy"));
+        // No expositions: no per-stage queue signals.
+        assert!(h.status.get("stage_queues").is_none());
+        // The version still rides the always-on surface.
+        assert_eq!(h.status["engine"], json!("0.5.7"));
+
+        // Liveness stays up through the poller; the tick persists.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["sglang"]).expect("open"),
+        );
+        let poller = Poller::new(
+            vec![Box::new(
+                SglangCollector::new(&fake.url, 3.0, None).expect("collector"),
+            )],
+            Arc::clone(&store),
+            1.0,
+        );
+        poller.poll_once();
+        assert_eq!(poller.snapshot()["up"], json!(true));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+
+    /// The real per-stage queue signals (#51: the `num_*_queue_reqs`
+    /// gauges — `frontend_queue_depth` does not exist) map onto the
+    /// additive status key when present.
+    #[test]
+    fn sglang_per_stage_queue_signals_map_when_present() {
+        let fake = FakeSglang::start(&[
+            ("/health", 200, ""),
+            ("/v1/loads", 200, SGLANG_LOADS_BODY),
+            ("/server_info", 200, SGLANG_SERVER_INFO_BODY),
+            ("/metrics", 200, &sglang_metrics_fixture(false)),
+        ]);
+        let collector = SglangCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(
+            h.status["stage_queues"],
+            json!({
+                "num_queue_reqs": 1.0,
+                "num_prefill_bootstrap_queue_reqs": 0.0,
+                "num_decode_transfer_queue_reqs": 0.0,
+                "num_grammar_queue_reqs": 3.0
+            })
+        );
+    }
+
+    /// With a token in the Node-local 0600 store (ADR-0007), the
+    /// Bearer rides ONLY the guarded surfaces (`/v1/loads` +
+    /// `/server_info` — the routes `--api-key` guards, #51); the
+    /// probe-exempt `/metrics` + `/health` never carry it. The token
+    /// is read from the store, never config, never logged.
+    #[test]
+    fn sglang_bearer_token_rides_only_the_guarded_surfaces() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = crate::secrets::NodeSecrets::open(dir.path());
+        store
+            .put_engine_token("sglang", &crate::secrets::Secret::new("tok-123"))
+            .expect("put token");
+        let token = store
+            .engine_token("sglang")
+            .expect("read token")
+            .expect("present");
+
+        let fake = FakeSglang::start(&[
+            ("/health", 200, ""),
+            ("/v1/loads", 200, SGLANG_LOADS_BODY),
+            ("/server_info", 200, SGLANG_SERVER_INFO_BODY),
+            ("/metrics", 200, &sglang_metrics_fixture(false)),
+        ]);
+        let collector = SglangCollector::new(&fake.url, 3.0, Some(token)).expect("collector");
+        collector.harvest().expect("harvest");
+
+        let requests = fake.requests();
+        let auth = |path: &str| {
+            requests
+                .iter()
+                .find(|(p, _)| p == path)
+                .and_then(|(_, a)| a.clone())
+        };
+        assert_eq!(auth("/v1/loads").as_deref(), Some("Bearer tok-123"));
+        assert_eq!(auth("/server_info").as_deref(), Some("Bearer tok-123"));
+        assert_eq!(auth("/health"), None);
+        assert_eq!(auth("/metrics"), None);
+    }
+
+    #[test]
+    fn sglang_health_down_is_detected_by_the_poller() {
+        // Bind an ephemeral port, then release it: connections refuse.
+        let port = {
+            let server = Server::http("127.0.0.1:0").expect("bind");
+            match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            }
+        };
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["sglang"]).expect("open"),
+        );
+        let collector = SglangCollector::new(&format!("http://127.0.0.1:{port}"), 0.5, None)
+            .expect("collector");
+        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(false));
+        assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(store.db_info().expect("db info").ticks, 0);
     }
 }
