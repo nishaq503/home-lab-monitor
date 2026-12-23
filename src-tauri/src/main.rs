@@ -7,7 +7,9 @@
 
 mod gui;
 
-use home_lab_monitor::{bridge, collector, config, hub, secrets, server, slack, store};
+use home_lab_monitor::{
+    bridge, collector, config, hub, secrets, server, slack, storage_box, store,
+};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -119,6 +121,30 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         ))
         .run();
         tracing::info!("home-lab-monitor: pushing ticks to {url}");
+    }
+    // Storage box (#93): receiving-enabled mode — the box prepares its
+    // receive directory; the Hub's snapshots land there as SFTP file
+    // placement (no remote command, no Dispatcher). Resolve refuses
+    // `receive` without `dir`, so the guard always fires when on.
+    if cfg.storage_box.receive
+        && let Some(dir) = cfg.storage_box.dir.as_deref()
+    {
+        let dir = storage_box::prepare_receive(dir)?;
+        tracing::info!(
+            "home-lab-monitor: storage box receiving into {}",
+            dir.display()
+        );
+    }
+    // Storage box (#93): hub-side snapshot push — inert unless a box
+    // is designated. VACUUM INTO + SFTP, keep last N, no remote command.
+    if let Some(node) = &cfg.storage_box.node {
+        match storage_box::BoxPusher::from_config(&cfg.storage_box, Arc::clone(&store)) {
+            Ok(pusher) => {
+                Arc::new(pusher).run();
+                tracing::info!("home-lab-monitor: pushing snapshots to storage box {node}");
+            }
+            Err(e) => tracing::warn!(error = %e, "storage box snapshot push disabled"),
+        }
     }
     let dashboard = server.local_addr().map_or_else(
         || format!("http://{}:{}", cfg.host, cfg.port),

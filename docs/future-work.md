@@ -716,3 +716,10 @@
   any minting instance also writes). Trigger: role scoping hardens (e.g.
   box-only deployments) → move it to a machine-level dir under
   `secrets/`.
+- **Rotation reaps user-placed files matching the snapshot pattern
+  (#93)** — the receive dir is a backup drop zone: anything named
+  `snapshot-<digits>.db` in it counts toward `keep` and rotation can
+  reap it; only Hub-pushed snapshots are meant to live there. Trigger:
+  a user stashes their own `snapshot-*.db` in the receive dir →
+  namespace user files (e.g. exempt a `manual/` subdir) or refuse
+  rotation when non-push files are present.

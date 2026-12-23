@@ -1056,23 +1056,24 @@ impl Store {
     /// Rows older than `before` plus approximate reclaim estimate: current
     /// file size spread evenly over all rows — good enough to decide
     /// whether to prune, and clearly an estimate. Counts span every Engine
-    /// (retention is Node-wide, spec #66).
+    /// and every Node (retention is Node-wide, spec #66; the manual Prune
+    /// extends across Nodes on the Hub's central store, spec #57 §Hub
+    /// Storage — a Node-local store holds only its own rows, so the
+    /// unfiltered counts are identical there).
     pub fn prune_estimate(&self, before: f64) -> Result<PruneEstimate, StoreError> {
         let conn = self.lock()?;
-        let ticks_n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM ticks WHERE node = ? AND ts < ?",
-            rusqlite::params![self.node.as_str(), before],
-            |r| r.get(0),
-        )?;
+        let ticks_n: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ticks WHERE ts < ?", [before], |r| {
+                r.get(0)
+            })?;
         let turns_n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM turns WHERE node = ? AND started_at < ?",
-            rusqlite::params![self.node.as_str(), before],
+            "SELECT COUNT(*) FROM turns WHERE started_at < ?",
+            [before],
             |r| r.get(0),
         )?;
         let total: i64 = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM ticks WHERE node = ?) \
-             + (SELECT COUNT(*) FROM turns WHERE node = ?)",
-            rusqlite::params![self.node.as_str(), self.node.as_str()],
+            "SELECT (SELECT COUNT(*) FROM ticks) + (SELECT COUNT(*) FROM turns)",
+            [],
             |r| r.get(0),
         )?;
         let size = db_bytes(&self.path);
@@ -1094,30 +1095,24 @@ impl Store {
         })
     }
 
-    /// Delete every Engine's rows older than `before` and VACUUM to reclaim
-    /// space — Python-era prune; retention is Node-wide across Engines
-    /// (spec #66).
+    /// Delete every Engine's and every Node's rows older than `before`
+    /// and VACUUM to reclaim space — Python-era prune; retention is
+    /// Node-wide across Engines (spec #66), and the manual Prune extends
+    /// across Nodes on the Hub's central store (spec #57 §Hub Storage,
+    /// #93). A Node-local store holds only its own rows, so the
+    /// unfiltered deletes are identical there.
     pub fn prune(&self, before: f64) -> Result<PruneResult, StoreError> {
         let bytes_before = db_bytes(&self.path);
         let conn = self.lock()?;
-        let deleted_ticks = conn.execute(
-            "DELETE FROM ticks WHERE node = ? AND ts < ?",
-            rusqlite::params![self.node.as_str(), before],
-        )?;
-        let deleted_turns = conn.execute(
-            "DELETE FROM turns WHERE node = ? AND started_at < ?",
-            rusqlite::params![self.node.as_str(), before],
-        )?;
+        let deleted_ticks = conn.execute("DELETE FROM ticks WHERE ts < ?", [before])?;
+        let deleted_turns = conn.execute("DELETE FROM turns WHERE started_at < ?", [before])?;
         // Alert episodes join prune by `opened_at` — the same date
         // semantics as Tick/Turn. An open episode pruned mid-flight leaves
         // the rule engine's resolve a no-op (the row is gone), which is
         // safe: a persisting condition re-opens a fresh episode. The
         // estimate route stays Tick/Turn-only — alerts are a few event
         // rows, negligible against the reclaimed-bytes estimate.
-        let deleted_alerts = conn.execute(
-            "DELETE FROM alerts WHERE node = ? AND opened_at < ?",
-            rusqlite::params![self.node.as_str(), before],
-        )?;
+        let deleted_alerts = conn.execute("DELETE FROM alerts WHERE opened_at < ?", [before])?;
         conn.execute_batch("VACUUM")?;
         Ok(PruneResult {
             deleted_ticks,
@@ -1126,6 +1121,22 @@ impl Store {
             bytes_before,
             bytes_after: db_bytes(&self.path),
         })
+    }
+
+    /// Consistent snapshot of this store: `VACUUM INTO` `dest` — the
+    /// Hub-side half of the Storage-box snapshot push (spec #57 §Hub:
+    /// local `VACUUM INTO` + SFTP push, #93). `dest` must not exist
+    /// (SQLite refuses to overwrite); the copy is a valid standalone
+    /// database carrying every Node's rows.
+    pub fn vacuum_into(&self, dest: &Path) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        // Bound parameter: SQLite accepts a text expression as the
+        // VACUUM INTO target, so the path never rides SQL text.
+        let text = dest
+            .to_str()
+            .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::InvalidPath(dest.to_path_buf())))?;
+        conn.execute("VACUUM INTO ?1", rusqlite::params![text])?;
+        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
@@ -2771,5 +2782,98 @@ mod tests {
             })
             .expect("audit");
         assert_eq!(store.audit_events(1).expect("events").len(), 1);
+    }
+
+    #[test]
+    fn vacuum_into_produces_a_valid_standalone_copy() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        store
+            .ingest_ticks(
+                "gpu-box",
+                "basalt",
+                &[Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                }],
+            )
+            .expect("ingest");
+        let dest = dir.path().join("snapshot.db");
+        store.vacuum_into(&dest).expect("vacuum into");
+        // The copy is a valid standalone SQLite database carrying the
+        // rows — what the Hub pushes to the Storage box (#93).
+        let conn = rusqlite::Connection::open(&dest).expect("reopen copy");
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .expect("integrity");
+        assert_eq!(ok, "ok");
+        let ts: f64 = conn
+            .query_row("SELECT ts FROM ticks WHERE node = 'gpu-box'", [], |r| {
+                r.get(0)
+            })
+            .expect("ts");
+        assert_eq!(ts, 100.0);
+        // SQLite refuses to overwrite an existing file.
+        assert!(store.vacuum_into(&dest).is_err());
+    }
+
+    #[test]
+    fn prune_spans_every_node() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = Store::open(&dir.path().join("monitor.db"), "hub", &["basalt"]).expect("open");
+        // Central-store shape (#83): the Hub's own Node rows and a
+        // pushed Node's rows interleave in one store.
+        store
+            .ingest_ticks(
+                "hub",
+                "basalt",
+                &[
+                    Tick {
+                        ts: 100.0,
+                        ..Tick::default()
+                    },
+                    Tick {
+                        ts: 900.0,
+                        ..Tick::default()
+                    },
+                ],
+            )
+            .expect("own node");
+        store
+            .ingest_ticks(
+                "gpu-box",
+                "basalt",
+                &[
+                    Tick {
+                        ts: 110.0,
+                        ..Tick::default()
+                    },
+                    Tick {
+                        ts: 910.0,
+                        ..Tick::default()
+                    },
+                ],
+            )
+            .expect("pushed node");
+        // The manual Prune extends across Nodes (spec #57 §Hub Storage):
+        // the cutoff removes old rows from every Node; recent rows stay.
+        let res = store.prune(500.0).expect("prune");
+        assert_eq!(res.deleted_ticks, 2);
+        let conn = store.lock().expect("lock");
+        let rows: Vec<(String, i64, f64)> = conn
+            .prepare("SELECT node, COUNT(*), MIN(ts) FROM ticks GROUP BY node")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("gpu-box".to_string(), 1, 910.0),
+                ("hub".to_string(), 1, 900.0),
+            ]
+        );
     }
 }

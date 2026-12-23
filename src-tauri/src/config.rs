@@ -36,6 +36,14 @@
 //! hard error — the run is refused; invalid legacy/flag values still
 //! degrade per ADR-0003.
 //!
+//! The `[storage_box]` section (spec #57 §Hub, #93) carries the Storage
+//! box designation in one shape for both roles: the box side
+//! (`receive = true` + `dir`) runs the same binary receiving-enabled —
+//! a storage-only Node (`engines = []`) is legitimate — and the hub
+//! side (`node`/`addr`/`user`/`dir` + `keep`/`interval_s`) pushes
+//! consistent `VACUUM INTO` snapshots to the designated box over SFTP.
+//! A half-designated push section refuses.
+//!
 //! Deliberately **no `autostart` key**: OS autostart plugin's state is truth
 //! (ADR-0003). Bad values degrade — key falls back to default, warning returned
 //! for entry point to log — instead of bricking startup. Non-loopback `host`
@@ -71,6 +79,10 @@ pub const DEFAULT_FLUSH_INTERVAL_S: f64 = 30.0;
 /// with `agent.omp_bin`, #52 §6).
 pub const DEFAULT_OMP_BIN: &str = "omp";
 
+/// Snapshots kept on the Storage box (spec #57 §Hub: "keep last N").
+pub const DEFAULT_BOX_KEEP: usize = 24;
+/// Storage-box snapshot push cadence in seconds.
+pub const DEFAULT_BOX_INTERVAL_S: f64 = 3600.0;
 /// One declared Engine: registry-validated id plus its base URL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEntry {
@@ -151,6 +163,38 @@ pub struct Config {
     /// Resolved alert-rule config (`[alerts.<rule>]`): the 11-signal
     /// registry at its defaults when no section is present.
     pub alerts: AlertsConfig,
+    /// Storage box designation (`[storage_box]`); inert by default.
+    pub storage_box: StorageBoxConfig,
+}
+
+/// Storage box designation (spec #57 §Hub, ADR-0005): one
+/// `[storage_box]` section, two roles. The box side (`receive = true`)
+/// runs the same binary receiving-enabled — snapshots land as SFTP
+/// file placement: no remote command, no Dispatcher — and a
+/// storage-only Node is legitimate. The hub side
+/// (`node`/`addr`/`user`/`dir`) pushes consistent `VACUUM INTO`
+/// snapshots to the designated box, keeping the last `keep`. Inert by
+/// default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StorageBoxConfig {
+    /// `storage_box.receive` — receiving enabled on this Node.
+    pub receive: bool,
+    /// `storage_box.dir` — the snapshot directory: the box's local
+    /// receive directory when receiving; the remote directory on the
+    /// box (relative to the SSH user's home, or absolute) when pushing.
+    pub dir: Option<String>,
+    /// `storage_box.node` — the designated box Node's name: its ssh key
+    /// and pinned host keys come from the #64 stores.
+    pub node: Option<String>,
+    /// `storage_box.addr` — the box's reachable address (tailnet name,
+    /// hostname, or IP literal).
+    pub addr: Option<String>,
+    /// `storage_box.user` — the dedicated ssh user on the box.
+    pub user: Option<String>,
+    /// `storage_box.keep` — snapshots kept on the box.
+    pub keep: usize,
+    /// `storage_box.interval_s` — push cadence in seconds.
+    pub interval_s: f64,
 }
 
 /// CLI flags overriding config file; every field mirrors [`Config`] key
@@ -216,7 +260,8 @@ pub struct Resolution {
 /// A human-readable reason for refusing the config: an `[[engines]]` entry
 /// with an unknown id, duplicate id, or empty url, an empty engines
 /// array, or a `[[repos]]` entry with an unsafe/duplicate name or an
-/// empty/missing path. Degrading values never error — they warn
+/// empty/missing path, or a malformed `[storage_box]` section.
+/// Degrading values never error — they warn
 /// (ADR-0003).
 ///
 /// # Examples
@@ -248,8 +293,14 @@ pub fn resolve(
             }
         },
     };
+    // Storage box (#93): resolved before engines — receiving enabled
+    // admits the storage-only `engines = []` shape.
+    let storage_box = resolve_storage_box(file.storage_box.as_ref(), &mut warnings)?;
     let legacy_keys = file.engine.is_some() || file.basalt_url.is_some();
     let mut engines = match file.engines.as_deref() {
+        // A storage-only Node is legitimate (spec #57 §Hub Node
+        // redefinition): receiving enabled admits the empty array.
+        Some([]) if storage_box.receive => Vec::new(),
         Some([]) => {
             return Err("engines: empty array; declare at least one [[engines]] entry".to_owned());
         }
@@ -301,7 +352,7 @@ pub fn resolve(
     // CLI flags stay shorthand for a sole entry (ticket #60): they override
     // the first entry; an invalid flag value degrades to the default, not
     // the file's (ADR-0003).
-    if flags.engine.is_some() {
+    if flags.engine.is_some() && !engines.is_empty() {
         engines[0].id = normalize_engine(
             &str_key(
                 flags.engine.as_deref(),
@@ -313,7 +364,7 @@ pub fn resolve(
             &mut warnings,
         );
     }
-    if flags.basalt_url.is_some() {
+    if flags.basalt_url.is_some() && !engines.is_empty() {
         engines[0].url = str_key(
             flags.basalt_url.as_deref(),
             None,
@@ -462,9 +513,109 @@ pub fn resolve(
             agent,
             repos,
             alerts,
+            storage_box,
         },
         warnings,
         non_loopback_host,
+    })
+}
+
+/// Resolve the `[storage_box]` section (spec #57 §Hub, #93): the box-side
+/// receiving gate and the hub-side snapshot-push target. Boundary-strict:
+/// a half-designated push section would silently disable backups, and the
+/// push fields ride an ssh target and sftp batch lines, so their charsets
+/// are whitelisted here (the pusher re-checks at spawn time).
+fn resolve_storage_box(
+    section: Option<&StorageBoxFileSection>,
+    warnings: &mut Vec<String>,
+) -> Result<StorageBoxConfig, String> {
+    let (receive, dir, node, addr, user, keep) = match section {
+        Some(s) => (
+            s.receive.unwrap_or(false),
+            s.dir.clone(),
+            s.node.clone(),
+            s.addr.clone(),
+            s.user.clone(),
+            s.keep,
+        ),
+        None => (false, None, None, None, None, None),
+    };
+    if let Some(dir) = &dir {
+        // The dir rides sftp batch lines (space-separated, no quoting)
+        // and the ssh target text: control characters, whitespace, glob
+        // characters, and a leading `-` can never ride it.
+        let bad = dir.is_empty()
+            || dir
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '*' | '?' | '['))
+            || dir.starts_with('-');
+        if bad {
+            return Err(
+                "storage_box.dir: expected a non-empty path without control \
+                 characters, whitespace, glob characters, or a leading `-`"
+                    .to_owned(),
+            );
+        }
+    }
+    // Box side: receiving enabled requires the receive directory.
+    if receive && dir.is_none() {
+        return Err("storage_box.receive requires storage_box.dir".to_owned());
+    }
+    // Hub side: the push role is all-or-nothing — `dir` is shared with
+    // the receive role, so the designation fields carry the check.
+    let push = [node.is_some(), addr.is_some(), user.is_some()];
+    if push.iter().any(|&p| p) && (!push.iter().all(|&p| p) || dir.is_none()) {
+        return Err(
+            "storage_box: the push role needs node, addr, user and dir together".to_owned(),
+        );
+    }
+    // A dir that neither receives nor pushes does nothing — say so
+    // rather than sit on it silently (the hub_token precedent).
+    if dir.is_some() && !receive && node.is_none() {
+        warnings.push(
+            "storage_box.dir is set but neither receive nor a push designation is active; inert"
+                .to_owned(),
+        );
+    }
+    if let (Some(node), Some(addr), Some(user)) = (&node, &addr, &user) {
+        crate::secrets::validate_name(node, "storage_box.node")
+            .map_err(|e| format!("storage_box.node: {e}"))?;
+        crate::ssh::validate_addr(addr).map_err(|e| format!("storage_box.addr: {e}"))?;
+        crate::ssh::validate_user(user).map_err(|e| format!("storage_box.user: {e}"))?;
+    }
+    let keep = match keep {
+        Some(0) => {
+            warnings.push(format!(
+                "storage_box.keep: 0 would prune the box empty each push; \
+                 using default {DEFAULT_BOX_KEEP}"
+            ));
+            DEFAULT_BOX_KEEP
+        }
+        Some(k) => k,
+        None => DEFAULT_BOX_KEEP,
+    };
+    let interval_s = float_key(
+        None,
+        section.and_then(|s| s.interval_s),
+        DEFAULT_BOX_INTERVAL_S,
+        "storage_box.interval_s",
+        |t| {
+            if t.is_finite() && t > 0.0 {
+                None
+            } else {
+                Some("must be positive and finite")
+            }
+        },
+        warnings,
+    );
+    Ok(StorageBoxConfig {
+        receive,
+        dir,
+        node,
+        addr,
+        user,
+        keep,
+        interval_s,
     })
 }
 
@@ -602,7 +753,7 @@ fn path_key(
 
 /// Expand leading `~` to home directory; `None` when path starts with `~`
 /// but no home directory known.
-fn expand_tilde(path: &str) -> Option<PathBuf> {
+pub(crate) fn expand_tilde(path: &str) -> Option<PathBuf> {
     if path == "~" {
         std::env::home_dir()
     } else if let Some(rest) = path.strip_prefix("~/") {
@@ -1019,6 +1170,7 @@ struct FileConfig {
     agent: Option<AgentFileSection>,
     repos: Option<Vec<RepoFileEntry>>,
     alerts: Option<BTreeMap<String, AlertRuleFile>>,
+    storage_box: Option<StorageBoxFileSection>,
 }
 
 /// One `[[engines]]` table: `id` and `url` both required, unknown keys
@@ -1048,6 +1200,20 @@ struct RepoFileEntry {
     name: Option<String>,
     path: Option<String>,
     auto_start: Option<bool>,
+}
+
+/// One `[storage_box]` table: every key optional, unknown keys rejected
+/// (the whole file degrades like any malformed one).
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageBoxFileSection {
+    receive: Option<bool>,
+    dir: Option<String>,
+    node: Option<String>,
+    addr: Option<String>,
+    user: Option<String>,
+    keep: Option<usize>,
+    interval_s: Option<f64>,
 }
 
 /// One `[alerts.<rule>]` table: every key optional (a missing key takes
@@ -1231,6 +1397,15 @@ mod tests {
                 },
                 repos: vec![],
                 alerts: AlertsConfig::with_defaults(),
+                storage_box: StorageBoxConfig {
+                    receive: false,
+                    dir: None,
+                    node: None,
+                    addr: None,
+                    user: None,
+                    keep: DEFAULT_BOX_KEEP,
+                    interval_s: DEFAULT_BOX_INTERVAL_S,
+                },
             }
         );
         assert!(r.warnings.is_empty());
@@ -2023,5 +2198,79 @@ mod tests {
         )
         .expect_err("flag-induced duplicate refuses");
         assert!(e.contains("ollama"), "{e}");
+    }
+
+    #[test]
+    fn storage_box_push_section_resolves_with_defaults() {
+        let toml = "\
+[storage_box]
+node = \"nas\"
+addr = \"10.0.0.20\"
+user = \"boxuser\"
+dir = \"snapshots\"
+";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        let sb = &r.config.storage_box;
+        assert!(!sb.receive);
+        assert_eq!(sb.node.as_deref(), Some("nas"));
+        assert_eq!(sb.addr.as_deref(), Some("10.0.0.20"));
+        assert_eq!(sb.user.as_deref(), Some("boxuser"));
+        assert_eq!(sb.dir.as_deref(), Some("snapshots"));
+        assert_eq!(sb.keep, DEFAULT_BOX_KEEP);
+        assert_eq!(sb.interval_s, DEFAULT_BOX_INTERVAL_S);
+        assert!(r.warnings.is_empty());
+    }
+
+    #[test]
+    fn storage_box_partial_push_section_refuses() {
+        // A half-designated push would silently disable backups.
+        let toml = "[storage_box]\nnode = \"nas\"\n";
+        let e = resolve(Some(toml), &Flags::default(), &defaults())
+            .expect_err("half-designated push refuses");
+        assert!(e.contains("node, addr, user and dir"), "{e}");
+    }
+
+    #[test]
+    fn storage_box_receive_requires_dir() {
+        let toml = "[storage_box]\nreceive = true\n";
+        let e = resolve(Some(toml), &Flags::default(), &defaults())
+            .expect_err("receive without dir refuses");
+        assert!(e.contains("dir"), "{e}");
+    }
+
+    #[test]
+    fn storage_box_receive_admits_the_storage_only_shape() {
+        // A storage-only Node is legitimate (spec #57 §Hub Node
+        // redefinition): receiving enabled admits `engines = []`.
+        let toml = "engines = []\n[storage_box]\nreceive = true\ndir = \"snapshots\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert!(r.config.engines.is_empty());
+        assert!(r.config.storage_box.receive);
+    }
+
+    #[test]
+    fn storage_box_bad_values_refuse() {
+        // Shell metacharacters can never ride the ssh target...
+        let toml = "[storage_box]\nnode = \"nas\"\naddr = \"10.0.0.20; rm -rf /\"\nuser = \"u\"\ndir = \"d\"\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
+        // ...nor a newline in the dir (it rides sftp batch lines).
+        let toml = "[storage_box]\nreceive = true\ndir = \"snap\\nshots\"\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
+        // ...nor an unsafe node name.
+        let toml =
+            "[storage_box]\nnode = \"../etc\"\naddr = \"10.0.0.20\"\nuser = \"u\"\ndir = \"d\"\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
+    }
+
+    #[test]
+    fn storage_box_keep_zero_degrades_to_default() {
+        let toml = "[storage_box]\nnode = \"nas\"\naddr = \"10.0.0.20\"\nuser = \"u\"\ndir = \"d\"\nkeep = 0\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.storage_box.keep, DEFAULT_BOX_KEEP);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("keep")),
+            "{:?}",
+            r.warnings
+        );
     }
 }

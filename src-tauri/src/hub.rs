@@ -148,7 +148,7 @@ impl HubContext {
 }
 
 /// Registry file name under the Hub secrets dir (`hub/pairing.json`).
-const REGISTRY_FILE: &str = "pairing.json";
+pub(crate) const REGISTRY_FILE: &str = "pairing.json";
 
 /// One pairing registry record: a minted ingest token and its Node
 /// pin — `None` until the first ingest pins it (#91).
@@ -197,9 +197,17 @@ impl TokenRegistry {
     /// Registry under the platform config dir's Hub secrets store.
     pub fn open_default() -> Self {
         Self {
-            path: config::secrets_dir().map(|dir| dir.join("hub").join(REGISTRY_FILE)),
+            path: Self::default_path(),
             lock: Mutex::new(()),
         }
+    }
+
+    /// Path of the registry file under the platform config dir — the
+    /// snapshot push (#93) syncs it to the Storage box at snapshot time
+    /// (spec #57 §Hub pairing); `None` when the platform provides no
+    /// config dir.
+    pub fn default_path() -> Option<PathBuf> {
+        config::secrets_dir().map(|dir| dir.join("hub").join(REGISTRY_FILE))
     }
 
     /// Registry at `path` — the file is created on first write

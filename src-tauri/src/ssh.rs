@@ -362,7 +362,7 @@ fn normalize_fingerprint(delivered: &str) -> Result<String, SshError> {
 /// Validate a Node address: hostname / IP literal / tailnet name only.
 /// Whitelisted so shell metacharacters can never ride a known_hosts line
 /// or the `user@addr` target.
-fn validate_addr(addr: &str) -> Result<(), SshError> {
+pub(crate) fn validate_addr(addr: &str) -> Result<(), SshError> {
     let valid = !addr.is_empty()
         && addr.len() <= 253
         && addr
@@ -380,7 +380,7 @@ fn validate_addr(addr: &str) -> Result<(), SshError> {
 
 /// Validate an SSH username: `[A-Za-z0-9_.-]` only, so no shell
 /// metacharacter can appear in the `user@addr` target.
-fn validate_user(user: &str) -> Result<(), SshError> {
+pub(crate) fn validate_user(user: &str) -> Result<(), SshError> {
     let valid = !user.is_empty()
         && user.len() <= 32
         && user
@@ -498,6 +498,42 @@ pub fn generate_keypair(node: &str) -> Result<NodeKeyPair, SshError> {
     result
 }
 
+/// The shared client posture (#38/#64): the flag groups every
+/// Hub→Node connection carries — null ssh_config, non-interactive
+/// keys-only auth, pinned-only host keys with strict checking,
+/// key-only identities by 0600 store path, no agent forwarding,
+/// bounded connect. `no_pty` adds `-T` (ssh-only — sftp allocates no
+/// pty). Every option keyword rides its own `-o`: ssh parses a bare
+/// token as the hostname, not an option.
+fn posture_opts(identity: &Path, known_hosts: &Path, no_pty: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        OsString::from("-F"),
+        OsString::from(null_device()),
+        OsString::from("-o"),
+        OsString::from("BatchMode=yes"),
+        OsString::from("-o"),
+        OsString::from("StrictHostKeyChecking=yes"),
+        OsString::from("-o"),
+        OsString::from(format!("UserKnownHostsFile={}", known_hosts.display())),
+        OsString::from("-o"),
+        OsString::from(format!("GlobalKnownHostsFile={}", null_device())),
+        OsString::from("-o"),
+        OsString::from("IdentitiesOnly=yes"),
+        OsString::from("-o"),
+        OsString::from("ForwardAgent=no"),
+        OsString::from("-o"),
+        OsString::from("ClearAllForwardings=yes"),
+        OsString::from("-o"),
+        OsString::from("ConnectTimeout=10"),
+    ];
+    if no_pty {
+        args.push(OsString::from("-T"));
+    }
+    args.push(OsString::from("-i"));
+    args.push(identity.as_os_str().to_owned());
+    args
+}
+
 /// The hardened argument vector for one ssh invocation (without the
 /// program name). Every flag group is a #38/#64 posture rule:
 ///
@@ -522,32 +558,24 @@ pub fn ssh_args(
     known_hosts: &Path,
     command: Option<&str>,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![
-        OsString::from("-F"),
-        OsString::from(null_device()),
-        OsString::from("-o"),
-        OsString::from("BatchMode=yes"),
-        OsString::from("StrictHostKeyChecking=yes"),
-        OsString::from("-o"),
-        OsString::from(format!("UserKnownHostsFile={}", known_hosts.display())),
-        OsString::from("-o"),
-        OsString::from(format!("GlobalKnownHostsFile={}", null_device())),
-        OsString::from("-o"),
-        OsString::from("IdentitiesOnly=yes"),
-        OsString::from("-o"),
-        OsString::from("ForwardAgent=no"),
-        OsString::from("-o"),
-        OsString::from("ClearAllForwardings=yes"),
-        OsString::from("-o"),
-        OsString::from("ConnectTimeout=10"),
-        OsString::from("-T"),
-        OsString::from("-i"),
-        identity.as_os_str().to_owned(),
-        OsString::from(format!("{}@{}", target.user, target.addr)),
-    ];
+    let mut args = posture_opts(identity, known_hosts, true);
+    args.push(OsString::from(format!("{}@{}", target.user, target.addr)));
     if let Some(command) = command {
         args.push(OsString::from(command));
     }
+    args
+}
+
+/// The hardened argument vector for one sftp invocation (#93): the
+/// [`ssh_args`] posture minus `-T`, plus `-b -` — the batch rides
+/// stdin. sftp carries no remote command at all: the box executes
+/// nothing of ours; batch lines are protocol verbs (put/ls/rm/mkdir/
+/// chmod), never a shell command.
+pub fn sftp_args(target: &SshTarget, identity: &Path, known_hosts: &Path) -> Vec<OsString> {
+    let mut args = posture_opts(identity, known_hosts, false);
+    args.push(OsString::from("-b"));
+    args.push(OsString::from("-"));
+    args.push(OsString::from(format!("{}@{}", target.user, target.addr)));
     args
 }
 
@@ -1007,6 +1035,27 @@ mod tests {
         assert!(has("ClearAllForwardings=yes"));
         assert!(has("ConnectTimeout=10"));
         assert!(has("-T"));
+        // Every option keyword rides its own `-o`: ssh parses a bare
+        // token as the hostname, not an option (the #93 fix — a missing
+        // `-o` turned StrictHostKeyChecking into the connect target).
+        for keyword in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "IdentitiesOnly=yes",
+            "ForwardAgent=no",
+            "ClearAllForwardings=yes",
+            "ConnectTimeout=10",
+        ] {
+            let i = joined.iter().position(|a| a == keyword).expect(keyword);
+            assert_eq!(joined[i - 1], "-o", "{keyword} missing its -o");
+        }
+        for prefix in ["UserKnownHostsFile=", "GlobalKnownHostsFile="] {
+            let i = joined
+                .iter()
+                .position(|a| a.starts_with(prefix))
+                .expect(prefix);
+            assert_eq!(joined[i - 1], "-o", "{prefix} missing its -o");
+        }
         let i = joined.iter().position(|a| a == "-i").expect("-i present");
         assert_eq!(joined[i + 1], "/secrets/hub/nodes/node-a.key");
         // Target + fixed command last; the command is a single argv element.

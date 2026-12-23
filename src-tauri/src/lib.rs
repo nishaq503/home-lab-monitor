@@ -24,6 +24,7 @@ pub mod server;
 pub mod shell;
 pub mod slack;
 pub mod ssh;
+pub mod storage_box;
 pub mod store;
 pub mod stub;
 pub mod verb_adapters;
