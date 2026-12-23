@@ -63,11 +63,12 @@ definitely see is the app's first launch.
   `~/Library/Application Support/home-lab-monitor/config.toml` does not
   exist.
 - Three questions:
-  - **Basalt URL** — the LAN address from the prerequisites.
+  - **Engines** — keep `basalt` selected and enter the LAN address from
+    the prerequisites; **Add engine** walks a multi-Engine setup.
   - **Node name** — defaults to this machine's hostname; keep it unless
     testing renaming.
   - **Start at login** — leave unchecked (opt-in; not under test here).
-- Click **Test connection** → expect "Connected." when Basalt is
+- Click **Test** on the engine row → expect "Connected." when Basalt is
   reachable. A failure here is not fatal: **Finish** and **Skip** both
   work regardless (the test is informational).
 

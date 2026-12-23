@@ -12,12 +12,11 @@
       <p class="sub">Three questions to start monitoring. Change any of them later in Settings.</p>
 
       <div class="q">
-        <label for="basalt-url">1 · Basalt URL</label>
-        <div class="row">
-          <input id="basalt-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8080" />
-          <button id="test" type="button">Test connection</button>
-        </div>
-        <p class="hint" id="test-status" aria-live="polite"></p>
+        <label>1 · Engines</label>
+        <div id="engine-list"></div>
+        <button id="add-engine" type="button" class="ghost">Add engine</button>
+        <p class="hint" id="engine-status" aria-live="polite"></p>
+        <p class="hint">One entry per Engine you serve — add as many as you run.</p>
       </div>
 
       <div class="q">
@@ -46,21 +45,13 @@
 
       invoke("wizard_initial")
         .then((s) => {
-          $("basalt-url").value = s.basaltUrl;
+          renderEngines($("engine-list"), s.engines, s.engineIds);
+          wireAddEngine($("add-engine"), $("engine-list"), s.engineIds);
+          wireEngineTests($("engine-list"), $("engine-status"));
           $("node-name").value = s.nodeName;
           $("autostart").checked = s.autostart;
         })
         .catch((e) => setStatus($("error"), String(e), "bad"));
-
-      $("test").addEventListener("click", async () => {
-        setStatus($("test-status"), "Testing…");
-        try {
-          await invoke("wizard_test", { basaltUrl: $("basalt-url").value });
-          setStatus($("test-status"), "Connected.", "ok");
-        } catch (e) {
-          setStatus($("test-status"), String(e), "bad");
-        }
-      });
 
       $("wizard").addEventListener("submit", (ev) => {
         ev.preventDefault();
@@ -81,7 +72,7 @@
             skip
               ? { autostart: false }
               : {
-                  basaltUrl: $("basalt-url").value,
+                  engines: collectEngines($("engine-list")),
                   nodeName: $("node-name").value,
                   autostart: $("autostart").checked,
                 },

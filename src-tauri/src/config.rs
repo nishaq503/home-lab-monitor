@@ -71,6 +71,16 @@ pub struct EngineEntry {
     pub url: String,
 }
 
+/// Engine entry as entered through the shell UI (ticket #67): raw id +
+/// url, validated by [`validate_engines`] into an [`EngineEntry`].
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct EngineInput {
+    /// Engine id as picked in the UI (registry vocabulary).
+    pub id: String,
+    /// Engine base URL as typed.
+    pub url: String,
+}
+
 /// Agent-control gate + harness pin (`[agent]`, ADR-0009). Inert by
 /// default: a Node runs the Bridge only with `enabled = true`, and only
 /// headless — the Bridge rides `--headless`.
@@ -225,7 +235,11 @@ pub fn resolve(
                         .to_owned(),
                 );
             }
-            validate_engine_entries(entries)?
+            let pairs: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|e| (e.id.as_str(), e.url.as_str()))
+                .collect();
+            validate_engine_pairs(&pairs)?
         }
         None => {
             if legacy_keys {
@@ -284,14 +298,7 @@ pub fn resolve(
         .trim_end_matches('/')
         .to_owned();
     }
-    if let Some(dup) = engines.iter().enumerate().find_map(|(i, e)| {
-        engines[i + 1..]
-            .iter()
-            .any(|other| other.id == e.id)
-            .then(|| e.id.clone())
-    }) {
-        return Err(format!("engines: duplicate entry \"{dup}\""));
-    }
+    refuse_duplicate_engines(&engines)?;
     let agent = match file.agent.as_ref() {
         Some(section) => AgentConfig {
             enabled: section.enabled.unwrap_or(false),
@@ -410,21 +417,23 @@ fn normalize_engine(raw: &str, warnings: &mut Vec<String>) -> String {
     }
 }
 
-/// Validate `[[engines]]` file entries: registry ids (case-normalized),
-/// non-empty urls. A declared Engine the monitor cannot collect must not
-/// be silently dropped (ticket #60) — hence hard errors. Duplicate ids
-/// are checked in [`resolve`] after flag overrides.
-fn validate_engine_entries(entries: &[EngineFileEntry]) -> Result<Vec<EngineEntry>, String> {
+/// Validate engine entries from either source — `[[engines]]` file
+/// entries or shell-UI input (ticket #67): registry ids
+/// (case-normalized), non-empty urls. A declared Engine the monitor
+/// cannot collect must not be silently dropped (ticket #60) — hence hard
+/// errors. Duplicate ids are checked separately (in [`resolve`] after
+/// flag overrides, in [`validate_engines`] for UI input).
+fn validate_engine_pairs(entries: &[(&str, &str)]) -> Result<Vec<EngineEntry>, String> {
     let mut engines = Vec::with_capacity(entries.len());
-    for (i, entry) in entries.iter().enumerate() {
-        let id = entry.id.to_lowercase();
+    for (i, (raw_id, raw_url)) in entries.iter().enumerate() {
+        let id = raw_id.to_lowercase();
         if !ENGINES.contains(&id.as_str()) {
             return Err(format!(
                 "engines[{i}]: unknown engine \"{id}\"; known ids: {}",
                 ENGINES.join(", ")
             ));
         }
-        let url = entry.url.trim();
+        let url = raw_url.trim();
         if url.is_empty() {
             return Err(format!("engines[{i}] (\"{id}\"): url is empty"));
         }
@@ -433,6 +442,41 @@ fn validate_engine_entries(entries: &[EngineFileEntry]) -> Result<Vec<EngineEntr
             url: url.trim_end_matches('/').to_owned(),
         });
     }
+    Ok(engines)
+}
+
+/// Refuse duplicate engine ids — the file path checks after flag
+/// overrides ([`resolve`]), the UI path right away ([`validate_engines`]).
+fn refuse_duplicate_engines(engines: &[EngineEntry]) -> Result<(), String> {
+    if let Some(dup) = engines.iter().enumerate().find_map(|(i, e)| {
+        engines[i + 1..]
+            .iter()
+            .any(|other| other.id == e.id)
+            .then(|| e.id.clone())
+    }) {
+        return Err(format!("engines: duplicate entry \"{dup}\""));
+    }
+    Ok(())
+}
+
+/// Validate engine entries entered through the shell UI (settings save,
+/// wizard finish — ticket #67): the `[[engines]]` file rules, shared so
+/// the UI never grows a second validation vocabulary — at least one
+/// engine, registry ids, non-empty urls, no duplicates.
+///
+/// # Errors
+///
+/// Human-readable reason naming the offending entry, like the file path.
+pub fn validate_engines(entries: &[EngineInput]) -> Result<Vec<EngineEntry>, String> {
+    if entries.is_empty() {
+        return Err("engines: empty; declare at least one engine".to_owned());
+    }
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.url.as_str()))
+        .collect();
+    let engines = validate_engine_pairs(&pairs)?;
+    refuse_duplicate_engines(&engines)?;
     Ok(engines)
 }
 
@@ -626,15 +670,19 @@ pub fn load_from(
     })
 }
 
-/// Merge the two general-tier keys (`basalt_url`, `node_name`) into
+/// Merge the general tier (Node name + the `[[engines]]` block) into
 /// existing `config.toml` text (ticket #19, ADR-0003: "saves merge into
-/// the file, preserving hand-edited advanced keys"). Line-based text
-/// surgery, not a re-serialize: each general key is replaced in place
-/// (canonical `key = "value"` form) or inserted at the end of the
+/// the file, preserving hand-edited advanced keys"; ticket #67: the
+/// `[[engines]]` block replaces the legacy `engine`/`basalt_url` keys,
+/// which a save drops — keeping them would load as "legacy keys ignored").
+/// Line-based text surgery, not a re-serialize: `node_name` is replaced in
+/// place (canonical `key = "value"` form) or inserted at the end of the
 /// top-level region — before the first table header — so advanced keys,
-/// comments, and layout survive verbatim. A missing or blank file becomes
-/// a fresh two-key document.
-pub fn merge_general(existing: Option<&str>, basalt_url: &str, node_name: &str) -> String {
+/// comments, and layout survive verbatim; the `[[engines]]` block (only
+/// the canonical `[[engines]]` header form is recognized) is replaced in
+/// place or inserted the same way. Comments inside a replaced block do
+/// not survive. A missing or blank file becomes a fresh document.
+pub fn merge_general(existing: Option<&str>, engines: &[EngineEntry], node_name: &str) -> String {
     let mut lines: Vec<String> = match existing {
         Some(text) if !text.trim().is_empty() => {
             let mut v: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -651,24 +699,86 @@ pub fn merge_general(existing: Option<&str>, basalt_url: &str, node_name: &str) 
         .iter()
         .position(|l| l.trim_start().starts_with('['))
         .unwrap_or(lines.len());
-    for (key, value) in [("basalt_url", basalt_url), ("node_name", node_name)] {
-        let line = format!("{} = {}", key, toml_string(value));
+    // Legacy keys die with the [[engines]] block that replaces them.
+    for key in ["engine", "basalt_url"] {
         if let Some(at) = lines
             .iter()
             .take(region_end)
             .position(|l| is_key_line(l, key))
         {
-            lines[at] = line;
-        } else {
-            lines.insert(region_end, line);
-            region_end += 1;
+            lines.remove(at);
+            region_end -= 1;
         }
+    }
+    let node_line = format!("node_name = {}", toml_string(node_name));
+    if let Some(at) = lines
+        .iter()
+        .take(region_end)
+        .position(|l| is_key_line(l, "node_name"))
+    {
+        lines[at] = node_line;
+    } else {
+        lines.insert(region_end, node_line);
+        region_end += 1;
+    }
+    let block = engines_block(engines);
+    // An inline `engines = [...]` declaration counts as the old block too.
+    let header_at = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("[[engines]]"));
+    let inline_at = lines
+        .iter()
+        .take(region_end)
+        .position(|l| is_key_line(l, "engines"));
+    let at = match (header_at, inline_at) {
+        (Some(start), _) => {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|l| {
+                    let t = l.trim_start();
+                    t.starts_with('[') && !t.starts_with("[[engines]]")
+                })
+                .map_or(lines.len(), |p| start + 1 + p);
+            lines.splice(start..end, block.iter().cloned());
+            start + block.len()
+        }
+        (None, Some(at)) => {
+            lines.splice(at..at + 1, block.iter().cloned());
+            at + block.len()
+        }
+        (None, None) => {
+            if region_end > 0 && !lines[region_end - 1].trim().is_empty() {
+                lines.insert(region_end, String::new());
+                region_end += 1;
+            }
+            lines.splice(region_end..region_end, block.iter().cloned());
+            region_end + block.len()
+        }
+    };
+    // Keep a blank line between the block and whatever follows it.
+    if at < lines.len() && !lines[at].trim().is_empty() {
+        lines.insert(at, String::new());
     }
     let mut out = lines.join("\n");
     if !out.ends_with('\n') {
         out.push('\n');
     }
     out
+}
+
+/// The `[[engines]]` block text for `engines`: canonical table form,
+/// entries separated by a blank line.
+fn engines_block(engines: &[EngineEntry]) -> Vec<String> {
+    let mut block = Vec::with_capacity(engines.len() * 4);
+    for (i, e) in engines.iter().enumerate() {
+        if i > 0 {
+            block.push(String::new());
+        }
+        block.push("[[engines]]".to_owned());
+        block.push(format!("id = {}", toml_string(&e.id)));
+        block.push(format!("url = {}", toml_string(&e.url)));
+    }
+    block
 }
 
 /// True when `line` assigns top-level `key` (`key = ...`, any indent or
@@ -696,20 +806,20 @@ fn toml_string(value: &str) -> String {
     out
 }
 
-/// Save the general-tier keys to `config.toml` at `path`: read the
-/// existing text (missing file → fresh document), [`merge_general`], write
-/// back, creating parent directories.
+/// Save the general tier to `config.toml` at `path`: read the existing
+/// text (missing file → fresh document), [`merge_general`], write back,
+/// creating parent directories.
 ///
 /// # Errors
 ///
 /// Read or write failure — message names the path and the OS error.
-pub fn save_general(path: &Path, basalt_url: &str, node_name: &str) -> Result<(), String> {
+pub fn save_general(path: &Path, engines: &[EngineEntry], node_name: &str) -> Result<(), String> {
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let merged = merge_general(existing.as_deref(), basalt_url, node_name);
+    let merged = merge_general(existing.as_deref(), engines, node_name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -916,6 +1026,13 @@ mod tests {
         Defaults {
             db_path: "/var/lib/home-lab-monitor/monitor.db".into(),
             node_name: "test-node".into(),
+        }
+    }
+
+    fn eng(id: &str, url: &str) -> EngineEntry {
+        EngineEntry {
+            id: id.to_owned(),
+            url: url.to_owned(),
         }
     }
 
@@ -1380,13 +1497,14 @@ mod tests {
         assert!(parse_flags(&args(&["--http-timeout", "nan-x"])).is_err());
     }
 
-    // --- ticket #19: settings merge-save (general tier → file) ---
+    // --- ticket #19 + #67: settings merge-save (general tier → file) ---
 
     #[test]
     fn merge_general_creates_document_when_no_file() {
+        let engines = vec![eng("basalt", "http://basalt.lan:8080")];
         assert_eq!(
-            merge_general(None, "http://basalt.lan:8080", "lab-node"),
-            "basalt_url = \"http://basalt.lan:8080\"\nnode_name = \"lab-node\"\n"
+            merge_general(None, &engines, "lab-node"),
+            "node_name = \"lab-node\"\n\n[[engines]]\nid = \"basalt\"\nurl = \"http://basalt.lan:8080\"\n"
         );
     }
 
@@ -1394,37 +1512,70 @@ mod tests {
     fn merge_general_replaces_general_keys_in_place_preserving_the_rest() {
         let existing =
             "# hand-edited\nbasalt_url = \"http://old:1\"\ntick_s = 2\n# tail\nnode_name=\"x\"\n";
-        let merged = merge_general(Some(existing), "http://new:2", "lab-node");
+        let merged = merge_general(Some(existing), &[eng("basalt", "http://new:2")], "lab-node");
         assert_eq!(
             merged,
-            "# hand-edited\nbasalt_url = \"http://new:2\"\ntick_s = 2\n# tail\nnode_name = \"lab-node\"\n"
+            "# hand-edited\ntick_s = 2\n# tail\nnode_name = \"lab-node\"\n\n[[engines]]\nid = \"basalt\"\nurl = \"http://new:2\"\n"
         );
     }
 
     #[test]
     fn merge_general_inserts_missing_keys_before_first_table() {
         let existing = "tick_s = 1.5\n[extra]\nx = 1\n";
-        let merged = merge_general(Some(existing), "http://b:8080", "n");
+        let merged = merge_general(Some(existing), &[eng("basalt", "http://b:8080")], "n");
         assert_eq!(
             merged,
-            "tick_s = 1.5\nbasalt_url = \"http://b:8080\"\nnode_name = \"n\"\n[extra]\nx = 1\n"
+            "tick_s = 1.5\nnode_name = \"n\"\n\n[[engines]]\nid = \"basalt\"\nurl = \"http://b:8080\"\n\n[extra]\nx = 1\n"
         );
     }
 
     #[test]
     fn merge_general_treats_blank_file_as_new() {
         assert_eq!(
-            merge_general(Some("  \n"), "http://b:8080", "n"),
-            "basalt_url = \"http://b:8080\"\nnode_name = \"n\"\n"
+            merge_general(Some("  \n"), &[eng("basalt", "http://b:8080")], "n"),
+            "node_name = \"n\"\n\n[[engines]]\nid = \"basalt\"\nurl = \"http://b:8080\"\n"
         );
     }
 
     #[test]
     fn merge_general_escapes_quotes_and_backslashes() {
-        let merged = merge_general(None, "http://a\"b", "n\\ode");
+        let merged = merge_general(None, &[eng("basalt", "http://a\"b")], "n\\ode");
         assert_eq!(
             merged,
-            "basalt_url = \"http://a\\\"b\"\nnode_name = \"n\\\\ode\"\n"
+            "node_name = \"n\\\\ode\"\n\n[[engines]]\nid = \"basalt\"\nurl = \"http://a\\\"b\"\n"
+        );
+    }
+
+    #[test]
+    fn merge_general_replaces_an_existing_engines_block_in_place() {
+        let existing = "# engines below\ntick_s = 2\n\n[[engines]]\nid = \"basalt\"\nurl = \"http://old:1\"\n\n[[engines]]\nid = \"ollama\"\nurl = \"http://old:2\"\n\n[agent]\nenabled = true\n";
+        let merged = merge_general(Some(existing), &[eng("vllm", "http://new:8000")], "n");
+        assert_eq!(
+            merged,
+            "# engines below\ntick_s = 2\n\nnode_name = \"n\"\n[[engines]]\nid = \"vllm\"\nurl = \"http://new:8000\"\n\n[agent]\nenabled = true\n"
+        );
+    }
+
+    #[test]
+    fn merge_general_drops_legacy_keys_when_saving_engines() {
+        let existing = "engine = \"basalt\"\nbasalt_url = \"http://basalt.lan:8080\"\ntick_s = 2\n";
+        let merged = merge_general(
+            Some(existing),
+            &[eng("basalt", "http://basalt.lan:8080")],
+            "n",
+        );
+        assert!(!merged.contains("basalt_url"), "{merged}");
+        assert!(!merged.contains("engine ="), "{merged}");
+        // The written file reads back as the declared engines, warning-free.
+        let r = resolve(Some(&merged), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.engines,
+            vec![eng("basalt", "http://basalt.lan:8080")]
+        );
+        assert!(
+            r.warnings.iter().all(|w| !w.contains("legacy")),
+            "{:?}",
+            r.warnings
         );
     }
 
@@ -1452,17 +1603,65 @@ mod tests {
     fn save_general_writes_merged_file_creating_parents() {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("nested").join(CONFIG_FILE_NAME);
-        save_general(&path, "http://b:8080", "n").expect("save");
+        save_general(&path, &[eng("basalt", "http://b:8080")], "n").expect("save");
+        // Second save replaces the engines block, not the file.
+        let engines = vec![
+            eng("basalt", "http://b2:1"),
+            eng("ollama", "http://127.0.0.1:11434"),
+        ];
+        save_general(&path, &engines, "n").expect("save again");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let r = resolve(Some(&text), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.engines, engines);
+        assert_eq!(r.config.node_name, "n");
+    }
+
+    #[test]
+    fn validate_engines_applies_the_file_rules_to_ui_entries() {
+        let ok = validate_engines(&[
+            EngineInput {
+                id: "Basalt".into(),
+                url: "http://127.0.0.1:8080/".into(),
+            },
+            EngineInput {
+                id: "ollama".into(),
+                url: "http://127.0.0.1:11434".into(),
+            },
+        ])
+        .expect("valid entries");
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            "basalt_url = \"http://b:8080\"\nnode_name = \"n\"\n"
+            ok,
+            vec![
+                eng("basalt", "http://127.0.0.1:8080"),
+                eng("ollama", "http://127.0.0.1:11434")
+            ]
         );
-        // Second save merges into the written file, not over it.
-        save_general(&path, "http://b2:1", "n").expect("save again");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            "basalt_url = \"http://b2:1\"\nnode_name = \"n\"\n"
-        );
+        let e = validate_engines(&[EngineInput {
+            id: "nvidia".into(),
+            url: "http://127.0.0.1:1".into(),
+        }])
+        .expect_err("unknown id refuses");
+        assert!(e.contains("nvidia") && e.contains("known ids"), "{e}");
+        let e = validate_engines(&[EngineInput {
+            id: "vllm".into(),
+            url: "  ".into(),
+        }])
+        .expect_err("empty url refuses");
+        assert!(e.contains("vllm"), "{e}");
+        let e = validate_engines(&[
+            EngineInput {
+                id: "ollama".into(),
+                url: "http://127.0.0.1:11434".into(),
+            },
+            EngineInput {
+                id: "Ollama".into(),
+                url: "http://127.0.0.1:11435".into(),
+            },
+        ])
+        .expect_err("duplicate refuses");
+        assert!(e.contains("ollama"), "{e}");
+        let e = validate_engines(&[]).expect_err("empty list refuses");
+        assert!(e.contains("at least one"), "{e}");
     }
 
     // --- ticket #60: [[engines]] array of tables ---

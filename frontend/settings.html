@@ -12,10 +12,13 @@
       <p class="sub">General knobs. Advanced settings stay hand-editable in the config file.</p>
 
       <p class="banner" id="exposure" hidden></p>
+      <p class="banner" id="warnings" hidden></p>
 
       <div class="q">
-        <label for="basalt-url">Basalt URL</label>
-        <input id="basalt-url" type="text" spellcheck="false" />
+        <label>Engines</label>
+        <div id="engine-list"></div>
+        <button id="add-engine" type="button" class="ghost">Add engine</button>
+        <p class="hint" id="engine-status" aria-live="polite"></p>
       </div>
 
       <div class="q">
@@ -32,7 +35,7 @@
         <p class="hint">Applies immediately; effective at the next login.</p>
       </div>
 
-      <p class="hint">Basalt URL and Node name apply after restart.</p>
+      <p class="hint">Engines and Node name apply after restart.</p>
 
       <div class="actions">
         <button id="save" type="submit" class="active">Save</button>
@@ -45,7 +48,9 @@
 
       invoke("settings_load")
         .then((s) => {
-          $("basalt-url").value = s.basaltUrl;
+          renderEngines($("engine-list"), s.engines, s.engineIds);
+          wireAddEngine($("add-engine"), $("engine-list"), s.engineIds);
+          wireEngineTests($("engine-list"), $("engine-status"));
           $("node-name").value = s.nodeName;
           $("autostart").checked = s.autostart;
           if (s.nodeLocked) {
@@ -55,6 +60,10 @@
           if (s.nonLoopback) {
             $("exposure").textContent = `Dashboard exposed on ${s.exposedTarget} — no auth.`;
             $("exposure").hidden = false;
+          }
+          if (s.warnings.length > 0) {
+            $("warnings").textContent = s.warnings.join(" ");
+            $("warnings").hidden = false;
           }
         })
         .catch((e) => setStatus($("status"), String(e), "bad"));
@@ -74,10 +83,10 @@
         $("save").disabled = true;
         try {
           await invoke("settings_save", {
-            basaltUrl: $("basalt-url").value,
+            engines: collectEngines($("engine-list")),
             nodeName: $("node-name").value,
           });
-          setStatus($("status"), "Saved. Restart to apply Basalt URL and Node name.", "ok");
+          setStatus($("status"), "Saved. Restart to apply engines and Node name.", "ok");
         } catch (e) {
           setStatus($("status"), String(e), "bad");
         } finally {

@@ -372,28 +372,46 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
-/// Wizard prefill (ticket #19): resolved defaults for the three
-/// questions — Basalt URL, Node name (hostname), and the autostart
-/// plugin's current state (a fresh machine answers off).
+/// The declared Engines as a JSON payload (ticket #67): the settings and
+/// wizard pages edit the whole list, prefilled from the resolved config.
+fn engines_json(engines: &[config::EngineEntry]) -> Value {
+    json!(
+        engines
+            .iter()
+            .map(|e| json!({"id": e.id, "url": e.url}))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// Wizard prefill (ticket #19, #67): resolved defaults for the questions
+/// — the declared Engines (first run: the default Basalt entry), Node
+/// name (hostname), and the autostart plugin's current state (a fresh
+/// machine answers off) — plus the registry vocabulary for the engine
+/// picker.
 #[tauri::command]
 fn wizard_initial(app: tauri::AppHandle) -> Result<Value, String> {
     let resolution = config::load(&app.state::<ShellState>().flags)?;
     let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     Ok(json!({
-        "basaltUrl": resolution.config.engines[0].url,
+        "engines": engines_json(&resolution.config.engines),
+        "engineIds": collector::ENGINES,
         "nodeName": resolution.config.node_name,
         "autostart": autostart,
     }))
 }
 
-/// Probe `{basalt_url}/health` (ADR-0003) so a wrong Basalt URL surfaces
-/// before the wizard finishes, not after.
+/// Probe the engine's liveness endpoint (ADR-0003; per-engine path from
+/// [`collector::liveness_path`]) so a wrong URL surfaces before the
+/// wizard finishes, not after (ticket #67: any declared Engine).
 #[tauri::command]
-fn wizard_test(app: tauri::AppHandle, basalt_url: &str) -> Result<(), String> {
-    let url = basalt_url.trim();
+fn wizard_test(app: tauri::AppHandle, engine_id: &str, url: &str) -> Result<(), String> {
+    let url = url.trim();
     if url.is_empty() {
-        return Err("Basalt URL is empty".into());
+        return Err("Engine URL is empty".into());
     }
+    let Some(path) = collector::liveness_path(engine_id) else {
+        return Err(format!("unknown engine \"{engine_id}\""));
+    };
     let timeout_s = config::load(&app.state::<ShellState>().flags)?
         .config
         .http_timeout_s;
@@ -401,33 +419,36 @@ fn wizard_test(app: tauri::AppHandle, basalt_url: &str) -> Result<(), String> {
         .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
         .build()
         .into();
-    let health = format!("{}/health", url.trim_end_matches('/'));
+    let probe = format!("{}{}", url.trim_end_matches('/'), path);
     agent
-        .get(&health)
+        .get(&probe)
         .call()
         .map(|_| ())
-        .map_err(|e| format!("{health}: {e}"))
+        .map_err(|e| format!("{probe}: {e}"))
 }
 
-/// Finish the wizard (ticket #19): write the config file — skipped or
-/// empty answers fall back to resolved defaults — enable autostart when
-/// chosen, then take the normal launch path: probe the port, start
-/// collecting in owner mode, open the dashboard, close the wizard.
+/// Finish the wizard (ticket #19, #67): write the config file — skipped
+/// or empty engine answers fall back to the resolved config — enable
+/// autostart when chosen, then take the normal launch path: probe the
+/// port, start collecting in owner mode, open the dashboard, close the
+/// wizard.
 #[tauri::command]
 fn wizard_finish(
     app: tauri::AppHandle,
-    basalt_url: Option<String>,
+    engines: Option<Vec<config::EngineInput>>,
     node_name: Option<String>,
     autostart: bool,
 ) -> Result<(), String> {
     let flags = app.state::<ShellState>().flags.clone();
     let resolution = config::load(&flags)?;
-    let url =
-        trimmed_answer(basalt_url).unwrap_or_else(|| resolution.config.engines[0].url.clone());
+    let entries = match engines.as_deref() {
+        Some(inputs) if !inputs.is_empty() => config::validate_engines(inputs)?,
+        _ => resolution.config.engines.clone(),
+    };
     let node = trimmed_answer(node_name).unwrap_or_else(|| resolution.config.node_name.clone());
 
     let path = config::config_file_path().ok_or("no config directory on this platform")?;
-    config::save_general(&path, &url, &node)?;
+    config::save_general(&path, &entries, &node)?;
     if autostart {
         app.autolaunch().enable().map_err(|e| e.to_string())?;
     }
@@ -465,17 +486,29 @@ fn trimmed_answer(value: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Settings window prefill (ticket #19): current general-tier values,
-/// the Node-name lock (DB stamp exists → disabled), autostart state,
-/// and the non-loopback host guardrail.
+/// Settings window prefill (ticket #19, #67): current general-tier
+/// values — every declared Engine plus the registry vocabulary — the
+/// Node-name lock (DB stamp exists → disabled), autostart state, the
+/// non-loopback host guardrail, and the config's degradation warnings
+/// (a legacy config's translation warning surfaces here).
 #[tauri::command]
 fn settings_load(app: tauri::AppHandle) -> Result<Value, String> {
     let resolution = config::load(&app.state::<ShellState>().flags)?;
     let cfg = &resolution.config;
     let stamped = store::stamped_node_name(&cfg.db_path).map_err(|e| e.to_string())?;
     let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
+    // The exposure banner owns the non-loopback warning; the list
+    // carries the rest (ticket #67).
+    let warnings: Vec<&str> = resolution
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !w.starts_with("host "))
+        .collect();
     Ok(json!({
-        "basaltUrl": cfg.engines[0].url,
+        "engines": engines_json(&cfg.engines),
+        "engineIds": collector::ENGINES,
+        "warnings": warnings,
         "nodeName": stamped.clone().unwrap_or_else(|| cfg.node_name.clone()),
         "nodeLocked": stamped.is_some(),
         "autostart": autostart,
@@ -484,20 +517,25 @@ fn settings_load(app: tauri::AppHandle) -> Result<Value, String> {
     }))
 }
 
-/// Merge-save the general tier into config.toml (ticket #19, ADR-0003):
-/// hand-edited advanced keys survive verbatim. The Node name refuses to
-/// move once the DB stamp exists (rename stays a future operation).
-/// Basalt URL and Node name apply at restart — the UI labels them.
+/// Merge-save the general tier into config.toml (ticket #19, ADR-0003,
+/// #67): the Engines list and Node name; hand-edited advanced keys
+/// survive verbatim (the legacy `engine`/`basalt_url` keys a save
+/// replaces are dropped). Entries are validated with the file's own
+/// rules ([`config::validate_engines`]) — errors surface in the UI. The
+/// Node name refuses to move once the DB stamp exists (rename stays a
+/// future operation). Engines and Node name apply at restart — the UI
+/// labels them.
 #[tauri::command]
-fn settings_save(app: tauri::AppHandle, basalt_url: &str, node_name: &str) -> Result<(), String> {
-    let url = basalt_url.trim();
+fn settings_save(
+    app: tauri::AppHandle,
+    engines: Vec<config::EngineInput>,
+    node_name: &str,
+) -> Result<(), String> {
     let node = node_name.trim();
-    if url.is_empty() {
-        return Err("Basalt URL is empty".into());
-    }
     if node.is_empty() {
         return Err("Node name is empty".into());
     }
+    let entries = config::validate_engines(&engines)?;
     let resolution = config::load(&app.state::<ShellState>().flags)?;
     let stamped =
         store::stamped_node_name(&resolution.config.db_path).map_err(|e| e.to_string())?;
@@ -505,7 +543,7 @@ fn settings_save(app: tauri::AppHandle, basalt_url: &str, node_name: &str) -> Re
         return Err("Node name is locked once stamped into the database".into());
     }
     let path = config::config_file_path().ok_or("no config directory on this platform")?;
-    config::save_general(&path, url, node)
+    config::save_general(&path, &entries, node)
 }
 
 /// Start-at-login toggle (ticket #19): the autostart plugin's state is

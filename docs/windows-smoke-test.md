@@ -61,11 +61,12 @@ Compare the hash against the `SHA256SUMS.txt` line for that file
 - Expect: the **first-run wizard** window. It appears exactly when
   `%APPDATA%\home-lab-monitor\config.toml` does not exist.
 - Three questions:
-  - **Basalt URL** — enter the reachable URL from the prerequisites.
+  - **Engines** — keep `basalt` selected and enter the reachable URL
+    from the prerequisites; **Add engine** walks a multi-Engine setup.
   - **Node name** — defaults to this machine's hostname; keep it unless
     testing renaming.
   - **Start at login** — leave unchecked (opt-in; not under test here).
-- Click **Test connection** → expect "Connected." when Basalt is
+- Click **Test** on the engine row → expect "Connected." when Basalt is
   reachable. A failure here is not fatal: **Finish** and **Skip** both
   work regardless (the test is informational).
 

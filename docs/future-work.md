@@ -290,3 +290,17 @@
   every Engine's latest, and the frozen frontend renders `tick` only.
   Trigger: #74 (collector fan-out) reworks the snapshot `monitor` payload
   for per-engine liveness — surface per-engine ticks in the dashboard then.
+- **Settings can declare Engines the monitor does not poll yet** — #67
+  lets the settings UI and wizard declare several Engines, but the poller
+  stays single on engines[0] (#66) and the tray liveness line still reads
+  the "Basalt" label off the engines[0] snapshot. Trigger: #74
+  (collector fan-out) → per-engine liveness in tray and dashboard.
+- **Engine liveness path map is provisional** — `collector::liveness_path`
+  (the wizard/settings "Test connection") hardcodes the cheapest
+  always-on endpoint per Engine until the per-engine collectors own
+  endpoints. Trigger: #85–88 land collectors.
+- **Comments inside a replaced `[[engines]]` block do not survive a
+  settings save** — #67's `merge_general` replaces the whole block (the
+  UI owns entry order and count); hand-written comments inside it are
+  lost, everything else stays verbatim. Trigger: comment-loss reports →
+  per-entry surgery.

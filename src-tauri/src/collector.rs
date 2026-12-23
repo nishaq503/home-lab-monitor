@@ -82,6 +82,22 @@ pub const ENGINES: &[&str] = &[
     "sglang",
 ];
 
+/// Liveness probe path per engine id for the shell's "Test connection"
+/// (ticket #67): the cheapest always-on endpoint from the spec #57 poll
+/// plan. shortcut: the per-engine collectors (#85-88) own engine
+/// endpoints — fold this map into them when they land.
+pub fn liveness_path(engine: &str) -> Option<&'static str> {
+    match engine {
+        "basalt" => Some("/health"),
+        "ollama" => Some("/api/version"),
+        "llama.cpp" => Some("/health"),
+        "llama.cpp-router" => Some("/models"),
+        "vllm" => Some("/health"),
+        "sglang" => Some("/health"),
+        _ => None,
+    }
+}
+
 /// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
 /// registry; [`BasaltCollector`] only impl in v1).
 ///

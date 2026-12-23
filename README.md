@@ -30,9 +30,9 @@ cargo run --release        # release binary
 cargo run -- --headless    # headless: dashboard only, no window
 ```
 
-The first launch walks a three-question wizard — Basalt URL (with a
-connection test), Node name, start-at-login. The tray menu then shows Node
-name and Basalt liveness, with Show, Settings…, the Start-at-login toggle,
+The first launch walks a three-question wizard — Engines (a registry id
+and URL per entry, with a connection test), Node name, start-at-login.
+The tray menu then shows Node name and Basalt liveness, with Show, Settings…, the Start-at-login toggle,
 and Quit.
 
 ### Installed package (Linux)
@@ -88,9 +88,11 @@ entry.
 Keep `host` on loopback: the dashboard has no auth. A non-loopback host is
 honored but raises a persistent warning (tray tooltip + settings banner).
 There is deliberately no `autostart` key — the OS autostart plugin's state
-(the tray toggle) is truth. The Settings window edits `basalt_url` and
-`node_name` only, merge-saving them into the file and preserving
-hand-edited advanced keys.
+(the tray toggle) is truth. The Settings window edits the `[[engines]]`
+list and `node_name`, merge-saving them into the file and preserving
+hand-edited advanced keys; saving the engine list retires the legacy
+`basalt_url`/`engine` keys, and a legacy config's translation warning
+shows in the window.
 
 ## Desktop app as a systemd user service
 
