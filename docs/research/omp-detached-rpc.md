@@ -10,13 +10,13 @@ pipes and drove the full lifecycle: `ready` → `prompt` → streaming frames �
 `extension_ui_response` → `prompt_result`/`session_settled`, plus mid-turn `abort`/`steer`,
 subagent frames, and clean shutdown. The constraint: **the omp process is strictly
 pipe-owned by its spawner** — when the owning process dies, stdin hits EOF and omp shuts
-down within ~0.5 s. It does *not* outlive the bridge. What survives is the **session**:
+down within ~0.5 s. It does _not_ outlive the bridge. What survives is the **session**:
 omp flushes the transcript on the way out, and a fresh process reopens it losslessly with
 `--resume <id|path>`. A blocked question is **not re-asked and not defaulted** — the
 interrupted tool call is resumed as "outcome unknown" and the session sits idle until the
-bridge prompts again. So the bridge contract is: *own the process while alive; on restart,
+bridge prompts again. So the bridge contract is: _own the process while alive; on restart,
 respawn + `--resume`; treat `prompt_result`/`session_settled` as the sync barriers; re-issue
-anything that was pending at crash time.*
+anything that was pending at crash time._
 
 Method: live probes 2026-12-21 (local; session timestamps UTC 2026-12-22) against the
 installed binary, driven by a throwaway Node driver (`child_process.spawn`, stdio pipes,
@@ -131,7 +131,7 @@ VERIFIED on 19.8.6:
   `{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"call_f4f...","toolName":"bash","startedAt":"...","args":{"command":"echo ownerdeath-probe"}}}`
   followed by
   `{"type":"custom","customType":"tool_approval_requested","data":{"toolCallId":"call_f4f...","toolName":"bash","approvalMode":"always-ask","requestedAt":"..."}}`.
-  A file-watching reporter can therefore detect *blocked-on-approval* from the transcript
+  A file-watching reporter can therefore detect _blocked-on-approval_ from the transcript
   alone. The assistant `toolCall` message entry is likewise written when the call is emitted.
 - **The `ask` tool surfaces through hooks** (#42 item 4 — #42 had this as INFERENCE). A
   trivial extension (`pi.on('tool_call'|'tool_result', …)`) logged
@@ -140,7 +140,7 @@ VERIFIED on 19.8.6:
   observed: `before_agent_start` carries the full user prompt and system prompt. So an
   asked-user **event** for a spool-pull reporter exists via hooks even where RPC is not
   attached.
-- **INFERENCE** — the ask-tool *pending* variant (killed while blocked on the form) follows
+- **INFERENCE** — the ask-tool _pending_ variant (killed while blocked on the form) follows
   the same write path (the `toolCall` message is persisted at emission); not directly
   probed, the approval evidence above is the mechanism.
 
@@ -157,7 +157,7 @@ that spawned one `task` subagent):
 - `steer_subagent` with a bogus id → clean error response
   (`"Subagent not running: nope-not-real"`); `cancel_subagent` bogus id →
   `{"success":true,"data":{"cancelled":false}}`. Verbs exist and validate; steering/cancelling
-  a *live* subagent was not probed (UNKNOWN — cheap to add in #53 harness).
+  a _live_ subagent was not probed (UNKNOWN — cheap to add in #53 harness).
 - Subagent transcripts land as sibling files named by agent id inside the session
   directory (matches #42 §2.3).
 

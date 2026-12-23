@@ -6,10 +6,10 @@ the frozen vanilla-JS frontend (ADR-0001 "zero changes to the frontend"), and AD
 rejection of v1 token enforcement?
 
 **Verdict: peers use three distinct models, and home-lab-monitor sits at the open end of two of
-them.** (1) *Accounts + sessions + RBAC* for multi-user web UIs — Beszel, Uptime Kuma, Grafana,
-Langfuse. (2) *Shared-secret machine tokens on the data path + an open (or Cloud-gated) read-only
-local dashboard* — Netdata streaming keys, Netdata agent defaults, Ollama's origin allowlist.
-(3) *Network-layer access control with no app auth* — Tailscale tailnet ACLs, SSH tunnels.
+them.** (1) _Accounts + sessions + RBAC_ for multi-user web UIs — Beszel, Uptime Kuma, Grafana,
+Langfuse. (2) _Shared-secret machine tokens on the data path + an open (or Cloud-gated) read-only
+local dashboard_ — Netdata streaming keys, Netdata agent defaults, Ollama's origin allowlist.
+(3) _Network-layer access control with no app auth_ — Tailscale tailnet ACLs, SSH tunnels.
 
 The no-auth stance is not the problem in itself — every peer keeps an open local surface for the
 loopback case — but the current server has **two exploitable holes that no tunnel fixes**, because
@@ -53,7 +53,7 @@ of v1 token enforcement; ADR-0003's posture is non-loopback honored-but-warned, 
   `jget(u)` = bare `fetch(u)` — default `credentials: "same-origin"`, so cookies would ride
   automatically; no `Authorization` header, no query token. `jpost` sets
   `Content-Type: application/json`.
-- **Engine precedent**: Basalt itself ships `--api-key` (command line only) *before*
+- **Engine precedent**: Basalt itself ships `--api-key` (command line only) _before_
   `--host 0.0.0.0` — "No API key needed while bound to 127.0.0.1 … before exposing"
   ([docs/local-llm.md](../local-llm.md) L144). The monitored engine has stricter exposure
   discipline than the monitor watching it.
@@ -78,7 +78,7 @@ private key, agent answers with a machine `fingerprint` locking registration to 
 ([beszel.dev/guide/security](https://beszel.dev/guide/security)). A **universal token** enables
 self-registration of new systems; default ephemeral mode expires after an hour, persistent mode is
 explicit opt-in ("anyone with the token can register new systems under your account while it's
-active"). OAuth/OIDC login is documented. *Buys:* multi-user hub with per-system sharing,
+active"). OAuth/OIDC login is documented. _Buys:_ multi-user hub with per-system sharing,
 controlled enrollment, machine identity for every agent.
 
 ### Uptime Kuma — mandatory login, sessions, opt-in keys
@@ -92,7 +92,7 @@ password, shown once at creation, expiry support, "cannot be used to access the 
 ([wiki: Prometheus API Keys](https://github.com/louislam/uptime-kuma/wiki/Prometheus-API-Keys)).
 In 2.x/3.x the same keys also work as a socket login when the API & MCP feature is enabled
 (`server.js`: "API keys only work as a socket login when the API & MCP is enabled"). Public status
-pages are read-only by slug — a deliberate no-auth surface for sharing. *Buys:* default-deny for
+pages are read-only by slug — a deliberate no-auth surface for sharing. _Buys:_ default-deny for
 the management UI, a narrow machine credential for metrics scraping, zero-auth public sharing.
 
 ### Netdata — open local dashboard, token-gated streaming, Cloud-gated sensitive data
@@ -102,17 +102,17 @@ TCP :19999, authenticated by a **shared API key**: child sets `api key` in `[str
 defines `[API_KEY]` sections with `allow from` IP lists, per-machine-GUID sections override,
 optional TLS ([src/streaming/README.md](https://github.com/netdata/netdata/blob/master/src/streaming/README.md)).
 The **local dashboard is open by default**: anonymous access gets all metrics, charts, anomaly
-detection, alerts, and "public" functions; *sensitive* functions (processes incl. command lines,
+detection, alerts, and "public" functions; _sensitive_ functions (processes incl. command lines,
 systemd journal, network connections, DB queries, logs) are blocked unless signed in through
 Netdata Cloud, with RBAC/SSO on paid plans
 ([access control](https://learn.netdata.cloud/docs/security-and-privacy-design/access-control-and-feature-availability)).
 Opt-in hardening: `[web] allow connections from` IP restrictions, and **bearer token protection** —
 one setting redirects dashboard visitors to Cloud SSO, issues 24 h tokens carrying Cloud roles,
-and protects *all* data APIs while static files stay public so the dashboard can render the
+and protects _all_ data APIs while static files stay public so the dashboard can render the
 redirect ([bearer token protection](https://learn.netdata.cloud/docs/netdata-agent/configuration/securing-agents/bearer-token-protection)).
-*Buys:* zero-friction local read-only monitoring, sensitive data gated behind an identity
+_Buys:_ zero-friction local read-only monitoring, sensitive data gated behind an identity
 provider, machine-to-machine streaming keyed per parent. Note the design honesty: Netdata
-explicitly documents *why* anonymous gets metrics but not processes/logs — the same sensitivity
+explicitly documents _why_ anonymous gets metrics but not processes/logs — the same sensitivity
 split home-lab-monitor would make if it ever added auth.
 
 ### Grafana — full IAM spectrum
@@ -124,7 +124,7 @@ roles Admin/Editor/Viewer (+ empty base role) and a server-admin role; fine-grai
 Enterprise/Cloud-only. ([configure access](https://grafana.com/docs/grafana/latest/setup-grafana/configure-access/),
 [service accounts](https://grafana.com/docs/grafana/latest/administration/service-accounts/),
 [RBAC](https://grafana.com/docs/grafana/latest/administration/roles-and-permissions/access-control/)).
-*Buys:* everything from "open viewer" to enterprise IAM — the spectrum, not a single model.
+_Buys:_ everything from "open viewer" to enterprise IAM — the spectrum, not a single model.
 
 ### Langfuse — RBAC hierarchy + scoped, user-independent API keys
 
@@ -136,7 +136,7 @@ user", scoped to a project (or org), shown once, stored hashed, optionally expir
 Scores ingestion). Public API auth = secret key as Bearer token + `langfuse-project-id` header
 ([RBAC](https://langfuse.com/docs/administration/rbac),
 [public API](https://langfuse.com/docs/api-and-data-platform/features/public-api)).
-*Buys:* least-privilege machine access independent of any human account — the pattern a Hub
+_Buys:_ least-privilege machine access independent of any human account — the pattern a Hub
 pulling Node `/api/*` would mirror.
 
 ### Ollama — no auth, one CVE, origin allowlist (precedent for this exact repo)
@@ -158,18 +158,18 @@ machine (plus, for lower ranks, LAN peers and other local processes). Loopback b
 remote attackers only — `127.0.0.1:8090` is reachable from every page, every tab, and every local
 process on the machine. "Localhost" ≠ "trusted local."
 
-| # | Severity | Finding | Preconditions | Impact |
-|---|----------|---------|---------------|--------|
-| T1 | **High** | CSRF blind-write to `POST /api/prune` | monitor running; user visits attacker page | all history deleted, `VACUUM`d — unrecoverable |
-| T2 | **Medium-High** | DNS rebinding → full API read + write | attacker controls a domain w/ short-TTL DNS; user visits page | telemetry exfil (node name, 52 tick metrics, per-turn timing, DB stats) + T1 with readable responses |
-| T3 | **Medium** | Non-loopback exposure (user opts in via `host`) | user sets non-loopback host; warning is non-blocking | full read + destructive write from anywhere routable, no auth |
-| T4 | **Medium-Low** | Direct localhost fetch from malicious page | user visits attacker page | writes land blind (=T1); response *reads* blocked by SOP (no `Access-Control-Allow-Origin` served); fingerprinting oracle only |
-| T5 | **Low-Medium** | No security headers / CSP off | XSS or framing vector | stored XSS via `innerHTML` of API data (model/node names, turn rows); clickjacking of the prune confirm stacks on T1 |
-| T6 | **Info** | Version + inventory disclosure | any request | `Server: home-lab-monitor/0.1`; `/api/db` row counts/size; no rate limiting |
+| #   | Severity        | Finding                                         | Preconditions                                                 | Impact                                                                                                                         |
+| --- | --------------- | ----------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| T1  | **High**        | CSRF blind-write to `POST /api/prune`           | monitor running; user visits attacker page                    | all history deleted, `VACUUM`d — unrecoverable                                                                                 |
+| T2  | **Medium-High** | DNS rebinding → full API read + write           | attacker controls a domain w/ short-TTL DNS; user visits page | telemetry exfil (node name, 52 tick metrics, per-turn timing, DB stats) + T1 with readable responses                           |
+| T3  | **Medium**      | Non-loopback exposure (user opts in via `host`) | user sets non-loopback host; warning is non-blocking          | full read + destructive write from anywhere routable, no auth                                                                  |
+| T4  | **Medium-Low**  | Direct localhost fetch from malicious page      | user visits attacker page                                     | writes land blind (=T1); response _reads_ blocked by SOP (no `Access-Control-Allow-Origin` served); fingerprinting oracle only |
+| T5  | **Low-Medium**  | No security headers / CSP off                   | XSS or framing vector                                         | stored XSS via `innerHTML` of API data (model/node names, turn rows); clickjacking of the prune confirm stacks on T1           |
+| T6  | **Info**        | Version + inventory disclosure                  | any request                                                   | `Server: home-lab-monitor/0.1`; `/api/db` row counts/size; no rate limiting                                                    |
 
 **T1 — CSRF on the destructive POST.** A cross-origin `fetch(url, {method:"POST",
 headers:{"Content-Type":"text/plain"}, body:'{"before":99999999999}'})` (or `sendBeacon`) is a
-*simple request*: no CORS preflight, so it is sent. The server never inspects `Content-Type` —
+_simple request_: no CORS preflight, so it is sent. The server never inspects `Content-Type` —
 `route_post` JSON-parses the raw body — never checks `Origin`, and has no token or cookie to check.
 The dashboard's own confirm dialog is frontend-only; the API accepts the write directly. `before`
 is an unvalidated `f64` epoch: a far-future value satisfies `ts < before` for every row. OWASP
@@ -183,7 +183,7 @@ requests that any page can send cross-origin without a preflight, such as a simp
 page on `rebind.attacker.com` whose DNS later answers `127.0.0.1` issues same-origin-looking
 requests to the monitor; the request carries `Host: rebind.attacker.com:8090` and **the server
 never reads `Host`** (WSTG-CLNT-19; [GitHub's localhost dangers write-up](https://github.blog/security/application-security/localhost-dangers-cors-and-dns-rebinding/)).
-Attacker script then *reads* `/api/snapshot|history|turns|db` responses and exfiltrates them —
+Attacker script then _reads_ `/api/snapshot|history|turns|db` responses and exfiltrates them —
 telemetry metadata (node name, all 52 metric columns, per-turn token/speed/TTFT stats, DB size and
 row counts; no conversation content — turns store metrics, not text). Mitigating layer: Chrome's
 **Local Network Access** permission prompt (launching in Chrome 142, announced 2025-06-09) gates
@@ -205,17 +205,17 @@ renders API-derived strings through `innerHTML` (status line, banner, tile/turn 
 attacker-influenced value (a hostile Basalt endpoint, a crafted node name) executes unrestricted.
 Framing the dashboard allows clickjacking the prune-confirm button on top of T1's social path.
 
-**What loopback binding *does* buy:** exclusion of remote/LAN attackers (T3 class) and internet-wide
+**What loopback binding _does_ buy:** exclusion of remote/LAN attackers (T3 class) and internet-wide
 scanning. It buys nothing against T1/T2/T4 — those originate in the user's own browser, on the
 same machine, which is exactly where the trust boundary was assumed to be.
 
 ## 4. Homelab norm: tunnel vs app-level auth
 
 The dominant homelab pattern is **network-layer access control**: Tailscale (tailnet = SSO
-identity + WireGuard mesh; ACLs/grants are deny-by-default, directional, *locally enforced* at
+identity + WireGuard mesh; ACLs/grants are deny-by-default, directional, _locally enforced_ at
 each device, and — verbatim — "ACLs do not affect what a device can or cannot access on its local
 network"; an empty policy file defaults to allow-all) or a plain SSH tunnel (`ssh -L 8090:127.0.0.1:8090`,
-key-authenticated, port stays loopback-bound). Under either, *who can reach the port* is answered
+key-authenticated, port stays loopback-bound). Under either, _who can reach the port_ is answered
 by the network layer, and app auth looks redundant — for the remote-exposure question it is.
 [Tailscale ACLs](https://tailscale.com/docs/features/access-control/acls).
 
@@ -226,8 +226,8 @@ But the tunnel model has three gaps this repo's threat surface actually lives in
    browser. Only app-level checks (Host allowlist, Origin-on-POST, or a credential) close these.
 2. **Other local users/processes** can reach `127.0.0.1:8090` regardless of tailnet membership.
 3. **Hub-era machine clients** (ticket #31): when a Hub pulls Node `/api/*` across the tailnet,
-   the network layer says "who *can* connect"; peers still pair it with a credential saying "who
-   *is* calling" — Beszel's per-system registration tokens, Netdata's per-parent streaming keys,
+   the network layer says "who _can_ connect"; peers still pair it with a credential saying "who
+   _is_ calling" — Beszel's per-system registration tokens, Netdata's per-parent streaming keys,
    Langfuse's `sk-lf-` keys. Network identity and data-path identity are different layers, and
    every peer that matters runs both.
 
@@ -243,21 +243,21 @@ option ("enforcement breaks the dashboard unless the frontend changes"), ADR-000
 (new routes/fields OK), and the frozen `app.js` fetch behavior (§1): bare same-origin `fetch`, no
 header, no query token, cookies would ride automatically.
 
-| Mechanism | Frozen `app.js` survives? | Kills | Cost / caveats |
-|-----------|--------------------------|------|----------------|
-| **a. Bearer/query token on `/api/*`** | **No** — app.js sends neither; every route 401s | T3, T2, T4 | Exactly ADR-0002's rejected option; requires frontend change → new ADR amending ADR-0001. Fine for *future Hub machine clients* (separate process can set headers) — the breakage is only the Node's own dashboard. |
-| **b. Cookie session + server-served login page** | **Yes** — additive route; login HTML served by the *server* (not a `src-tauri/web/` change); app.js rides on automatic same-origin cookies | T3; T1 via `SameSite=Strict` + Origin check; T2 partially (cookies are per-hostname, so a rebound domain carries no session) | Login route + minimal page, session issue/validate, `HttpOnly`+`SameSite=Strict` cookie, constant-time compare, gate on routes, logout. CSRF re-introduced → OWASP: SameSite alone is insufficient (Lax leaks top-level safe-method navigations; Strict breaks legit cross-site links — acceptable here) and Origin verification is the defense-in-depth layer ([CSRF cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)). Parity harness: unauthenticated `/api/*` now 401 → harness must authenticate or whitelist (ADR-0002's whitelist machinery exists for declared divergences). |
-| **c. HTTP Basic auth** | **Mostly** — browser prompts once on navigation to `http://127.0.0.1:8090/`; MDN: same-origin fetch includes "HTTP cookies … The Authorization … headers" as credentials ([Using Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch)), and Chrome sends the cached credential on subsequent same-origin fetches. **Caveat: `fetch()` itself never triggers the prompt, and cross-browser caching of Basic credentials is not something this research verified — a 15-minute spike must confirm before committing.** | T1/T4 (cross-origin pages get no credential — no prompt, different origin), T2 (rebound origin ≠ localhost → no credential), T3 | ~30 lines (401 + `WWW-Authenticate` + compare). No logout/rotation UX, no reader/writer split, base64 ≠ encryption (fine on loopback, not on LAN without TLS). |
-| **d. TLS** | Yes (transparent) | T2 (rebound hostname won't match the cert — WSTG remediation) | Cert management across 3 platforms + WebView trust store; does **not** fix T1 (CSRF works over TLS). Heavy for a homelab. |
-| **e. Network layer (Tailscale/firewall/SSH tunnel)** | Yes (zero code) | T3 class only | **Does not fix T1/T2/T4** — loopback traffic never crosses the tunnel boundary (§4). |
-| **f. Host-allowlist + Origin-on-POST validation** *(no auth at all)* | Yes (zero frontend diff, zero config change) | T2 (Host check), T1 (Origin check: modern browsers send `Origin` on all cross-origin POSTs incl. `sendBeacon`/form posts) | ~20 lines in `server.rs`; the two WSTG-primary defenses, independent of any auth decision. Existing server tests send `Host: test` → test fixtures need updating. This is the cheapest real hardening available and does not touch ADR-0001/0002/0003 at all. |
+| Mechanism                                                            | Frozen `app.js` survives?                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Kills                                                                                                                           | Cost / caveats                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **a. Bearer/query token on `/api/*`**                                | **No** — app.js sends neither; every route 401s                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | T3, T2, T4                                                                                                                      | Exactly ADR-0002's rejected option; requires frontend change → new ADR amending ADR-0001. Fine for _future Hub machine clients_ (separate process can set headers) — the breakage is only the Node's own dashboard.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| **b. Cookie session + server-served login page**                     | **Yes** — additive route; login HTML served by the _server_ (not a `src-tauri/web/` change); app.js rides on automatic same-origin cookies                                                                                                                                                                                                                                                                                                                                                                                                     | T3; T1 via `SameSite=Strict` + Origin check; T2 partially (cookies are per-hostname, so a rebound domain carries no session)    | Login route + minimal page, session issue/validate, `HttpOnly`+`SameSite=Strict` cookie, constant-time compare, gate on routes, logout. CSRF re-introduced → OWASP: SameSite alone is insufficient (Lax leaks top-level safe-method navigations; Strict breaks legit cross-site links — acceptable here) and Origin verification is the defense-in-depth layer ([CSRF cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)). Parity harness: unauthenticated `/api/*` now 401 → harness must authenticate or whitelist (ADR-0002's whitelist machinery exists for declared divergences). |
+| **c. HTTP Basic auth**                                               | **Mostly** — browser prompts once on navigation to `http://127.0.0.1:8090/`; MDN: same-origin fetch includes "HTTP cookies … The Authorization … headers" as credentials ([Using Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch)), and Chrome sends the cached credential on subsequent same-origin fetches. **Caveat: `fetch()` itself never triggers the prompt, and cross-browser caching of Basic credentials is not something this research verified — a 15-minute spike must confirm before committing.** | T1/T4 (cross-origin pages get no credential — no prompt, different origin), T2 (rebound origin ≠ localhost → no credential), T3 | ~30 lines (401 + `WWW-Authenticate` + compare). No logout/rotation UX, no reader/writer split, base64 ≠ encryption (fine on loopback, not on LAN without TLS).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| **d. TLS**                                                           | Yes (transparent)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | T2 (rebound hostname won't match the cert — WSTG remediation)                                                                   | Cert management across 3 platforms + WebView trust store; does **not** fix T1 (CSRF works over TLS). Heavy for a homelab.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| **e. Network layer (Tailscale/firewall/SSH tunnel)**                 | Yes (zero code)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | T3 class only                                                                                                                   | **Does not fix T1/T2/T4** — loopback traffic never crosses the tunnel boundary (§4).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| **f. Host-allowlist + Origin-on-POST validation** _(no auth at all)_ | Yes (zero frontend diff, zero config change)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | T2 (Host check), T1 (Origin check: modern browsers send `Origin` on all cross-origin POSTs incl. `sendBeacon`/form posts)       | ~20 lines in `server.rs`; the two WSTG-primary defenses, independent of any auth decision. Existing server tests send `Host: test` → test fixtures need updating. This is the cheapest real hardening available and does not touch ADR-0001/0002/0003 at all.                                                                                                                                                                                                                                                                                                                                                                                           |
 
 **Assessment.** Under the frozen-frontend constraint, "opt-in token auth" decomposes:
 
-- *Token as the frozen dashboard's credential* → only (b) or (c) work; (a) is ADR-0002's rejection
+- _Token as the frozen dashboard's credential_ → only (b) or (c) work; (a) is ADR-0002's rejection
   verbatim. (b) is the honest build (~login page + sessions + cookie hardening); (c) is the cheap
   hack with an unverified browser-caching assumption.
-- *Token as the Hub-era machine credential* → (a) is fine **if enforcement is scoped**: a Hub
+- _Token as the Hub-era machine credential_ → (a) is fine **if enforcement is scoped**: a Hub
   client is a new surface (not the frozen dashboard), so header tokens for Hub pulls violate
   nothing — the breakage only occurs if enforcement is global. A coherent policy: **enforce auth
   only when bound non-loopback** ("exposed ⇒ credential required"), mirroring Basalt's own
@@ -279,7 +279,7 @@ header, no query token, cookies would ride automatically.
    Basic (spike first); header/query tokens = ADR-0002's rejection unless enforcement is scoped to
    non-loopback binds or to Hub machine clients.
 4. **Tunnel-vs-token**: tunnel answers "who can reach the port" (and is the homelab norm, making
-   app auth redundant *for LAN/remote exposure*); token/Host/Origin answers "who is calling and is
+   app auth redundant _for LAN/remote exposure_); token/Host/Origin answers "who is calling and is
    this request intended" — the layer a tailnet cannot cover, because the attack surface here is
    the user's own browser on the loopback interface.
 5. **Unverified**: Basic-auth credential caching in `fetch()` across browsers (spike); Chrome LNA

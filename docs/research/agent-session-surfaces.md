@@ -8,7 +8,7 @@ staying a passive loopback monitor?
 **Verdict, up front.** "Blocked waiting for a human answer" exists **only agent-side** — confirmed,
 and worse than the ticket assumed: at Basalt v0.10.0 the Engine cannot even attribute a turn to a
 session (the request ring carries no session id, `docs/future-work.md:31-32`, verified in source
-`serve/monitor.py:139-152`), so engine-side inference bottoms out at *working vs quiet* and quiet
+`serve/monitor.py:139-152`), so engine-side inference bottoms out at _working vs quiet_ and quiet
 cannot be read as blocked. Both target agents ship purpose-built control surfaces that carry the
 full question text: **omp (oh-my-pi)** exposes an RPC mode (stdio JSON-lines: `prompt`/`steer`/
 `abort`/`new_session` in; `extension_ui_request` out — the blocked-with-question frame — plus
@@ -45,18 +45,18 @@ SSH control-plane security), `engine-metric-surfaces.md` (#28, monitor side),
    below buildable.
 2. **Basalt's session-id surface is real but narrower than it looks.** The Engine recognizes
    session headers and routes a conversation to a slot by them (verified, §1.1), and it tracks
-   *live* requests by session internally (`serve/live.py`) — but that tracker is exposed **only**
+   _live_ requests by session internally (`serve/live.py`) — but that tracker is exposed **only**
    through `POST /v1/answer_now`, not as a listing (§1.3). And the `/api/monitor` ring — the
    Hub's Turn source — records **no session id** (§1.2). So: turns are visible, sessions are not.
 3. **"Blocked" cannot be inferred from Engine activity, full stop.** A session that stops sending
    turns is equally consistent with (a) the agent thinking/deciding its next step (no API call in
    flight), (b) blocked on a human answer, (c) finished, (d) crashed. The Engine sees only
    request arrival/completion. This is structural, not a Basalt gap to file: the blocked state is
-   *inside the agent client*, and no Engine-side surface can mint it.
-4. **The ring does carry turn *content*** — `input`/`output`/`reasoning`/`response` text per
+   _inside the agent client_, and no Engine-side surface can mint it.
+4. **The ring does carry turn _content_** — `input`/`output`/`reasoning`/`response` text per
    request, truncated at 128 KiB per field (`serve/monitor.py:16,23-24`) — unattributed to
    sessions and in-memory only. The monitor's `turn_row` today stores ids/timings/usage only, not
-   text (`engine-metric-surfaces.md:106-112`). So content is *reachable* engine-side but useless
+   text (`engine-metric-surfaces.md:106-112`). So content is _reachable_ engine-side but useless
    for session-state detection, and the Hub does not persist it today.
 
 ---
@@ -82,7 +82,7 @@ All Basalt facts verified against the pinned install's source + docs
   and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id`
   and `x-session-affinity`, which name the parent session), and each conversation keeps the slot
   its K/V is in" (`docs/running.md:83-85`; same fact in `docs/local-llm.md:244-245`). So the
-  Engine's session notion is *whatever id the client sends* — parent-vs-subagent is a client
+  Engine's session notion is _whatever id the client sends_ — parent-vs-subagent is a client
   convention, invisible to Basalt unless the client differentiates.
 - `x-session-conversations: 1` pins one session to a single slot, serializing a conversation on a
   batched engine (`docs/api.md:25-26`; `serve/handler.py` `_pin_session`).
@@ -117,7 +117,7 @@ client's `x-client-request-id`) **or by session header** ("the session's newest"
 (with the request's state in the error body). There is **no GET listing of live sessions** — the
 state machine exists in-process but is not a read surface.
 
-What this buys the Hub: a *session-addressable engine control* — "stop overthinking, answer now"
+What this buys the Hub: a _session-addressable engine control_ — "stop overthinking, answer now"
 for a named session — and nothing more. It is not human-answer delivery (the agent client never
 sees it; it steers sampling inside one in-flight request), and it cannot observe blocked state.
 
@@ -187,7 +187,7 @@ hook state in the session file), `registerCommand`, `exec`, and UI methods (`sel
 Notable gaps vs Claude Code: **no HTTP hook handler type** (a reporter extension must push itself
 via `exec`/fetch — extension-side fetch availability not verified), and **no explicit
 "agent asked the user" event** in the hook union — the `ask` tool presumably surfaces through
-`tool_call` *[INFERENCE — unverified]*, while RPC hosts see it directly as `extension_ui_request`
+`tool_call` _[INFERENCE — unverified]_, while RPC hosts see it directly as `extension_ui_request`
 (§2.1).
 
 ### 2.3 On-disk session store — VERIFIED (local inspection)
@@ -199,7 +199,7 @@ live in this repo's session dir), with **subagent transcripts as sibling files n
 current session). Format documented at
 [omp.sh/docs/session-format](https://omp.sh/docs/session-format). A Hub reading these over SSH
 sees complete conversation content — including any question the agent asked — but the store is a
-transcript, not a state machine: whether a *pending* approval/question is visible before it is
+transcript, not a state machine: whether a _pending_ approval/question is visible before it is
 answered is UNKNOWN (unverified; likely not, since the turn is blocked mid-loop).
 
 ### 2.4 Collab — remote join with control — VERIFIED (docs + local CLI)
@@ -249,16 +249,16 @@ fetched 2026-12-21) and the Agent SDK docs.
 Hook handlers are user-defined **shell commands, HTTP endpoints, MCP tool calls, LLM prompts, or
 subagents** firing at lifecycle points. The events that matter here:
 
-| Event | Fires when | Use for |
-| --- | --- | --- |
-| `Notification` / `permission_prompt` | Claude needs a tool/network approval and the prompt "has waited about six seconds" (terminal: each keystroke defers; SDK `canUseTool` sessions: fires ~6 s undelayed) | **blocked-needs-input**, immediate-ish |
-| `Notification` / `idle_prompt` | "Claude finished responding about 60 seconds ago and you haven't typed since" and no background agent is running | **blocked-or-done heuristic** (60 s quiet) |
-| `Notification` / `agent_needs_input` | "A background session starts waiting on your input while agent view is open" (also teammate setup questions) | background-session blocked |
-| `Notification` / `agent_completed` | "A background session finishes or fails" (while agent view open) | background-session done |
-| `PermissionRequest` | "the moment Claude asks for permission to use a tool" (no 6 s wait) | blocked, immediate |
-| `Stop` / `StopFailure` / `Interrupt` | Claude finishes responding / API-error turn end / interrupt | done |
-| `SubagentStart` / `SubagentStop` | subagent spawned / finished; input carries `agent_id`, `agent_type`; hooks run inside subagents too | subagent tracking |
-| `SessionStart` / `SessionEnd`, `UserPromptSubmit`, `PreToolUse` (can block), `TeammateIdle`, `TaskCreated`/`TaskCompleted` | lifecycle | session bookkeeping |
+| Event                                                                                                                      | Fires when                                                                                                                                                            | Use for                                    |
+| -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `Notification` / `permission_prompt`                                                                                       | Claude needs a tool/network approval and the prompt "has waited about six seconds" (terminal: each keystroke defers; SDK `canUseTool` sessions: fires ~6 s undelayed) | **blocked-needs-input**, immediate-ish     |
+| `Notification` / `idle_prompt`                                                                                             | "Claude finished responding about 60 seconds ago and you haven't typed since" and no background agent is running                                                      | **blocked-or-done heuristic** (60 s quiet) |
+| `Notification` / `agent_needs_input`                                                                                       | "A background session starts waiting on your input while agent view is open" (also teammate setup questions)                                                          | background-session blocked                 |
+| `Notification` / `agent_completed`                                                                                         | "A background session finishes or fails" (while agent view open)                                                                                                      | background-session done                    |
+| `PermissionRequest`                                                                                                        | "the moment Claude asks for permission to use a tool" (no 6 s wait)                                                                                                   | blocked, immediate                         |
+| `Stop` / `StopFailure` / `Interrupt`                                                                                       | Claude finishes responding / API-error turn end / interrupt                                                                                                           | done                                       |
+| `SubagentStart` / `SubagentStop`                                                                                           | subagent spawned / finished; input carries `agent_id`, `agent_type`; hooks run inside subagents too                                                                   | subagent tracking                          |
+| `SessionStart` / `SessionEnd`, `UserPromptSubmit`, `PreToolUse` (can block), `TeammateIdle`, `TaskCreated`/`TaskCompleted` | lifecycle                                                                                                                                                             | session bookkeeping                        |
 
 **HTTP hooks** (`type: "http"`) "send the event's JSON input as an HTTP POST request to a URL. The
 endpoint communicates results back through the response body using the same JSON output format as
@@ -293,7 +293,7 @@ listener with no Node-side code beyond settings JSON.
 ### 3.3 Codex (secondary engine, for pattern completeness) — VERIFIED (source)
 
 Codex CLI has an external **`notify`** program: "Codex will spawn this program after each completed
-*turn*" with a JSON argument appended — e.g. `notify-send Codex
+_turn_" with a JSON argument appended — e.g. `notify-send Codex
 '{"type":"agent-turn-complete","turn-id":"12345"}'` (`codex-rs/core/src/config/mod.rs:892-905`,
 `main`). Turn-complete only in the documented payload; approval-wait notification exists in TUI
 settings but the programmatic surface is thinner than Claude Code's hooks.
@@ -306,16 +306,16 @@ settings but the programmatic surface is thinner than Claude Code's hooks.
 
 Over the RPC stdio channel (or a Collab guest link, §2.4):
 
-| Want | omp command |
-| --- | --- |
-| Answer a blocked question / approve a tool | `extension_ui_response` to the pending `extension_ui_request` id (`value`/`confirmed`/`data`/`answers`; `"cancelled": true` dismisses) |
-| Inject guidance mid-run | `steer` (delivered "at its next safe point") or `follow_up` (queued for when the agent would stop); `prompt` with `streamingBehavior` |
-| Stop | `abort` (running turn → `status: "aborted"`), `abort_and_prompt`, `abort_bash`, `cancel_subagent`, close stdin (clean shutdown: saves session, exits 0) |
-| Start new | `new_session`, `open_session` (sessionDir, continue newest), `switch_session` (sessionPath), or launch flags `--session-id`/`--resume`/`--restore` |
-| Steer a subagent | `steer_subagent` (subagentId + message), `cancel_subagent` |
-| Goals | `goal` op `get|create|resume|pause|drop` |
-| Model/thinking | `set_model`, `set_thinking_level`, `cycle_model` |
-| Shell without the model | `bash` command |
+| Want                                       | omp command                                                                                                                                             |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Answer a blocked question / approve a tool | `extension_ui_response` to the pending `extension_ui_request` id (`value`/`confirmed`/`data`/`answers`; `"cancelled": true` dismisses)                  |
+| Inject guidance mid-run                    | `steer` (delivered "at its next safe point") or `follow_up` (queued for when the agent would stop); `prompt` with `streamingBehavior`                   |
+| Stop                                       | `abort` (running turn → `status: "aborted"`), `abort_and_prompt`, `abort_bash`, `cancel_subagent`, close stdin (clean shutdown: saves session, exits 0) |
+| Start new                                  | `new_session`, `open_session` (sessionDir, continue newest), `switch_session` (sessionPath), or launch flags `--session-id`/`--resume`/`--restore`      |
+| Steer a subagent                           | `steer_subagent` (subagentId + message), `cancel_subagent`                                                                                              |
+| Goals                                      | `goal` op `get                                                                                                                                          | create | resume | pause | drop` |
+| Model/thinking                             | `set_model`, `set_thinking_level`, `cycle_model`                                                                                                        |
+| Shell without the model                    | `bash` command                                                                                                                                          |
 
 Collab guests get the phone-native subset: prompt, Esc-interrupt, answer questions, subagent
 steer/kill/revive — no model changes, no compaction, no shell (§2.4).
@@ -324,7 +324,7 @@ steer/kill/revive — no model changes, no compaction, no shell (§2.4).
 
 - **Answer a blocked session**: Agent SDK `canUseTool` resolves the pending permission with full
   tool input context; streaming-input mode sends follow-up messages; `interrupt()` ends a response.
-  Hooks can *decide* (`PreToolUse` deny/allow) but hooks are not the answer channel — the SDK/
+  Hooks can _decide_ (`PreToolUse` deny/allow) but hooks are not the answer channel — the SDK/
   control protocol is.
 - **Start/stop**: `claude -p`/`--resume <id>` per task; SIGINT (or SDK interrupt) then SIGTERM
   (143) to stop; `SessionEnd` hooks fire on termination.
@@ -344,14 +344,14 @@ a Hub-side "this session is rambling, force the answer" verb; **not** a human-an
 **The actual question + context is surfaceable from every agent-side path** — the user can answer
 from the phone with real content, not a bare "needs input" flag:
 
-| Surface | What the Hub/user sees | Source |
-| --- | --- | --- |
-| omp RPC | `extension_ui_request`: `title`, `message`/question text, `options` (approvals), whole `html` form (`ask` tool), `timeout` | §2.1; omp.sh/docs/rpc "Dialog fields by method" |
-| omp Collab | Guests "answer questions the agent asks" in the joined transcript; full conversation visible on join | §2.4 |
-| omp session JSONL | Entire transcript incl. asked questions (post-hoc; pending-state visibility UNKNOWN) | §2.3 |
-| Claude Code hooks | `Notification` input carries `message` (notification text) + `title` + `notification_type`; `PermissionRequest`/`PreToolUse` carry `tool_input` | §3.1; hooks reference "Notification input" |
-| Claude Code transcripts | `~/.claude/projects/**/*.jsonl`, plaintext, full history | §3.2 |
-| Basalt ring (unattributed) | Turn `input`/`output` text (128 KiB caps) — the model's last reply may *contain* the question, but no session grouping, no persistence by the monitor today | §1.2 |
+| Surface                    | What the Hub/user sees                                                                                                                                      | Source                                          |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| omp RPC                    | `extension_ui_request`: `title`, `message`/question text, `options` (approvals), whole `html` form (`ask` tool), `timeout`                                  | §2.1; omp.sh/docs/rpc "Dialog fields by method" |
+| omp Collab                 | Guests "answer questions the agent asks" in the joined transcript; full conversation visible on join                                                        | §2.4                                            |
+| omp session JSONL          | Entire transcript incl. asked questions (post-hoc; pending-state visibility UNKNOWN)                                                                        | §2.3                                            |
+| Claude Code hooks          | `Notification` input carries `message` (notification text) + `title` + `notification_type`; `PermissionRequest`/`PreToolUse` carry `tool_input`             | §3.1; hooks reference "Notification input"      |
+| Claude Code transcripts    | `~/.claude/projects/**/*.jsonl`, plaintext, full history                                                                                                    | §3.2                                            |
+| Basalt ring (unattributed) | Turn `input`/`output` text (128 KiB caps) — the model's last reply may _contain_ the question, but no session grouping, no persistence by the monitor today | §1.2                                            |
 
 Caveat for the phone path: question text is **conversation content** — it inherits the #38 threat
 model's C6/C7 concerns (untrusted output rendered in Hub UI; traffic metadata on untrusted
@@ -401,20 +401,20 @@ default posture), #38 (SSH control plane: dedicated non-root user, `restrict` + 
 dispatcher, **user data via stdin never shell-interpolated**; "The Node agent stays a passive
 monitor"), #29 (transport families).
 
-| Option | How | Node stays passive? | Blocked detection? | Question content? | Control? | ADR/threat notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| **A. Hub-owned RPC over SSH** | Hub spawns `ssh <node> -- omp --mode rpc …` (or `claude -p --output-format stream-json`), speaks the protocol on the SSH stdio channel | Yes — sshd only; no Node-side addition | **Full** (RPC frames / hook-free stream events) | **Yes** (ui_request text; stream messages) | **Full** (§4.1-4.2) | Fits #38 exactly: RPC frames are stdin JSON data, structurally injection-proof; Rust client crates exist (`sdk/rust/omp-rpc`; `claude-agent-sdk`). Limits: Hub must *own* the session (launch it); cannot attach to the user's interactive TUI session; one process per session |
-| **B. Collab links via SSH minting** | `collab.autoStart` on the Node; Hub runs `omp collab list --json` / `omp collab link <pid>` over SSH, hands the link to the phone (browser at my.omp.sh) | Yes (listen-wise) — but session content **egresses to a vendor relay** (E2E vs relay; link = secret) | Via the joined room (guest sees state live) | Yes | Yes (guest control subset, §4.1) | New egress path outside the overlay — an ADR-0003-adjacent *content-egress* decision, not an exposure one; relay self-hosting UNKNOWN; link hygiene = password hygiene |
-| **C. Node-side reporter (spool-pull)** | A hook/extension (omp) or command hook (Claude Code) writes state events to a spool file; Hub pulls it over the existing SSH channel (or reads transcripts directly) | Yes — reporter lives in the *agent's* config/process, not in home-lab-monitor; monitor app + frozen dashboard untouched | **Yes** if the reporter emits blocked/done events (Claude Code hooks make this trivial; omp hooks cover agent_end/tool_call but lack an explicit asked-user event, §2.2) | Partial (hook payloads + transcript files) | No (observation only; control still needs A or B) | Pure pull = ADR-0002-compatible; new SSH dispatcher verbs (`agent-state`, path-validated); transcripts are plaintext on the Node — SSH read access implies content access (#38 C1 radius grows) |
-| **D. Node-side reporter (HTTP push)** | Claude Code `type: "http"` hooks POST events to a Hub listener (token auth) | Mostly — Node dials *out* to the Hub (Beszel-family-1 precedent); monitor app still untouched | **Yes, immediate** (permission_prompt ~6 s, agent_needs_input, Stop) | Yes (`message` in hook payload) | No | **Departs from ADR-0002's "Node push is not assumed"** — a new additive Hub channel; needs the Hub to be reachable (overlay/#31) + token auth (#38 C3: an unauthenticated listener on an untrusted network is the whole control plane open); omp has no HTTP hook type, so omp needs C or an extension that pushes itself |
-| **E. Pure Engine-side inference** | Poll Basalt as today; heuristics on in_flight/ring silence | Yes | **No** — working vs quiet only; quiet ≠ blocked (§0.3, §1.4) | Ring text only, unattributed (§1.2) | `/v1/answer_now` only (§4.3) | Zero additions; insufficient alone for this ticket; keep as the liveness/throughput layer underneath whatever else is chosen |
+| Option                                 | How                                                                                                                                                                  | Node stays passive?                                                                                                     | Blocked detection?                                                                                                                                                       | Question content?                          | Control?                                          | ADR/threat notes                                                                                                                                                                                                                                                                                                          |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A. Hub-owned RPC over SSH**          | Hub spawns `ssh <node> -- omp --mode rpc …` (or `claude -p --output-format stream-json`), speaks the protocol on the SSH stdio channel                               | Yes — sshd only; no Node-side addition                                                                                  | **Full** (RPC frames / hook-free stream events)                                                                                                                          | **Yes** (ui_request text; stream messages) | **Full** (§4.1-4.2)                               | Fits #38 exactly: RPC frames are stdin JSON data, structurally injection-proof; Rust client crates exist (`sdk/rust/omp-rpc`; `claude-agent-sdk`). Limits: Hub must _own_ the session (launch it); cannot attach to the user's interactive TUI session; one process per session                                           |
+| **B. Collab links via SSH minting**    | `collab.autoStart` on the Node; Hub runs `omp collab list --json` / `omp collab link <pid>` over SSH, hands the link to the phone (browser at my.omp.sh)             | Yes (listen-wise) — but session content **egresses to a vendor relay** (E2E vs relay; link = secret)                    | Via the joined room (guest sees state live)                                                                                                                              | Yes                                        | Yes (guest control subset, §4.1)                  | New egress path outside the overlay — an ADR-0003-adjacent _content-egress_ decision, not an exposure one; relay self-hosting UNKNOWN; link hygiene = password hygiene                                                                                                                                                    |
+| **C. Node-side reporter (spool-pull)** | A hook/extension (omp) or command hook (Claude Code) writes state events to a spool file; Hub pulls it over the existing SSH channel (or reads transcripts directly) | Yes — reporter lives in the _agent's_ config/process, not in home-lab-monitor; monitor app + frozen dashboard untouched | **Yes** if the reporter emits blocked/done events (Claude Code hooks make this trivial; omp hooks cover agent_end/tool_call but lack an explicit asked-user event, §2.2) | Partial (hook payloads + transcript files) | No (observation only; control still needs A or B) | Pure pull = ADR-0002-compatible; new SSH dispatcher verbs (`agent-state`, path-validated); transcripts are plaintext on the Node — SSH read access implies content access (#38 C1 radius grows)                                                                                                                           |
+| **D. Node-side reporter (HTTP push)**  | Claude Code `type: "http"` hooks POST events to a Hub listener (token auth)                                                                                          | Mostly — Node dials _out_ to the Hub (Beszel-family-1 precedent); monitor app still untouched                           | **Yes, immediate** (permission_prompt ~6 s, agent_needs_input, Stop)                                                                                                     | Yes (`message` in hook payload)            | No                                                | **Departs from ADR-0002's "Node push is not assumed"** — a new additive Hub channel; needs the Hub to be reachable (overlay/#31) + token auth (#38 C3: an unauthenticated listener on an untrusted network is the whole control plane open); omp has no HTTP hook type, so omp needs C or an extension that pushes itself |
+| **E. Pure Engine-side inference**      | Poll Basalt as today; heuristics on in_flight/ring silence                                                                                                           | Yes                                                                                                                     | **No** — working vs quiet only; quiet ≠ blocked (§0.3, §1.4)                                                                                                             | Ring text only, unattributed (§1.2)        | `/v1/answer_now` only (§4.3)                      | Zero additions; insufficient alone for this ticket; keep as the liveness/throughput layer underneath whatever else is chosen                                                                                                                                                                                              |
 
 **ADR-0001** is untouched by all options: the agent UI is a **new Hub surface**, not the Node's
 served dashboard — the same exemption the management UI already took
 (`control-plane-threat-model.md:45-46`: "The management UI is a new Hub surface, not bound by
 ADR-0001"). **ADR-0002**: options A/C/E preserve pull-only; D is the one that forces an
 additive-channel decision (record it, don't silently merge push into the telemetry path).
-**ADR-0003**: all options keep the Node's *listeners* loopback; B adds vendor-relay egress and D
+**ADR-0003**: all options keep the Node's _listeners_ loopback; B adds vendor-relay egress and D
 adds Node→Hub egress — both are outbound, both ride the #31 overlay decision.
 
 ---
@@ -426,13 +426,13 @@ adds Node→Hub egress — both are outbound, both ride the #31 overlay decision
 1. **Now (Tier 1 — Hub-owned sessions): RPC-over-SSH (option A).** When the Hub starts a session
    (the natural shape for "steer my agents from my phone" — the Hub is the orchestrator's owner),
    speak omp RPC over the SSH stdio channel: `extension_ui_request` gives working/blocked/done
-   *and* the question text; `steer`/`abort`/`extension_ui_response`/`new_session` give control;
+   _and_ the question text; `steer`/`abort`/`extension_ui_response`/`new_session` give control;
    `set_subagent_subscription: "events"` gives subagent tracking; `session_settled` is the done
    barrier. Use the Rust client crate (`sdk/rust/omp-rpc`) or the wire schema directly — no new
    Node-side component, data-via-stdin matches #38's injection-proof pattern, and the dedicated
    SSH user/dispatcher gets two new verbs (`agent-run`, `agent-state`). Claude Code equivalents:
    `stream-json` + SDK control over the same channel.
-   Tradeoff: the user's *own* interactive TUI sessions are out of reach — that's Tier 2.
+   Tradeoff: the user's _own_ interactive TUI sessions are out of reach — that's Tier 2.
 2. **Interactive sessions (Tier 2), preferred order:**
    - **C (spool-pull reporter)** for detection-first: Claude Code command hooks (or an omp
      extension) append state events to a spool file; the Hub pulls it with the existing SSH

@@ -23,7 +23,7 @@ Runners-up, with switch triggers: **Telegram** is the minimal-effort fallback (p
 long-polling works with the existing `ureq`; the server keeps updates up to 24 h, the best
 offline queue of the four) but its bots are globally DM-able, so auth is a chat-id allowlist with
 no membership control. **Self-hosted Matrix** is the sovereignty option (Olm/Megolm E2EE hides
-content from the homeserver operator) but moves the dependency to a homeserver the *phone* must
+content from the homeserver operator) but moves the dependency to a homeserver the _phone_ must
 reach — inbound exposure or an overlay — cutting against the one-binary loopback posture.
 **Discord** is acceptable but adds the heaviest protocol (gateway lifecycle, heartbeat/resume,
 privileged `MESSAGE_CONTENT` intent), has no offline queue for message events, and buys nothing
@@ -65,20 +65,20 @@ channel.
 
 ## 2. Candidates
 
-| | **Slack** | **Discord** | **Telegram** | **Matrix (self-hosted)** |
-|---|---|---|---|---|
-| Dial-out transport | Socket Mode WS (Hub→Slack) | Gateway WS (Hub→Discord) | `getUpdates` long-poll (Hub→api.telegram.org) | `/sync` long-poll (Hub→homeserver) |
-| Inbound needed? | No (WS out) | No (WS out) | No (HTTPS out) | No **for the Hub** — but the *phone* must reach the homeserver (exposure/overlay) |
-| Setup friction | Create app → toggle Socket Mode → app-level token (`xapp-`) + bot token (`xoxb-`); granular permissions only | Developer Portal app → bot token → enable `MESSAGE_CONTENT` privileged intent → invite bot to a guild | @BotFather → token; no portal toggles | Run + secure a homeserver (Synapse/Continuwuity/Tuwunel) — a new persistent service |
-| Rate limits (homelab scale) | 1 msg/s per channel + bursts; per-method tiers; **unlisted apps get Tier 1 limits** on some read methods | 50 req/s global + per-route buckets; parse headers, never hard-code | 1 msg/s per chat; 20/min per group; ~30/s broadcast | Homeserver-defined; negligible for one user |
-| Interactivity | Block Kit: buttons, sections, select menus; threads (`thread_ts`) | Components v2 (buttons), embeds; threads | Inline-keyboard buttons; no threads in the 1:1 sense | Plain messages (HTML-capable); **no native button/component model** |
-| Message size | ~4,000 chars advised; >40,000 truncated; `markdown_text` ≤12,000 | 2,000 chars content; embeds ≤10 / 6,000 chars total | Platform cap (~4,096 chars; not re-verified this session) | Event-size limits per server config |
-| Offline queue while Hub asleep | HTTP mode: 3 retries (immediately, 1 min, 5 min) + opt-in "Delayed Events" hourly for 24 h; **Socket Mode disconnect behavior UNKNOWN** → backfill via `conversations.history` | Gateway `Resume` replays missed events only within the session window ("timeout after a few minutes"); message events otherwise lost | **Updates stored server-side up to 24 h** | `/sync` `since`/`next_batch`: server retains history; client catches up on reconnect |
-| Membership control (= reply-auth surface) | Private workspace: members are who you invite; single-member is the standard personal pattern | Private guild; note bots can only DM users who **share a server** (error 50007/50278) | **None** — any Telegram user can find the bot and DM it; auth must be a chat-id allowlist | Room invites + you are the homeserver admin |
-| Mobile UX | Polished app; push via Slack's infra (Hub needs no FCM/APNs) *[INFERENCE]* | Polished app; push via Discord's infra *[INFERENCE]* | Excellent app + notifications; inline buttons work well | Element and others; E2EE device management adds friction *[INFERENCE]* |
-| Cloud sees content | Yes (plaintext to Slack) | Yes — precedent project's own warning: "Discord holds it without end-to-end encryption, and server administrators can read every channel" (ClaudeTalk README) | Yes (plaintext to Telegram) | **No, in E2EE rooms** — Olm/Megolm; the homeserver operator cannot read content |
-| Self-hostable | No | No | No (a local Bot API server exists for file-size limits, but delivery still rides Telegram's cloud) *[INFERENCE]* | Yes — the whole point |
-| Rust cost on this stack | New WS client dep (ureq can't do WSS) | New WS client + gateway state machine (heartbeat/resume/intents) | **Zero new deps** — plain HTTPS, existing ureq | Zero new deps for raw `/sync`+send; `matrix-rust-sdk`/`Ruma` exist but are heavy/async |
+|                                           | **Slack**                                                                                                                                                                      | **Discord**                                                                                                                                                   | **Telegram**                                                                                                     | **Matrix (self-hosted)**                                                               |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Dial-out transport                        | Socket Mode WS (Hub→Slack)                                                                                                                                                     | Gateway WS (Hub→Discord)                                                                                                                                      | `getUpdates` long-poll (Hub→api.telegram.org)                                                                    | `/sync` long-poll (Hub→homeserver)                                                     |
+| Inbound needed?                           | No (WS out)                                                                                                                                                                    | No (WS out)                                                                                                                                                   | No (HTTPS out)                                                                                                   | No **for the Hub** — but the _phone_ must reach the homeserver (exposure/overlay)      |
+| Setup friction                            | Create app → toggle Socket Mode → app-level token (`xapp-`) + bot token (`xoxb-`); granular permissions only                                                                   | Developer Portal app → bot token → enable `MESSAGE_CONTENT` privileged intent → invite bot to a guild                                                         | @BotFather → token; no portal toggles                                                                            | Run + secure a homeserver (Synapse/Continuwuity/Tuwunel) — a new persistent service    |
+| Rate limits (homelab scale)               | 1 msg/s per channel + bursts; per-method tiers; **unlisted apps get Tier 1 limits** on some read methods                                                                       | 50 req/s global + per-route buckets; parse headers, never hard-code                                                                                           | 1 msg/s per chat; 20/min per group; ~30/s broadcast                                                              | Homeserver-defined; negligible for one user                                            |
+| Interactivity                             | Block Kit: buttons, sections, select menus; threads (`thread_ts`)                                                                                                              | Components v2 (buttons), embeds; threads                                                                                                                      | Inline-keyboard buttons; no threads in the 1:1 sense                                                             | Plain messages (HTML-capable); **no native button/component model**                    |
+| Message size                              | ~4,000 chars advised; >40,000 truncated; `markdown_text` ≤12,000                                                                                                               | 2,000 chars content; embeds ≤10 / 6,000 chars total                                                                                                           | Platform cap (~4,096 chars; not re-verified this session)                                                        | Event-size limits per server config                                                    |
+| Offline queue while Hub asleep            | HTTP mode: 3 retries (immediately, 1 min, 5 min) + opt-in "Delayed Events" hourly for 24 h; **Socket Mode disconnect behavior UNKNOWN** → backfill via `conversations.history` | Gateway `Resume` replays missed events only within the session window ("timeout after a few minutes"); message events otherwise lost                          | **Updates stored server-side up to 24 h**                                                                        | `/sync` `since`/`next_batch`: server retains history; client catches up on reconnect   |
+| Membership control (= reply-auth surface) | Private workspace: members are who you invite; single-member is the standard personal pattern                                                                                  | Private guild; note bots can only DM users who **share a server** (error 50007/50278)                                                                         | **None** — any Telegram user can find the bot and DM it; auth must be a chat-id allowlist                        | Room invites + you are the homeserver admin                                            |
+| Mobile UX                                 | Polished app; push via Slack's infra (Hub needs no FCM/APNs) _[INFERENCE]_                                                                                                     | Polished app; push via Discord's infra _[INFERENCE]_                                                                                                          | Excellent app + notifications; inline buttons work well                                                          | Element and others; E2EE device management adds friction _[INFERENCE]_                 |
+| Cloud sees content                        | Yes (plaintext to Slack)                                                                                                                                                       | Yes — precedent project's own warning: "Discord holds it without end-to-end encryption, and server administrators can read every channel" (ClaudeTalk README) | Yes (plaintext to Telegram)                                                                                      | **No, in E2EE rooms** — Olm/Megolm; the homeserver operator cannot read content        |
+| Self-hostable                             | No                                                                                                                                                                             | No                                                                                                                                                            | No (a local Bot API server exists for file-size limits, but delivery still rides Telegram's cloud) _[INFERENCE]_ | Yes — the whole point                                                                  |
+| Rust cost on this stack                   | New WS client dep (ureq can't do WSS)                                                                                                                                          | New WS client + gateway state machine (heartbeat/resume/intents)                                                                                              | **Zero new deps** — plain HTTPS, existing ureq                                                                   | Zero new deps for raw `/sync`+send; `matrix-rust-sdk`/`Ruma` exist but are heavy/async |
 
 Honorable mentions, rejected as the control channel: **ntfy** — "send push notifications to your
 phone … via simple HTTP PUT or POST" (`docs.ntfy.sh`): one-way, no replies, and on the shared
@@ -97,25 +97,25 @@ to a new surface; ADR-0003 posture). Every candidate below has a **Hub-initiated
 inbound modes exist but are rejected:
 
 - **Slack Socket Mode** (recommended): call `apps.connections.open` with the app-level token →
-  get a `wss://` URL → connect; Events API payloads *and* interactive payloads (button clicks)
+  get a `wss://` URL → connect; Events API payloads _and_ interactive payloads (button clicks)
   arrive over that one WebSocket; URLs "refresh regularly" so the client must be ready to
   reconnect. Slack's own comparison page: Socket Mode "is a great option if you're building an
   on-premise integration, have no ability to receive external HTTP requests", and "if it is a
   requirement that you work behind a firewall and do not have the ability to expose HTTP
   endpoints, Socket Mode is there for you". Limits to design around: **10 concurrent WebSocket
-  connections per app**, and Slack recommends HTTP for *production team* apps — a non-issue for a
+  connections per app**, and Slack recommends HTTP for _production team_ apps — a non-issue for a
   single-user on-prem relay that never lists on the Marketplace (Socket Mode apps "are _not_
   currently allowed" there anyway). HTTP mode's alternative auth — signing secrets + Request URL —
   is inbound and rejected.
 - **Discord Gateway**: fetch the gateway URL → WS → Hello (heartbeat interval) → Identify (token +
   intents) → Ready; heartbeat/ACK keeps it alive; `Resume` with `session_id` + last sequence
-  replays missed events *within the session window*. Reading message content requires the
+  replays missed events _within the session window_. Reading message content requires the
   privileged `MESSAGE_CONTENT` intent, toggled in the Developer Portal (apps with fewer than 10,000
   users may enable it there; verification is required at 100+ guilds — irrelevant for one private
   guild). Protocol weight is the highest of the four.
 - **Telegram**: `getUpdates` long-polling with an `offset` to confirm processed updates; mutually
   exclusive with webhooks; "incoming updates are stored on the server until the bot receives them
-  … but they will not be kept longer than 24 hours" — the only candidate with a *verified*
+  … but they will not be kept longer than 24 hours" — the only candidate with a _verified_
   server-side queue matching the Hub-while-away case. Plain HTTPS: works with `ureq` as-is.
 - **Matrix**: `GET /_matrix/client/v3/sync` with `since` + `timeout` (long-poll); the server
   retains room history, so a reconnecting client catches up from its last `next_batch` token —
@@ -150,7 +150,7 @@ layers, both cheap:
    `event.user` + `team_id` (message-event doc: "`user` property is the ID of the user";
    `channel_type: "im"` for DMs); Discord `author.id`; Telegram `from.id`/`chat.id`; Matrix
    `sender`. The Hub pins the user's IDs in config (ADR-0003's TOML pattern) and ignores everyone
-   else. The precedent pattern is explicit about *where* the pin lives: ClaudeTalk sets owners in
+   else. The precedent pattern is explicit about _where_ the pin lives: ClaudeTalk sets owners in
    `.env` — "Owners are set on the host, in `DISCORD_OWNER_IDS`, and **nothing inside Discord can
    add or remove one**". Do the same: chat must never be able to widen its own allowlist.
 
@@ -165,7 +165,7 @@ Mitigations, all #38-shaped:
   with a stolen account still has to act, and every action is audited.
 - **Audit**: every chat-originated control operation logged with `surface=chat` under #38's W8
   field list (timestamp, node, verb, sanitized args, result, surface). Chat history in the cloud
-  is *not* the audit log (Hubot-era ChatOps lesson, §6).
+  is _not_ the audit log (Hubot-era ChatOps lesson, §6).
 - **Revocation playbook** (W5's shape): Slack — uninstall the app / rotate the bot token in the
   private workspace (one workspace, one admin: minutes); Discord — reset the bot token in the
   Developer Portal; Telegram — revoke the token via @BotFather. Equivalent of deleting one
@@ -177,13 +177,13 @@ Mitigations, all #38-shaped:
 **New threat rows this channel adds to #38's inventory** (severity = blast radius × likelihood,
 single-user homelab):
 
-| # | Severity | Finding | Preconditions | Impact |
-|---|----------|---------|---------------|--------|
-| CH1 | **High** | Chat-account takeover → agent steering | Stolen platform session token (2FA doesn't cover token theft) | Attacker issues control commands as the user; blast radius = whatever the pinned verbs allow |
-| CH2 | Med | Membership creep | Workspace/guild invite widened; or Telegram (no membership control at all) | Strangers can address the bot; mitigated by identity pins + private workspace |
-| CH3 | Med | Content exposure to the cloud provider | Hub posts fleet summaries / agent Q&A | Node names, model names, liveness, prompts leave the homelab; Slack/Discord/Telegram see plaintext — only Matrix E2EE hides it |
-| CH4 | Med | Command injection via chat text | Chat-derived strings reach a shell/SSH path | Same class as #38 C2; closed by W6 + stdin discipline |
-| CH5 | Low-Med | Rogue agent output → chat markup injection / secret leakage | Compromised Node or hostile engine emits crafted content; agent transcripts posted to chat | Markup injection in chat; secrets repeated by the agent become chat messages — ClaudeTalk's redaction is "a safety net, not a guarantee" |
+| #   | Severity | Finding                                                     | Preconditions                                                                              | Impact                                                                                                                                   |
+| --- | -------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| CH1 | **High** | Chat-account takeover → agent steering                      | Stolen platform session token (2FA doesn't cover token theft)                              | Attacker issues control commands as the user; blast radius = whatever the pinned verbs allow                                             |
+| CH2 | Med      | Membership creep                                            | Workspace/guild invite widened; or Telegram (no membership control at all)                 | Strangers can address the bot; mitigated by identity pins + private workspace                                                            |
+| CH3 | Med      | Content exposure to the cloud provider                      | Hub posts fleet summaries / agent Q&A                                                      | Node names, model names, liveness, prompts leave the homelab; Slack/Discord/Telegram see plaintext — only Matrix E2EE hides it           |
+| CH4 | Med      | Command injection via chat text                             | Chat-derived strings reach a shell/SSH path                                                | Same class as #38 C2; closed by W6 + stdin discipline                                                                                    |
+| CH5 | Low-Med  | Rogue agent output → chat markup injection / secret leakage | Compromised Node or hostile engine emits crafted content; agent transcripts posted to chat | Markup injection in chat; secrets repeated by the agent become chat messages — ClaudeTalk's redaction is "a safety net, not a guarantee" |
 
 **Payload scoping is the CH3 mitigation**: post summaries and questions, not raw transcripts;
 treat everything the agents say as potentially secret-bearing. This is the accepted cloud
@@ -197,13 +197,13 @@ The relay chain is: phone ↔ chat cloud ↔ **Hub (awake, outbound)** ↔ overl
 - **The Hub must be awake and online.** A laptop asleep in a bag kills the relay silently — the
   cloud doesn't know, the phone sees a bot that stopped answering. Keep-alive is an ops concern
   with a repo precedent: the systemd user-service item in `docs/future-work.md` ("run the monitor
-  at login so history never gaps") plus a platform sleep inhibitor while relaying *[INFERENCE —
-  standard laptop power-management behavior; no source fetched]*.
+  at login so history never gaps") plus a platform sleep inhibitor while relaying _[INFERENCE —
+  standard laptop power-management behavior; no source fetched]_.
 - **Outbound traversal is the easy case.** A Hub-initiated WS/HTTPS connection works through NAT
-  and CGNAT (hotspot, hotel, car) without any inbound reachability *[INFERENCE — general property
-  of outbound TCP/TLS through NAT]*. The hostile case is the **captive portal**: unauthenticated
+  and CGNAT (hotspot, hotel, car) without any inbound reachability _[INFERENCE — general property
+  of outbound TCP/TLS through NAT]_. The hostile case is the **captive portal**: unauthenticated
   hotspot networks block non-browser traffic until a browser sign-in, taking the relay down with
-  no app-layer fix *[INFERENCE]*. Mitigation is behavioral: reconnect with backoff, and surface
+  no app-layer fix _[INFERENCE]_. Mitigation is behavioral: reconnect with backoff, and surface
   "relay down" to the user out-of-band when possible.
 - **Offline queue differs per platform** (table in §2): Telegram queues updates 24 h server-side
   (verified); Matrix catches up from `since` tokens (verified); Slack's HTTP mode retries 3× and
@@ -218,9 +218,9 @@ The relay chain is: phone ↔ chat cloud ↔ **Hub (awake, outbound)** ↔ overl
   dialing LAN addresses.
 - **Traffic analysis**: the provider sees the Hub's IP, connection timing, and volume — homelab
   liveness metadata leaks to the cloud regardless of content protection. Inherent, not
-  app-fixable; the same shape as #38 C7 *[INFERENCE]*.
+  app-fixable; the same shape as #38 C7 _[INFERENCE]_.
 - **Push delivery to the phone is the platform's job** (Slack/Discord/Telegram apps receive
-  cloud push); the Hub never talks to FCM/APNs *[INFERENCE — standard push architecture]*. This
+  cloud push); the Hub never talks to FCM/APNs _[INFERENCE — standard push architecture]_. This
   is why "soft ping" notifications cost the Hub nothing extra.
 
 ## 6. Precedents
@@ -230,7 +230,7 @@ The relay chain is: phone ↔ chat cloud ↔ **Hub (awake, outbound)** ↔ overl
   2013; WIRED 2015). The durable lesson xOps-school-style guidance repeats: allow-list typed
   commands, never wrap a shell, gate risky commands, and **keep your own audit record — chat
   history is not an audit log**. This repo's W6/W8 already encode that.
-- **ClaudeTalk** (Discord, self-hosted bridge to Claude Code — the closest *behavioral* precedent):
+- **ClaudeTalk** (Discord, self-hosted bridge to Claude Code — the closest _behavioral_ precedent):
   one Discord channel per conversation, resumable from the terminal afterwards; owner IDs pinned
   host-side in `.env`, "everyone else is ignored: messages dropped, commands refused"; tool
   approvals on by default with **Approve once / Deny / Approve the rest of this turn** buttons in
@@ -240,7 +240,7 @@ The relay chain is: phone ↔ chat cloud ↔ **Hub (awake, outbound)** ↔ overl
   plaintext on Discord). Also notes Claude Code's own **Remote Control** feature "drives a local
   session from claude.ai or the mobile apps, and also needs the process alive" — the vendor
   alternative to a chat bridge, cloud-vendor-bound rather than chat-service-bound.
-- **SlackAgentBridge** (Slack — the closest *architectural* precedent): Socket Mode with an
+- **SlackAgentBridge** (Slack — the closest _architectural_ precedent): Socket Mode with an
   `xapp-` app token (`connections:write` scope) and `xoxb-` bot token; **a private Slack channel
   per native session**; `/sab-claim` binds the bridge to its owner; provider processes live in
   tmux so closing every terminal doesn't kill sessions. Its warning banner is the right tone for
@@ -263,22 +263,22 @@ The relay chain is: phone ↔ chat cloud ↔ **Hub (awake, outbound)** ↔ overl
 
 **Slack via Socket Mode**, with these design constraints (cheapest-wins order, #38 style):
 
-| # | Win | Kills / bounds | Cost |
-|---|-----|----------------|------|
-| R1 | Single-member free workspace; one app: Socket Mode on, bot token `chat:write` + `im:history`, app-level token `connections:write` | CH2 (membership = auth); zero inbound | App creation, minutes |
-| R2 | Pin the user's Slack ID + team ID in `config.toml` (ADR-0003 pattern); ignore all other senders; **nothing changeable from chat** | CH2 residual; ClaudeTalk's owner-pin pattern | A few lines + config keys |
-| R3 | Destructive verbs behind Block Kit confirmation buttons; W6 validation (verb allowlist, regex, caps) on every chat-originated command; C2 stdin discipline | CH1 blast radius; CH4 | Rides #40's confirmation list |
-| R4 | Audit rows with `surface=chat` (W8 fields); cloud chat history explicitly *not* the audit record | CH1 detectability | Tracing calls already wired |
-| R5 | Thread per agent session; batched digest for routine; questions/approvals always ping, answers ping only after absence (ClaudeTalk's 120 s as the starting number) | Map's hybrid-notification intent; rate limits (≤1 msg/s per channel) | Message-shaping code |
-| R6 | WS client decision: a minimal WSS client or `tokio-tungstenite` (new dep; the sync headless CLI runs it on a dedicated thread) *[INFERENCE — effort estimate]* | The one real build cost of Slack | New crate or hand-rolled frame loop |
-| R7 | Reconnect with backoff; on reconnect, backfill via `conversations.history` (`ts` dedupe); digest is the recovery mechanism; Socket Mode offline behavior assumed lossy (UNKNOWN) | Hub-while-away gaps | Polling/backoff code |
-| R8 | Payload scope: summaries + questions only, never raw transcripts; treat agent output as secret-bearing; redaction is a safety net | CH3; CH5 | Discipline, not code |
-| R9 | Revocation playbook: uninstall app / rotate bot token in the private workspace (minutes; one admin) | CH1 window | Written procedure |
-| R10 | Fail-closed (W9): chat outage never degrades Node reachability; keep the Hub awake while relaying (systemd user service + sleep inhibitor) | C3/C7 fallback paths; silent relay death | Policy + ops |
+| #   | Win                                                                                                                                                                              | Kills / bounds                                                       | Cost                                |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------- |
+| R1  | Single-member free workspace; one app: Socket Mode on, bot token `chat:write` + `im:history`, app-level token `connections:write`                                                | CH2 (membership = auth); zero inbound                                | App creation, minutes               |
+| R2  | Pin the user's Slack ID + team ID in `config.toml` (ADR-0003 pattern); ignore all other senders; **nothing changeable from chat**                                                | CH2 residual; ClaudeTalk's owner-pin pattern                         | A few lines + config keys           |
+| R3  | Destructive verbs behind Block Kit confirmation buttons; W6 validation (verb allowlist, regex, caps) on every chat-originated command; C2 stdin discipline                       | CH1 blast radius; CH4                                                | Rides #40's confirmation list       |
+| R4  | Audit rows with `surface=chat` (W8 fields); cloud chat history explicitly _not_ the audit record                                                                                 | CH1 detectability                                                    | Tracing calls already wired         |
+| R5  | Thread per agent session; batched digest for routine; questions/approvals always ping, answers ping only after absence (ClaudeTalk's 120 s as the starting number)               | Map's hybrid-notification intent; rate limits (≤1 msg/s per channel) | Message-shaping code                |
+| R6  | WS client decision: a minimal WSS client or `tokio-tungstenite` (new dep; the sync headless CLI runs it on a dedicated thread) _[INFERENCE — effort estimate]_                   | The one real build cost of Slack                                     | New crate or hand-rolled frame loop |
+| R7  | Reconnect with backoff; on reconnect, backfill via `conversations.history` (`ts` dedupe); digest is the recovery mechanism; Socket Mode offline behavior assumed lossy (UNKNOWN) | Hub-while-away gaps                                                  | Polling/backoff code                |
+| R8  | Payload scope: summaries + questions only, never raw transcripts; treat agent output as secret-bearing; redaction is a safety net                                                | CH3; CH5                                                             | Discipline, not code                |
+| R9  | Revocation playbook: uninstall app / rotate bot token in the private workspace (minutes; one admin)                                                                              | CH1 window                                                           | Written procedure                   |
+| R10 | Fail-closed (W9): chat outage never degrades Node reachability; keep the Hub awake while relaying (systemd user service + sleep inhibitor)                                       | C3/C7 fallback paths; silent relay death                             | Policy + ops                        |
 
 **ADR-0003 note**: the posture survives intact — the Hub accepts zero inbound connections, the
 cloud dependency is outbound-only and bounded to one app in one private workspace, and Nodes never
-touch the chat cloud. What is *given up* is content confidentiality (CH3): fleet summaries and
+touch the chat cloud. What is _given up_ is content confidentiality (CH3): fleet summaries and
 agent Q&A are visible to Slack in plaintext. That is the trade the ticket itself names; if it ever
 becomes unacceptable, the switch trigger is self-hosted Matrix (§2), accepting a homeserver the
 phone must reach plus E2EE device management on the Hub side.
@@ -287,7 +287,7 @@ phone must reach plus E2EE device management on the Hub side.
 
 - **Telegram** — if the WS dependency (R6) is refused, or the 24 h server-side queue is valued
   over Slack's undocumented Socket Mode offline behavior. Plain HTTPS fits `ureq` with zero new
-  deps. Accept: no membership control (chat-id allowlist is the *only* gate), weaker interactivity,
+  deps. Accept: no membership control (chat-id allowlist is the _only_ gate), weaker interactivity,
   and the same plaintext-to-cloud exposure.
 - **Self-hosted Matrix** (Synapse, or the Rust Continuwuity/Tuwunel; `matrix-rust-sdk`/`Ruma`
   available) — only if cloud content visibility becomes unacceptable. E2EE (Olm/Megolm) hides
@@ -296,7 +296,7 @@ phone must reach plus E2EE device management on the Hub side.
   overlay dependency on #31), and the weakest interactive-control primitives of the four.
 - **Discord** — if user preference flips. Same auth pattern (private guild + pinned author IDs),
   same outbound shape (Gateway WS), but the heaviest protocol and no offline queue for message
-  events; the `MESSAGE_CONTENT` privileged-intent toggle is a setup footgun (bots receive *empty*
+  events; the `MESSAGE_CONTENT` privileged-intent toggle is a setup footgun (bots receive _empty_
   messages without it — ClaudeTalk's setup step 3 exists precisely for this).
 
 ## 8. Open questions handed downstream
@@ -341,8 +341,7 @@ intents; privileged-intent rules: <10,000 users toggle in portal, 100+ guilds ve
 [Rate Limits](https://docs.discord.com/developers/topics/rate-limits) (50 req/s global;
 per-route buckets; 429 + `Retry-After`) ·
 [Message Resource](https://docs.discord.com/developers/resources/message) (2,000-char content;
-embeds ≤10 / 6,000 chars; components). Bot-DM constraint (shared guild required; errors 50007 /
-50278) verified via error-code aggregations citing Discord's opcodes/status-codes docs
+embeds ≤10 / 6,000 chars; components). Bot-DM constraint (shared guild required; errors 50007 / 50278) verified via error-code aggregations citing Discord's opcodes/status-codes docs
 [e.g.](https://www.conferbot.com/errors/discord/50007) — secondary, flagged.
 
 Telegram (core.telegram.org, fetched 2026-12-21):

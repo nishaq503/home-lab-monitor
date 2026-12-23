@@ -76,16 +76,16 @@ Threat actors: (a) an attacker on the **untrusted local network** (café Wi-Fi, 
 (d) **malware on the Hub** running as the user; (e) a **malicious web page / LAN peer** reaching
 an exposed Hub UI. Severity = blast radius × likelihood for a single-user homelab tool.
 
-| # | Severity | Finding | Preconditions | Impact |
-|---|----------|---------|---------------|--------|
-| C1 | **High** | Hub loss/theft/compromise → fleet compromise (it holds SSH credentials to every Node) | laptop stolen, or malware as user, or unattended unlocked session | all Nodes' engines/models/configs driven by attacker; telemetry store exfiltrated |
-| C2 | **High** | Command injection: user-supplied values (model names, paths, config) re-parsed by the remote shell | any code path that interpolates input into an `ssh` command string | arbitrary command execution on the Node as the SSH user; with sloppy sudo, root |
-| C3 | **High** (if UI exposed) | Unauthenticated Hub UI on an untrusted LAN = the whole control plane is open | Hub UI bound non-loopback on café/hotspot network (charting's "LAN-facing surface" outcome) | anyone on the network can kill engines, rewrite configs, delete models — #30's T1/T2 classes now front fleet-destructive verbs |
-| C4 | **Med-High** | Host-key MITM: first-connect TOFU, or `StrictHostKeyChecking` loosened, or DNS hijack of Node names | attacker on path at first connect, or config drift to `no`/`ask`-accept | commands executed against an attacker "Node"; telemetry poisoned; stolen-command replay |
-| C5 | **Med** | Lateral movement & over-privilege: agent forwarding (`ssh -A`) or a root/broad-sudo SSH user turns one compromised Node into the fleet | forwarding enabled, or SSH user has broad sudo | compromised Node uses the Hub's agent/credentials against other Nodes |
-| C6 | **Med** | Rogue output → Hub-UI XSS: remote stdout/config values rendered into the Hub WebView | a compromised Node (or hostile engine) emits crafted bytes; UI uses `innerHTML` (precedent: #30 T5) | script runs in the control-plane UI → drives C1/C3 against the fleet |
-| C7 | **Low-Med** | Traffic analysis on the untrusted network: fleet size, Node liveness, command timing/volume observable | any local-network observer | metadata disclosure; inference-schedule fingerprinting. Content/destinations hidden by the overlay (mechanism-dependent, #31) |
-| C8 | **Low-Med** | Download-pipeline abuse: arbitrary URL/path/disk on the Node (SSRF into Node LAN, path traversal, disk exhaustion) | management download feature without validation (#39/#40 scope) | Node-internal probes, overwrite of Node files, filled disks |
+| #   | Severity                 | Finding                                                                                                                                | Preconditions                                                                                       | Impact                                                                                                                         |
+| --- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| C1  | **High**                 | Hub loss/theft/compromise → fleet compromise (it holds SSH credentials to every Node)                                                  | laptop stolen, or malware as user, or unattended unlocked session                                   | all Nodes' engines/models/configs driven by attacker; telemetry store exfiltrated                                              |
+| C2  | **High**                 | Command injection: user-supplied values (model names, paths, config) re-parsed by the remote shell                                     | any code path that interpolates input into an `ssh` command string                                  | arbitrary command execution on the Node as the SSH user; with sloppy sudo, root                                                |
+| C3  | **High** (if UI exposed) | Unauthenticated Hub UI on an untrusted LAN = the whole control plane is open                                                           | Hub UI bound non-loopback on café/hotspot network (charting's "LAN-facing surface" outcome)         | anyone on the network can kill engines, rewrite configs, delete models — #30's T1/T2 classes now front fleet-destructive verbs |
+| C4  | **Med-High**             | Host-key MITM: first-connect TOFU, or `StrictHostKeyChecking` loosened, or DNS hijack of Node names                                    | attacker on path at first connect, or config drift to `no`/`ask`-accept                             | commands executed against an attacker "Node"; telemetry poisoned; stolen-command replay                                        |
+| C5  | **Med**                  | Lateral movement & over-privilege: agent forwarding (`ssh -A`) or a root/broad-sudo SSH user turns one compromised Node into the fleet | forwarding enabled, or SSH user has broad sudo                                                      | compromised Node uses the Hub's agent/credentials against other Nodes                                                          |
+| C6  | **Med**                  | Rogue output → Hub-UI XSS: remote stdout/config values rendered into the Hub WebView                                                   | a compromised Node (or hostile engine) emits crafted bytes; UI uses `innerHTML` (precedent: #30 T5) | script runs in the control-plane UI → drives C1/C3 against the fleet                                                           |
+| C7  | **Low-Med**              | Traffic analysis on the untrusted network: fleet size, Node liveness, command timing/volume observable                                 | any local-network observer                                                                          | metadata disclosure; inference-schedule fingerprinting. Content/destinations hidden by the overlay (mechanism-dependent, #31)  |
+| C8  | **Low-Med**              | Download-pipeline abuse: arbitrary URL/path/disk on the Node (SSRF into Node LAN, path traversal, disk exhaustion)                     | management download feature without validation (#39/#40 scope)                                      | Node-internal probes, overwrite of Node files, filled disks                                                                    |
 
 ## 3. Threat analysis
 
@@ -112,7 +112,7 @@ compromise (#27 notes say exactly this). Decompose:
    stored decryptable-by-disk alone.
 3. **The agent socket is not a secret boundary.** ssh-agent(1): the socket "is accessible only to
    the current user, but is easily abused by root or another instance of the same user." Malware
-   running **as the user** (threat actor (d)) can therefore *use* the keys without extracting them
+   running **as the user** (threat actor (d)) can therefore _use_ the keys without extracting them
    — keychain storage raises the bar (OS prompt/Touch ID on macOS) but does not stop a same-user
    process on an unlocked, logged-in session. This is the residual risk no at-rest measure fully
    closes; §4's revocation playbook bounds it in time.
@@ -123,7 +123,7 @@ require the user explicitly authorise operations by touching or tapping them," a
 "so long as the hardware token is attached when the keys are used"
 ([release-8.2](https://www.openssh.com/txt/release-8.2); ssh-keygen(1) FIDO AUTHENTICATOR section,
 including resident-key download). A stolen laptop **without the token** cannot authenticate.
-Trade-off to record: a *resident* key on a token that travels with the laptop just moves the
+Trade-off to record: a _resident_ key on a token that travels with the laptop just moves the
 fleet-key to the token — token loss = fleet compromise, mitigated by the same revocation playbook.
 
 **Revocation on loss (playbook, not code):**
@@ -159,7 +159,7 @@ should fail, never fall back to dialing LAN addresses over the current untrusted
 **The mechanics, verbatim.** Two parsing stages, and the naive fix fails at the second:
 
 1. Hub → ssh: ssh(1): "If supplied, the arguments will be appended to the command, **separated by
-   spaces**, before it is sent to the server to be executed." Note: *separated by spaces* — ssh
+   spaces**, before it is sent to the server to be executed." Note: _separated by spaces_ — ssh
    does **not** quote or escape them.
 2. ssh → remote shell: sshd(8): the client "requests an interactive shell or execution of a
    non-interactive command, which sshd **will execute via the user's shell using its -c
@@ -168,7 +168,7 @@ should fail, never fall back to dialing LAN addresses over the current untrusted
 So `Command::new("ssh").arg(node).arg("status").arg(model_name)` on the Hub still delivers
 `status <model_name>` as one string to the Node's shell, which re-splits and re-interprets it. A
 model name of `x; rm -rf ~` executes `rm -rf ~`. **Passing values as separate argv elements to ssh
-is necessary but not sufficient** — the quoting must target the *remote* shell, or the data must
+is necessary but not sufficient** — the quoting must target the _remote_ shell, or the data must
 never touch a shell at all. (OWASP makes the same shape of point about `Runtime.exec(String)` vs
 shell: [OS Command Injection Defense Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html).)
 
@@ -181,7 +181,7 @@ shell: [OS Command Injection Defense Cheat Sheet](https://cheatsheetseries.owasp
   in the `SSH_ORIGINAL_COMMAND` environment variable" (sshd(8)); `ForceCommand` does the same
   server-side (sshd_config(5)). The Hub runs the fixed dispatcher with **no command argument** and
   pipes the operation as data on **stdin** (e.g. a JSON line: verb + validated fields). The remote
-  shell ever sees only the fixed dispatcher path; user data never passes through *any* shell. This
+  shell ever sees only the fixed dispatcher path; user data never passes through _any_ shell. This
   is the cheapest structurally-injection-proof design and costs one small script per Node (an ops
   artifact, not app code).
 - **Option 2 — escaping**, if a shell string is unavoidable: POSIX single-quote wrapping with the
@@ -213,7 +213,7 @@ values rendered by the Hub UI). That threat and its fix live under C6 below.
 
 - **What the transport already buys.** SSH is "intended to provide secure encrypted communications
   between two untrusted hosts over an insecure network" (ssh(1)) — content confidentiality survives
-  a rogue AP *provided host keys are verified* (C4) and the overlay/transport is end-to-end.
+  a rogue AP _provided host keys are verified_ (C4) and the overlay/transport is end-to-end.
   NCSC's advice for the hotspot itself ("Don't connect to unknown Wi-Fi Hotspots", §1) is the
   user-level baseline; the app cannot fix who controls the AP.
 - **The overlay is the reachability answer, and #31 owns it.** This ticket decides nothing about
@@ -224,16 +224,16 @@ values rendered by the Hub UI). That threat and its fix live under C6 below.
   Hub fails closed when the overlay is down (§3 C1). Peer precedent for why app-layer auth still
   rides on top: Beszel's docs warn its SSH mode "assumes a trusted network path" and recommend
   WS+HTTPS on untrusted networks (#29 §1); Tailscale's own docs note "ACLs do not affect what a
-  device can or cannot access on its local network" (#30 §4) — the network layer answers *reach*,
-  not *identity*.
+  device can or cannot access on its local network" (#30 §4) — the network layer answers _reach_,
+  not _identity_.
 - **DNS on untrusted networks.** If Node addressing uses names, resolution must ride the overlay's
   resolver, never public DNS from the hotspot network (a rogue AP answering DNS is the classic
   path to C4's "fake Node"). Addressing Nodes by overlay-provided address/IP removes the DNS
   layer from the attack surface entirely — cheapest option, and it composes with any #31 outcome.
 - **Traffic analysis (C7) is inherent and cannot be app-fixed.** Encryption hides content; the
-  local network still observes peers, timing, and volume. *[INFERENCE — general property of
-  encrypted transport on shared media; no primary source fetched for this specific claim.]* What
-  the overlay *may* add is destination-hiding (a mesh hides per-Node destinations behind overlay
+  local network still observes peers, timing, and volume. _[INFERENCE — general property of
+  encrypted transport on shared media; no primary source fetched for this specific claim.]_ What
+  the overlay _may_ add is destination-hiding (a mesh hides per-Node destinations behind overlay
   endpoints; a relay topology hides even more) — mechanism-dependent, so #31's decision carries a
   privacy consequence worth stating there. Residual exposure today: fleet size and command timing
   are metadata a café observer collects regardless.
@@ -253,7 +253,7 @@ values rendered by the Hub UI). That threat and its fix live under C6 below.
   refuses changed ones; `ask` is the default; and "The host keys of known hosts will be verified
   automatically in all cases." **Requirement for the control plane: `yes`**, with keys pre-seeded
   (§4 W3).
-- **The TOFU gap is structural.** With `ask`/`accept-new` (or a bare first connect), the *first*
+- **The TOFU gap is structural.** With `ask`/`accept-new` (or a bare first connect), the _first_
   connection is trusted on first sight — a MITM present at that moment is indistinguishable from
   the real Node, and everything after inherits the poison. No OpenSSH setting closes this; the
   only fix is **out-of-band fingerprint delivery at provisioning** (read the Node's host key
@@ -271,7 +271,7 @@ values rendered by the Hub UI). That threat and its fix live under C6 below.
   pipeline details).
 - **Overlay does not replace pinning.** If #31 picks an overlay whose provider could be compromised
   (or a relay path), end-to-end host-key verification is the last line that still tells the Hub
-  it is talking to *its* Node. Pinning survives every overlay decision.
+  it is talking to _its_ Node. Pinning survives every overlay decision.
 
 ### C5 — Blast radius & lateral movement
 
@@ -281,7 +281,7 @@ reboots, so a malicious launch arg is a backdoor), download arbitrary models (di
 arbitrary content if URLs/paths are unvalidated), delete models (costly data loss), read anything
 the SSH user can read on each Node, and exfiltrate the Hub's consolidated telemetry store.
 
-**What one rogue command can do** is the same set scoped to one Node — *if* the SSH user is
+**What one rogue command can do** is the same set scoped to one Node — _if_ the SSH user is
 powerful. Bound it:
 
 - **Dedicated non-root SSH user per Node** (`hlm-ctl`-class), owning only what management needs:
@@ -345,7 +345,7 @@ options — decided there, required here):
    at minimum, credential-required ideally (#30 §5's "exposed ⇒ credential required" policy maps
    onto the Hub UI directly).
 2. **If the UI is LAN-facing** (charting's likely outcome, #27 notes): on an untrusted network that
-   means the token is the *only* thing between the café LAN and fleet control. #30's frozen-frontend
+   means the token is the _only_ thing between the café LAN and fleet control. #30's frozen-frontend
    constraint **does not bind this UI** — the management UI is a new Hub surface (#27 notes), so a
    header/bearer token is viable without amending ADR-0001/0002; if the Hub UI reuses frozen
    dashboard assets, #30's cookie-session/Basic options still govern that part.
@@ -354,28 +354,28 @@ options — decided there, required here):
    (T1) now means "kill engine / rewrite config / delete model" on a Node. CSRF and DNS-rebinding
    defenses are not optional once destructive verbs sit behind the UI.
 4. **Physical layer**: an unlocked, logged-in laptop at a café is already C1; UI auth protects the
-   *network* path, not the physical one. Screen-lock policy and the revocation playbook (§3 C1)
+   _network_ path, not the physical one. Screen-lock policy and the revocation playbook (§3 C1)
    cover the rest.
 5. **Alternative worth putting to #31**: expose the Hub UI only on the overlay (tailnet address),
    not the LAN — then "LAN-facing surface" becomes "tailnet-facing surface" and the network-layer
    gate does most of the work. That is a #31/#40 decision; the threat model only requires that
-   *some* gate exists before the UI is reachable off-box.
+   _some_ gate exists before the UI is reachable off-box.
 
 ## 4. Cheapest wins (ranked, #30-style)
 
-| # | Win | Kills / bounds | Cost | Decided by |
-|---|-----|----------------|------|------------|
-| W1 | Dedicated non-root SSH user per Node; `authorized_keys` entry with `restrict` (+`no-pty`); forced-command dispatcher (`command=`/`ForceCommand`) reading operations from **stdin**, fixed verb allowlist | C2 structurally; C5 blast radius; audit integrity | One ops script + sshd config per Node; **zero Node app code** | #40 (scope), ops (provisioning) |
-| W2 | Hub spawns ssh via `std::process::Command` argv only (`Command::new(program)` — no local shell, [rust docs](https://doc.rust-lang.org/std/process/struct.Command.html)); per-Node `IdentityFile` + `IdentitiesOnly`; **never `-A`** | C5 lateral movement; local-shell injection | A few lines + config policy | #40 |
-| W3 | Out-of-band host-fingerprint delivery at provisioning → pre-seeded `known_hosts`; `StrictHostKeyChecking=yes`; `UpdateHostKeys` for rotation; `RevokedHostKeys`/KRL playbook | C4 (changed-key + TOFU-at-provision classes) | Provisioning step + config; no code | #40 / ops |
-| W4 | Credentials: per-Node passphrase-protected keys; OS keychain via `keyring` crate (4.2.0) or `~/.ssh` + agent; FIDO2 `*-sk` keys optional; FDE baseline (FileVault/BitLocker/LUKS) | C1 at-rest | Crate dep or zero-dep file convention; FDE is OS config | #40 |
-| W5 | Revocation-on-loss playbook: delete one `authorized_keys` line per Node; optional CA + short-lived certs (`ssh-keygen -s … -V …`) + `RevokedKeys`; host-key KRL | C1 window | Written procedure; CA optional | #40 |
-| W6 | Validation layer: verb allowlist; model-name/path regex (OWASP Note A metacharacters excluded) + length cap; `--` before positionals; sudoers `Cmnd_Alias` exact-unit `NOPASSWD` | C2 argument-injection residual; sudo trap | Small validator module (repo has `regex`) | #40 |
-| W7 | Hub UI: loopback default; token when exposed (rides #31/#30); Host+Origin validation (#30 win f); output-encode every remote-derived string (no `innerHTML`) | C3; C6/XSS | #30's (f) is ~20 lines precedent; UI encoding is discipline | #31 (token), #40 (UI) |
-| W8 | Audit: structured tracing events (`node`, verb, target, result, surface) per ADR-0004 + persistent audit table via existing `rusqlite` (decision for #40); dispatcher logs Node-side | C5 detectability | Tracing calls already wired; table is additive | #40 |
-| W9 | Fail-closed reachability: management dials only overlay addresses; no fallback to LAN/public paths when the overlay is down | C3/C4 fallback paths; C7 exposure | Policy + address validation | #31 (mechanism), #40 (enforcement) |
+| #   | Win                                                                                                                                                                                                                                 | Kills / bounds                                    | Cost                                                          | Decided by                         |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------- |
+| W1  | Dedicated non-root SSH user per Node; `authorized_keys` entry with `restrict` (+`no-pty`); forced-command dispatcher (`command=`/`ForceCommand`) reading operations from **stdin**, fixed verb allowlist                            | C2 structurally; C5 blast radius; audit integrity | One ops script + sshd config per Node; **zero Node app code** | #40 (scope), ops (provisioning)    |
+| W2  | Hub spawns ssh via `std::process::Command` argv only (`Command::new(program)` — no local shell, [rust docs](https://doc.rust-lang.org/std/process/struct.Command.html)); per-Node `IdentityFile` + `IdentitiesOnly`; **never `-A`** | C5 lateral movement; local-shell injection        | A few lines + config policy                                   | #40                                |
+| W3  | Out-of-band host-fingerprint delivery at provisioning → pre-seeded `known_hosts`; `StrictHostKeyChecking=yes`; `UpdateHostKeys` for rotation; `RevokedHostKeys`/KRL playbook                                                        | C4 (changed-key + TOFU-at-provision classes)      | Provisioning step + config; no code                           | #40 / ops                          |
+| W4  | Credentials: per-Node passphrase-protected keys; OS keychain via `keyring` crate (4.2.0) or `~/.ssh` + agent; FIDO2 `*-sk` keys optional; FDE baseline (FileVault/BitLocker/LUKS)                                                   | C1 at-rest                                        | Crate dep or zero-dep file convention; FDE is OS config       | #40                                |
+| W5  | Revocation-on-loss playbook: delete one `authorized_keys` line per Node; optional CA + short-lived certs (`ssh-keygen -s … -V …`) + `RevokedKeys`; host-key KRL                                                                     | C1 window                                         | Written procedure; CA optional                                | #40                                |
+| W6  | Validation layer: verb allowlist; model-name/path regex (OWASP Note A metacharacters excluded) + length cap; `--` before positionals; sudoers `Cmnd_Alias` exact-unit `NOPASSWD`                                                    | C2 argument-injection residual; sudo trap         | Small validator module (repo has `regex`)                     | #40                                |
+| W7  | Hub UI: loopback default; token when exposed (rides #31/#30); Host+Origin validation (#30 win f); output-encode every remote-derived string (no `innerHTML`)                                                                        | C3; C6/XSS                                        | #30's (f) is ~20 lines precedent; UI encoding is discipline   | #31 (token), #40 (UI)              |
+| W8  | Audit: structured tracing events (`node`, verb, target, result, surface) per ADR-0004 + persistent audit table via existing `rusqlite` (decision for #40); dispatcher logs Node-side                                                | C5 detectability                                  | Tracing calls already wired; table is additive                | #40                                |
+| W9  | Fail-closed reachability: management dials only overlay addresses; no fallback to LAN/public paths when the overlay is down                                                                                                         | C3/C4 fallback paths; C7 exposure                 | Policy + address validation                                   | #31 (mechanism), #40 (enforcement) |
 
-**Assessment.** W1–W3 are the structural core and are mostly *ops* (user, sshd config,
+**Assessment.** W1–W3 are the structural core and are mostly _ops_ (user, sshd config,
 provisioning) — they cost Node-side setup time, not Hub code. W4–W6 are small Hub-side code
 (policy + validation + storage convention). W7 rides decisions #31/#30 already own; W8–W9 are
 policy. Nothing here requires a new ADR: ADR-0001 is untouched (Node dashboard frozen; management
@@ -400,7 +400,7 @@ carries the audit fields.
    prune. #30's win (f) (Host+Origin) is a prerequisite for the management UI, not optional
    polish.
 4. **Traffic analysis is not fixable at the app layer**, and the overlay's destination-hiding is
-   mechanism-dependent (#31). Stated as inherent metadata exposure; flagged as *[INFERENCE]* in
+   mechanism-dependent (#31). Stated as inherent metadata exposure; flagged as _[INFERENCE]_ in
    §3 C3/C7.
 5. **FIDO2 keys protect a stolen laptop only if the token is not with it**; resident keys move the
    fleet key onto the token. Either way the revocation playbook (W5) is the real answer to loss.
@@ -408,7 +408,7 @@ carries the audit fields.
    if keys are pre-seeded out-of-band (W3). A "pin on first use" policy is pinning the attacker's
    key if the MITM is present at first connect.
 7. **The overlay assumption has a limit**: an overlay (or relay) provider inside the trust envelope
-   sees traffic metadata and, if compromised, can MITM *unless* end-to-end host-key verification
+   sees traffic metadata and, if compromised, can MITM _unless_ end-to-end host-key verification
    holds (C4). Pinning is the control that survives every #31 outcome.
 8. **Version facts** (verified): FIDO2/sk- keys landed in OpenSSH 8.2 (2020-02-14);
    `RevokedHostKeys` in 6.8; KRL format in PROTOCOL.krl; current release 10.3 (2026-04-02);

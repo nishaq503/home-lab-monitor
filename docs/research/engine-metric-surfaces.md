@@ -19,9 +19,9 @@ Three premises in the ticket did not survive verification:
    [ollama/ollama#16998](https://github.com/ollama/ollama/pull/16998) ("server: add
    metrics endpoint") was created 2026-07-01 and is still **OPEN** with
    `mergeable: CONFLICTING` as of its last update 2026-11-21 (`gh pr view 16998
-   --repo ollama/ollama`). A search for merged metrics PRs finds nothing comparable.
+--repo ollama/ollama`). A search for merged metrics PRs finds nothing comparable.
    Ollama's official docs have no `/metrics` page. The metric list below is the PR's
-   *proposed* surface, not shipped behavior.
+   _proposed_ surface, not shipped behavior.
 2. **llama.cpp exposes 25 `llamacpp:` series, not ~15.** The current server README
    table grew a `prompt_cache_disk_*` family (8 series, needs `--cache-disk`) and a
    per-position spec-decode series since the ticket was written.
@@ -48,12 +48,12 @@ the monitor polls today: once per tick, four HTTP GETs, no auth while bound to
 
 ### Poll endpoints
 
-| Endpoint | Role in harvest | Failure mode |
-| --- | --- | --- |
-| `GET /metrics?format=prometheus` | All tick gauge/counter values | Fails the tick |
-| `GET /v1/status` | Load state, uptime, activity, context, machine stats | Fails the tick |
-| `GET /slots` | Live per-slot state (first object only) | Best-effort; never fails the tick |
-| `GET /api/monitor` | Request ring (latest 100) → Turn rows | Best-effort; never fails the tick |
+| Endpoint                         | Role in harvest                                      | Failure mode                      |
+| -------------------------------- | ---------------------------------------------------- | --------------------------------- |
+| `GET /metrics?format=prometheus` | All tick gauge/counter values                        | Fails the tick                    |
+| `GET /v1/status`                 | Load state, uptime, activity, context, machine stats | Fails the tick                    |
+| `GET /slots`                     | Live per-slot state (first object only)              | Best-effort; never fails the tick |
+| `GET /api/monitor`               | Request ring (latest 100) → Turn rows                | Best-effort; never fails the tick |
 
 `/health` also exists (load percent during model load) but is not polled.
 
@@ -74,30 +74,30 @@ numeric/string columns are the `Tick` struct (`src-tauri/src/store.rs:169-277`).
 inferred from naming (`_total` = counter, rates/values = gauge) — the collector sums
 everything regardless of type.
 
-| Basalt metric | Labels | Type | Tick columns |
-| --- | --- | --- | --- |
-| `basalt_prefill_tokens_per_second` | — | gauge (rate) | `prefill_tok_s` |
-| `basalt_decode_tokens_per_second` | — | gauge (rate) | `decode_tok_s` |
-| `basalt_kv_cache_used_tokens` / `_capacity_tokens` / `_used_tokens_peak` | — | gauge | `kv_used`, `kv_capacity`, `kv_peak` |
-| `basalt_max_context_tokens` | — | gauge | `max_context` |
-| `basalt_prefix_cache_hit_tokens_total` / `_query_tokens_total` | — | counter | `cache_pct` (derived %) |
-| `basalt_gpu_memory_used_bytes` / `_total_bytes` / `_used_bytes_peak` | — | gauge | `gpu_used`, `gpu_total`, `gpu_peak` |
-| `basalt_gpu_memory_part_bytes` | `part=experts\|kv\|other` | gauge | `gpu_experts`, `gpu_kv`, `gpu_other` |
-| `basalt_gpu_utilization_ratio` / `_temperature_celsius` / `_power_watts` | — | gauge | `gpu_util`, `gpu_temp`, `gpu_power` |
-| `basalt_ram_used_bytes` / `_total_bytes` | — | gauge | `ram_used`, `ram_total` |
-| `basalt_ram_part_bytes` | `part=experts\|page_cache\|other` | gauge | `ram_experts`, `ram_page_cache`, `ram_other` |
-| `basalt_gpu_expert_slots` | — | gauge | `expert_slots` |
-| `basalt_expert_lookups_total` | `tier=vram\|ram\|ssd\|peer` | counter | `look_vram`, `look_ram`, `look_ssd`, `look_peer`, `expert_hit_pct` (derived %) |
-| `basalt_preemptions_total` | — | counter | `preemptions_total` |
-| `basalt_requests_preempted` | — | gauge | `preempted_now` |
-| `basalt_kv_refused_total` | `reason=admit\|grow` | counter | `kv_refused_admit`, `kv_refused_grow` |
-| `basalt_queue_refused_total` | `reason=full\|timeout` | counter | `queue_refused_full`, `queue_refused_timeout` |
-| `basalt_requests_running` / `_waiting` | — | gauge | `running`, `waiting` |
-| `basalt_request_slots` | — | gauge | `slots` |
-| `basalt_conversation_cache_parked` / `_bytes` | — | gauge | `conv_parked`, `conv_bytes` |
-| `basalt_conversation_cache_restores_total` / `_evictions_total` | — | counter | `conv_restores`, `conv_evictions` |
-| `basalt_draft_tokens_total` / `_accepted_total` | — | counter | `draft_total`, `draft_accepted`, `draft_acc_pct` (derived %) |
-| `basalt_prompt_tokens_total` / `_generation_tokens_total` | — | counter | `prompt_tokens_total`, `generation_tokens_total` |
+| Basalt metric                                                            | Labels                            | Type         | Tick columns                                                                   |
+| ------------------------------------------------------------------------ | --------------------------------- | ------------ | ------------------------------------------------------------------------------ |
+| `basalt_prefill_tokens_per_second`                                       | —                                 | gauge (rate) | `prefill_tok_s`                                                                |
+| `basalt_decode_tokens_per_second`                                        | —                                 | gauge (rate) | `decode_tok_s`                                                                 |
+| `basalt_kv_cache_used_tokens` / `_capacity_tokens` / `_used_tokens_peak` | —                                 | gauge        | `kv_used`, `kv_capacity`, `kv_peak`                                            |
+| `basalt_max_context_tokens`                                              | —                                 | gauge        | `max_context`                                                                  |
+| `basalt_prefix_cache_hit_tokens_total` / `_query_tokens_total`           | —                                 | counter      | `cache_pct` (derived %)                                                        |
+| `basalt_gpu_memory_used_bytes` / `_total_bytes` / `_used_bytes_peak`     | —                                 | gauge        | `gpu_used`, `gpu_total`, `gpu_peak`                                            |
+| `basalt_gpu_memory_part_bytes`                                           | `part=experts\|kv\|other`         | gauge        | `gpu_experts`, `gpu_kv`, `gpu_other`                                           |
+| `basalt_gpu_utilization_ratio` / `_temperature_celsius` / `_power_watts` | —                                 | gauge        | `gpu_util`, `gpu_temp`, `gpu_power`                                            |
+| `basalt_ram_used_bytes` / `_total_bytes`                                 | —                                 | gauge        | `ram_used`, `ram_total`                                                        |
+| `basalt_ram_part_bytes`                                                  | `part=experts\|page_cache\|other` | gauge        | `ram_experts`, `ram_page_cache`, `ram_other`                                   |
+| `basalt_gpu_expert_slots`                                                | —                                 | gauge        | `expert_slots`                                                                 |
+| `basalt_expert_lookups_total`                                            | `tier=vram\|ram\|ssd\|peer`       | counter      | `look_vram`, `look_ram`, `look_ssd`, `look_peer`, `expert_hit_pct` (derived %) |
+| `basalt_preemptions_total`                                               | —                                 | counter      | `preemptions_total`                                                            |
+| `basalt_requests_preempted`                                              | —                                 | gauge        | `preempted_now`                                                                |
+| `basalt_kv_refused_total`                                                | `reason=admit\|grow`              | counter      | `kv_refused_admit`, `kv_refused_grow`                                          |
+| `basalt_queue_refused_total`                                             | `reason=full\|timeout`            | counter      | `queue_refused_full`, `queue_refused_timeout`                                  |
+| `basalt_requests_running` / `_waiting`                                   | —                                 | gauge        | `running`, `waiting`                                                           |
+| `basalt_request_slots`                                                   | —                                 | gauge        | `slots`                                                                        |
+| `basalt_conversation_cache_parked` / `_bytes`                            | —                                 | gauge        | `conv_parked`, `conv_bytes`                                                    |
+| `basalt_conversation_cache_restores_total` / `_evictions_total`          | —                                 | counter      | `conv_restores`, `conv_evictions`                                              |
+| `basalt_draft_tokens_total` / `_accepted_total`                          | —                                 | counter      | `draft_total`, `draft_accepted`, `draft_acc_pct` (derived %)                   |
+| `basalt_prompt_tokens_total` / `_generation_tokens_total`                | —                                 | counter      | `prompt_tokens_total`, `generation_tokens_total`                               |
 
 Derived (not raw metrics): `model_state` (`derive_state` from status + slot),
 `uptime_s`, `requests_total`, `in_flight` (from `/v1/status`), `slot_tok_s`, `slot_ctx`,
@@ -127,14 +127,14 @@ history outlives it.
 
 ### Churn risk
 
-Low-medium and *owned*: Basalt is the user's own stack (same author family as the
+Low-medium and _owned_: Basalt is the user's own stack (same author family as the
 model packs), the monitor pins its output through the parity harness
 (`tests/parity/baseline/`), and column names are Basalt-shaped by design. Upstream
 release notes (jesdga95/basalt) are the only churn source.
 
 ### Collector-fit
 
-This *is* the pattern: `BasaltCollector` (collector.rs:215-308) holds every
+This _is_ the pattern: `BasaltCollector` (collector.rs:215-308) holds every
 Basalt-specific fact — the four endpoints, the `basalt_*` family names, the label
 vocabularies, the status/slot JSON shapes. Store, poll loop (`Poller`), and dashboard
 stay engine-agnostic. Everything below is measured against this baseline.
@@ -151,20 +151,20 @@ conflicting; created 2026-07-01, last updated 2026-11-21). Its body specifies an
 opt-in Prometheus endpoint gated on `OLLAMA_METRICS=1`, deliberately without a
 Prometheus-client dependency tree:
 
-| Metric (proposed) | Type (per PR) | Tells you | Basalt equivalent / GAP |
-| --- | --- | --- | --- |
-| `ollama_requests_queued` | gauge | Queue depth | ≈ `waiting` |
-| `ollama_queue_capacity` | gauge | Queue ceiling | ≈ `slots` (capacity sense) |
-| `ollama_models_loaded` | gauge | Loaded model count | ≈ `loaded` (status) |
-| `http_requests_total` | counter | HTTP request rate | ≈ `requests_total` (status activity) |
-| `ollama_total_duration_seconds` | counter | Total request time | GAP (histogram material only) |
-| `ollama_load_duration_seconds` | counter | Model load / cold start | GAP — closest is conversation-restore time |
-| `ollama_prompt_eval_total` | counter | Prompt tokens | ≈ `prompt_tokens_total` |
-| `ollama_prompt_eval_duration_seconds` | counter | Prefill time | GAP as a rate; derivable |
-| `ollama_eval_total` | counter | Generated tokens | ≈ `generation_tokens_total` |
-| `ollama_eval_duration_seconds` | counter | Decode time | GAP as a rate; derivable |
-| `ollama_build_info` | gauge (info) | Version label | GAP |
-| `ollama_peak_memory_bytes` | gauge | Peak memory | ≈ `gpu_peak`-style peak, but not GPU-partitioned |
+| Metric (proposed)                     | Type (per PR) | Tells you               | Basalt equivalent / GAP                          |
+| ------------------------------------- | ------------- | ----------------------- | ------------------------------------------------ |
+| `ollama_requests_queued`              | gauge         | Queue depth             | ≈ `waiting`                                      |
+| `ollama_queue_capacity`               | gauge         | Queue ceiling           | ≈ `slots` (capacity sense)                       |
+| `ollama_models_loaded`                | gauge         | Loaded model count      | ≈ `loaded` (status)                              |
+| `http_requests_total`                 | counter       | HTTP request rate       | ≈ `requests_total` (status activity)             |
+| `ollama_total_duration_seconds`       | counter       | Total request time      | GAP (histogram material only)                    |
+| `ollama_load_duration_seconds`        | counter       | Model load / cold start | GAP — closest is conversation-restore time       |
+| `ollama_prompt_eval_total`            | counter       | Prompt tokens           | ≈ `prompt_tokens_total`                          |
+| `ollama_prompt_eval_duration_seconds` | counter       | Prefill time            | GAP as a rate; derivable                         |
+| `ollama_eval_total`                   | counter       | Generated tokens        | ≈ `generation_tokens_total`                      |
+| `ollama_eval_duration_seconds`        | counter       | Decode time             | GAP as a rate; derivable                         |
+| `ollama_build_info`                   | gauge (info)  | Version label           | GAP                                              |
+| `ollama_peak_memory_bytes`            | gauge         | Peak memory             | ≈ `gpu_peak`-style peak, but not GPU-partitioned |
 
 What it **lacks** vs Basalt's 52 columns: KV/cache state (no prefix-cache metrics at
 all), GPU memory/temp/power/util, preemptions, refusals, expert/conversation tiers,
@@ -208,7 +208,7 @@ from v0.40.0.
 
 ### Collector-fit
 
-If #16998 merges, Ollama is the *easiest* collector: one Prometheus endpoint, no auth,
+If #16998 merges, Ollama is the _easiest_ collector: one Prometheus endpoint, no auth,
 plain text — `parse_prometheus` works unchanged. But the mapping is thin: ~5 of
 Basalt's 52 columns have equivalents, and there is no turn source at all (per-response
 fields are client-side). A polling monitor gets queue depth, load duration, and token
@@ -235,36 +235,36 @@ triggers model reload or resets the idle timer), same as `/health`, `/props`,
 Current series (README table + test file; 25 in the table, plus
 `prompt_tokens_cached_total` which the test asserts but the README table omits):
 
-| Metric | Type | Tells you | Basalt equivalent / GAP |
-| --- | --- | --- | --- |
-| `llamacpp:prompt_tokens_total` | counter | Prompt tokens processed (**excludes cached**) | ≈ `prompt_tokens_total` (semantics differ: Basalt's includes?) |
-| `llamacpp:prompt_tokens_cached_total` | counter | Prompt tokens reused from cache | ≈ `cache_n`-style cached count; feeds hit ratio |
-| `llamacpp:prompt_seconds_total` | counter | Prompt process time | GAP as rate; derivable |
-| `llamacpp:prompt_tokens_seconds` | gauge | Average prompt throughput tok/s | ≈ `prefill_tok_s` |
-| `llamacpp:tokens_predicted_total` | counter | Generation tokens | ≈ `generation_tokens_total` |
-| `llamacpp:tokens_predicted_seconds_total` | counter | Predict process time | GAP as rate; derivable |
-| `llamacpp:predicted_tokens_seconds` | gauge | Average generation throughput tok/s | ≈ `decode_tok_s` |
-| `llamacpp:requests_processing` | gauge | Requests in flight | ≈ `running` / `in_flight` |
-| `llamacpp:requests_deferred` | gauge | Deferred (queued) requests | ≈ `waiting` |
-| `llamacpp:n_tokens_max` | counter | High-water context size observed | ≈ `kv_peak` (tokens) |
-| `llamacpp:n_decode_total` | counter | `llama_decode()` calls | GAP (batching cadence) |
-| `llamacpp:n_busy_slots_per_decode` | gauge | Avg busy slots per decode call | GAP (batch efficiency) |
-| `llamacpp:kv_preemptions_total` | counter | KV-full preemptions | ≈ `preemptions_total` |
-| `llamacpp:kv_preempted_tokens_total` | counter | Tokens whose KV was freed | GAP |
-| `llamacpp:spec_decode_num_drafts_total` | counter | Verification steps | ≈ `draft_total`-adjacent |
-| `llamacpp:spec_decode_num_draft_tokens_total` | counter | Draft tokens generated | ≈ `draft_total` |
-| `llamacpp:spec_decode_num_accepted_tokens_total` | counter | Drafts accepted | ≈ `draft_accepted` → `draft_acc_pct` |
-| `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | counter | Acceptance per draft position (`position` label) | GAP (finer than Basalt) |
-| `llamacpp:prompt_cache_disk_saves_total` | counter | Prompts saved to disk cache | ≈ `conv_restores`-family (disk tier events) |
-| `llamacpp:prompt_cache_disk_save_bytes_total` | counter | Bytes written | ≈ conversation-cache bytes |
-| `llamacpp:prompt_cache_disk_save_seconds_total` | counter | Save time | GAP |
-| `llamacpp:prompt_cache_disk_loads_total` | counter | Prompts loaded from disk cache | ≈ `conv_restores` |
-| `llamacpp:prompt_cache_disk_load_bytes_total` | counter | Bytes read | GAP |
-| `llamacpp:prompt_cache_disk_load_seconds_total` | counter | Load time | GAP |
-| `llamacpp:prompt_cache_disk_evictions_total` | counter | Files evicted (max-size) | ≈ `conv_evictions` |
-| `llamacpp:prompt_cache_disk_skips_total` | counter | Saves skipped, `reason=lora\|min_tokens\|quota` | ≈ refusal-by-reason family |
-| `llamacpp:prompt_cache_disk_files` | gauge | Files in cache dir | GAP |
-| `llamacpp:prompt_cache_disk_bytes` | gauge | Cache dir size | GAP |
+| Metric                                                   | Type    | Tells you                                        | Basalt equivalent / GAP                                        |
+| -------------------------------------------------------- | ------- | ------------------------------------------------ | -------------------------------------------------------------- |
+| `llamacpp:prompt_tokens_total`                           | counter | Prompt tokens processed (**excludes cached**)    | ≈ `prompt_tokens_total` (semantics differ: Basalt's includes?) |
+| `llamacpp:prompt_tokens_cached_total`                    | counter | Prompt tokens reused from cache                  | ≈ `cache_n`-style cached count; feeds hit ratio                |
+| `llamacpp:prompt_seconds_total`                          | counter | Prompt process time                              | GAP as rate; derivable                                         |
+| `llamacpp:prompt_tokens_seconds`                         | gauge   | Average prompt throughput tok/s                  | ≈ `prefill_tok_s`                                              |
+| `llamacpp:tokens_predicted_total`                        | counter | Generation tokens                                | ≈ `generation_tokens_total`                                    |
+| `llamacpp:tokens_predicted_seconds_total`                | counter | Predict process time                             | GAP as rate; derivable                                         |
+| `llamacpp:predicted_tokens_seconds`                      | gauge   | Average generation throughput tok/s              | ≈ `decode_tok_s`                                               |
+| `llamacpp:requests_processing`                           | gauge   | Requests in flight                               | ≈ `running` / `in_flight`                                      |
+| `llamacpp:requests_deferred`                             | gauge   | Deferred (queued) requests                       | ≈ `waiting`                                                    |
+| `llamacpp:n_tokens_max`                                  | counter | High-water context size observed                 | ≈ `kv_peak` (tokens)                                           |
+| `llamacpp:n_decode_total`                                | counter | `llama_decode()` calls                           | GAP (batching cadence)                                         |
+| `llamacpp:n_busy_slots_per_decode`                       | gauge   | Avg busy slots per decode call                   | GAP (batch efficiency)                                         |
+| `llamacpp:kv_preemptions_total`                          | counter | KV-full preemptions                              | ≈ `preemptions_total`                                          |
+| `llamacpp:kv_preempted_tokens_total`                     | counter | Tokens whose KV was freed                        | GAP                                                            |
+| `llamacpp:spec_decode_num_drafts_total`                  | counter | Verification steps                               | ≈ `draft_total`-adjacent                                       |
+| `llamacpp:spec_decode_num_draft_tokens_total`            | counter | Draft tokens generated                           | ≈ `draft_total`                                                |
+| `llamacpp:spec_decode_num_accepted_tokens_total`         | counter | Drafts accepted                                  | ≈ `draft_accepted` → `draft_acc_pct`                           |
+| `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | counter | Acceptance per draft position (`position` label) | GAP (finer than Basalt)                                        |
+| `llamacpp:prompt_cache_disk_saves_total`                 | counter | Prompts saved to disk cache                      | ≈ `conv_restores`-family (disk tier events)                    |
+| `llamacpp:prompt_cache_disk_save_bytes_total`            | counter | Bytes written                                    | ≈ conversation-cache bytes                                     |
+| `llamacpp:prompt_cache_disk_save_seconds_total`          | counter | Save time                                        | GAP                                                            |
+| `llamacpp:prompt_cache_disk_loads_total`                 | counter | Prompts loaded from disk cache                   | ≈ `conv_restores`                                              |
+| `llamacpp:prompt_cache_disk_load_bytes_total`            | counter | Bytes read                                       | GAP                                                            |
+| `llamacpp:prompt_cache_disk_load_seconds_total`          | counter | Load time                                        | GAP                                                            |
+| `llamacpp:prompt_cache_disk_evictions_total`             | counter | Files evicted (max-size)                         | ≈ `conv_evictions`                                             |
+| `llamacpp:prompt_cache_disk_skips_total`                 | counter | Saves skipped, `reason=lora\|min_tokens\|quota`  | ≈ refusal-by-reason family                                     |
+| `llamacpp:prompt_cache_disk_files`                       | gauge   | Files in cache dir                               | GAP                                                            |
+| `llamacpp:prompt_cache_disk_bytes`                       | gauge   | Cache dir size                                   | GAP                                                            |
 
 Disk-cache series read 0 without `--cache-disk`; spec-decode series read 0 when
 drafting is off. What llama.cpp **lacks** vs Basalt: KV used/capacity (only the
@@ -340,33 +340,33 @@ optional `--api-key` (`vllm/entrypoints/common/cli_args.py`). No request-ring,
 
 Core families (types verified in `loggers.py`):
 
-| Metric | Type | Tells you | Basalt equivalent / GAP |
-| --- | --- | --- | --- |
-| `vllm:num_requests_running` | gauge | Running requests | ≈ `running` |
-| `vllm:num_requests_waiting` | gauge | Queued requests | ≈ `waiting` |
-| `vllm:num_requests_waiting_by_reason` | gauge | Queue depth split by reason | GAP (finer than Basalt) |
-| `vllm:kv_cache_usage_perc` | gauge | KV cache utilization % | ≈ `kv_used/kv_capacity` as a ratio |
-| `vllm:engine_sleep_state` | gauge | Sleep state | ≈ `asleep` |
-| `vllm:corrupted_requests` / `watermark_requests` | gauge (conditional) | Health signals | GAP |
-| `vllm:prefix_cache_queries` / `_hits` | counter | Prefix-cache traffic | ≈ `query_tokens_total`/`hit_tokens_total` (requests, not tokens) |
-| `vllm:external_prefix_cache_queries` / `_hits` | counter | External (connector) cache | GAP |
-| `vllm:prompt_tokens` / `generation_tokens` | counter | Token totals | ≈ `prompt_tokens_total`/`generation_tokens_total` |
-| `vllm:prompt_tokens_by_source` | counter | Prompt tokens by source | GAP |
-| `vllm:prompt_tokens_cached` / `_by_source` | counter | Cached tokens **by tier: device/host/disk/p2p** | Finer than Basalt's single `cache_pct`; maps to the expert-tier idea |
-| `vllm:num_preemptions` | counter | Preemptions | ≈ `preemptions_total` |
-| `vllm:admission_rejections` | counter | Refused admissions | ≈ `kv_refused_*`/`queue_refused_*` (one counter) |
-| `vllm:request_success` | counter | Completed requests by finish reason | GAP (outcome-by-reason) |
-| `vllm:time_to_first_token_seconds` | histogram | TTFT distribution | GAP as stored data — Basalt exposes TTFT histograms too but stores only per-turn |
-| `vllm:inter_token_latency_seconds` | histogram | ITL distribution | GAP |
-| `vllm:request_time_per_output_token_seconds` | histogram | TPOT distribution | GAP |
-| `vllm:e2e_request_latency_seconds` | histogram | End-to-end latency | ≈ per-turn `wallclock_s`, but as distribution |
-| `vllm:request_queue_time_seconds` | histogram | Queue wait | GAP (Basalt exposes uncollected) |
-| `vllm:request_inference_time_seconds` / `_prefill_time_seconds` / `_decode_time_seconds` | histogram | Phase breakdown | GAP |
-| `vllm:request_prompt_tokens` / `_generation_tokens` / `_max_num_generation_tokens` | histogram | Workload shape | GAP |
-| `vllm:request_num_preemptions` | histogram | Per-request preemption count | GAP |
-| `vllm:request_prefill_kv_computed_tokens` | histogram | KV computed per request | GAP |
-| `vllm:iteration_tokens_total` / `cudagraph_step_tokens` / `cudagraph_padding_tokens` | histogram | Per-step token counts | GAP |
-| `vllm:lora_requests_info` / `cache_config_info` | gauge (info) | Config info | GAP |
+| Metric                                                                                   | Type                | Tells you                                       | Basalt equivalent / GAP                                                          |
+| ---------------------------------------------------------------------------------------- | ------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| `vllm:num_requests_running`                                                              | gauge               | Running requests                                | ≈ `running`                                                                      |
+| `vllm:num_requests_waiting`                                                              | gauge               | Queued requests                                 | ≈ `waiting`                                                                      |
+| `vllm:num_requests_waiting_by_reason`                                                    | gauge               | Queue depth split by reason                     | GAP (finer than Basalt)                                                          |
+| `vllm:kv_cache_usage_perc`                                                               | gauge               | KV cache utilization %                          | ≈ `kv_used/kv_capacity` as a ratio                                               |
+| `vllm:engine_sleep_state`                                                                | gauge               | Sleep state                                     | ≈ `asleep`                                                                       |
+| `vllm:corrupted_requests` / `watermark_requests`                                         | gauge (conditional) | Health signals                                  | GAP                                                                              |
+| `vllm:prefix_cache_queries` / `_hits`                                                    | counter             | Prefix-cache traffic                            | ≈ `query_tokens_total`/`hit_tokens_total` (requests, not tokens)                 |
+| `vllm:external_prefix_cache_queries` / `_hits`                                           | counter             | External (connector) cache                      | GAP                                                                              |
+| `vllm:prompt_tokens` / `generation_tokens`                                               | counter             | Token totals                                    | ≈ `prompt_tokens_total`/`generation_tokens_total`                                |
+| `vllm:prompt_tokens_by_source`                                                           | counter             | Prompt tokens by source                         | GAP                                                                              |
+| `vllm:prompt_tokens_cached` / `_by_source`                                               | counter             | Cached tokens **by tier: device/host/disk/p2p** | Finer than Basalt's single `cache_pct`; maps to the expert-tier idea             |
+| `vllm:num_preemptions`                                                                   | counter             | Preemptions                                     | ≈ `preemptions_total`                                                            |
+| `vllm:admission_rejections`                                                              | counter             | Refused admissions                              | ≈ `kv_refused_*`/`queue_refused_*` (one counter)                                 |
+| `vllm:request_success`                                                                   | counter             | Completed requests by finish reason             | GAP (outcome-by-reason)                                                          |
+| `vllm:time_to_first_token_seconds`                                                       | histogram           | TTFT distribution                               | GAP as stored data — Basalt exposes TTFT histograms too but stores only per-turn |
+| `vllm:inter_token_latency_seconds`                                                       | histogram           | ITL distribution                                | GAP                                                                              |
+| `vllm:request_time_per_output_token_seconds`                                             | histogram           | TPOT distribution                               | GAP                                                                              |
+| `vllm:e2e_request_latency_seconds`                                                       | histogram           | End-to-end latency                              | ≈ per-turn `wallclock_s`, but as distribution                                    |
+| `vllm:request_queue_time_seconds`                                                        | histogram           | Queue wait                                      | GAP (Basalt exposes uncollected)                                                 |
+| `vllm:request_inference_time_seconds` / `_prefill_time_seconds` / `_decode_time_seconds` | histogram           | Phase breakdown                                 | GAP                                                                              |
+| `vllm:request_prompt_tokens` / `_generation_tokens` / `_max_num_generation_tokens`       | histogram           | Workload shape                                  | GAP                                                                              |
+| `vllm:request_num_preemptions`                                                           | histogram           | Per-request preemption count                    | GAP                                                                              |
+| `vllm:request_prefill_kv_computed_tokens`                                                | histogram           | KV computed per request                         | GAP                                                                              |
+| `vllm:iteration_tokens_total` / `cudagraph_step_tokens` / `cudagraph_padding_tokens`     | histogram           | Per-step token counts                           | GAP                                                                              |
+| `vllm:lora_requests_info` / `cache_config_info`                                          | gauge (info)        | Config info                                     | GAP                                                                              |
 
 Speculative decoding (`vllm/v1/metrics/spec_decode.py`):
 `vllm:spec_decode_num_draft_tokens_total`, `_num_accepted_tokens_total`,
@@ -389,7 +389,7 @@ records (histograms only), TTFT as a stored scalar.
 
 ### Version-churn risk
 
-Medium-high but *managed*: vLLM documents a deprecation policy (deprecated in X.Y,
+Medium-high but _managed_: vLLM documents a deprecation policy (deprecated in X.Y,
 hidden in X.Y+1 with `--show-hidden-metrics-for-version`, removed in X.Y+2), and the
 V0→V1 era already renamed `gpu_cache_usage_perc` → `kv_cache_usage_perc` (noted in
 `.scratch/research-llm-dashboards.md`). Conditional families appear/disappear with
@@ -405,7 +405,7 @@ linked from vLLM's own install docs). Core vLLM does not run on macOS natively.
 ### Collector-fit
 
 Prometheus text at a default-on `/metrics` → parser generalizes. But vLLM is the
-*widest* surface and the *least* Basalt-shaped: most of its value is histograms
+_widest_ surface and the _least_ Basalt-shaped: most of its value is histograms
 (Basalt stores none of them today) and tier-labeled cache counters (Basalt has
 `expert_lookups_total{tier}` but vLLM's is prompt-token caching). A vLLM collector
 wants a different tick shape — ratios and derived rates (`rate()` equivalents), not
@@ -433,27 +433,27 @@ launches with it; default server port 30000). Auth: optional `--api-key`
 
 Core series (verified in the docs' exposition example + collector source):
 
-| Metric | Type | Tells you | Basalt equivalent / GAP |
-| --- | --- | --- | --- |
-| `sglang:prompt_tokens_total` | counter | Prefill tokens | ≈ `prompt_tokens_total` |
-| `sglang:generation_tokens_total` | counter | Generation tokens | ≈ `generation_tokens_total` |
-| `sglang:cached_tokens_total` | counter | Cache-hit tokens (Rust frontend labels by `cache_source` tier) | ≈ cached-token count; tier labels finer |
-| `sglang:num_requests_total` / `num_aborted_requests_total` | counter | Request outcomes | ≈ `requests_total` + GAP (aborts) |
-| `sglang:spec_verify_calls_total` | counter | Spec-decode verifications | GAP |
-| `sglang:num_running_reqs` | gauge | Running requests | ≈ `running` |
-| `sglang:num_queue_reqs` | gauge | Queued requests | ≈ `waiting` |
-| `sglang:num_used_tokens` | gauge | KV tokens in use | ≈ `kv_used` |
-| `sglang:token_usage` | gauge | KV pool usage (bottleneck across pools; source FIXME says the name is misleading and a rename awaits deprecation) | ≈ `kv_used/kv_capacity` ratio |
-| `sglang:gen_throughput` | gauge | Generation tok/s | ≈ `decode_tok_s` (no prefill-rate gauge — GAP) |
-| `sglang:cache_hit_rate` | gauge | Prefix-cache hit rate | ≈ `cache_pct` (precomputed, per-rank) |
-| `sglang:time_to_first_token_seconds` | histogram | TTFT distribution | GAP as stored data |
-| `sglang:e2e_request_latency_seconds` | histogram | E2E latency | ≈ per-turn wall clock, as distribution |
-| `sglang:inter_token_latency_seconds` | histogram | ITL | GAP |
-| `sglang:request_time_per_output_token_seconds` | histogram | TPOT | GAP |
-| `sglang:prompt_tokens_histogram` / `uncached_prompt_tokens_histogram` / `generation_tokens_histogram` | histogram | Workload shape | GAP |
-| `sglang:spec_num_steps` / `spec_num_draft_tokens` | gauge | **Active config**, not cumulative counts | GAP vs Basalt's cumulative draft counters |
-| `sglang:startup_time_seconds` / `startup_cuda_graph_time_seconds` | gauge | Startup cost | GAP |
-| `sglang:get_loads_duration_seconds` | histogram | Load duration | ≈ load-duration signal |
+| Metric                                                                                                | Type      | Tells you                                                                                                         | Basalt equivalent / GAP                        |
+| ----------------------------------------------------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `sglang:prompt_tokens_total`                                                                          | counter   | Prefill tokens                                                                                                    | ≈ `prompt_tokens_total`                        |
+| `sglang:generation_tokens_total`                                                                      | counter   | Generation tokens                                                                                                 | ≈ `generation_tokens_total`                    |
+| `sglang:cached_tokens_total`                                                                          | counter   | Cache-hit tokens (Rust frontend labels by `cache_source` tier)                                                    | ≈ cached-token count; tier labels finer        |
+| `sglang:num_requests_total` / `num_aborted_requests_total`                                            | counter   | Request outcomes                                                                                                  | ≈ `requests_total` + GAP (aborts)              |
+| `sglang:spec_verify_calls_total`                                                                      | counter   | Spec-decode verifications                                                                                         | GAP                                            |
+| `sglang:num_running_reqs`                                                                             | gauge     | Running requests                                                                                                  | ≈ `running`                                    |
+| `sglang:num_queue_reqs`                                                                               | gauge     | Queued requests                                                                                                   | ≈ `waiting`                                    |
+| `sglang:num_used_tokens`                                                                              | gauge     | KV tokens in use                                                                                                  | ≈ `kv_used`                                    |
+| `sglang:token_usage`                                                                                  | gauge     | KV pool usage (bottleneck across pools; source FIXME says the name is misleading and a rename awaits deprecation) | ≈ `kv_used/kv_capacity` ratio                  |
+| `sglang:gen_throughput`                                                                               | gauge     | Generation tok/s                                                                                                  | ≈ `decode_tok_s` (no prefill-rate gauge — GAP) |
+| `sglang:cache_hit_rate`                                                                               | gauge     | Prefix-cache hit rate                                                                                             | ≈ `cache_pct` (precomputed, per-rank)          |
+| `sglang:time_to_first_token_seconds`                                                                  | histogram | TTFT distribution                                                                                                 | GAP as stored data                             |
+| `sglang:e2e_request_latency_seconds`                                                                  | histogram | E2E latency                                                                                                       | ≈ per-turn wall clock, as distribution         |
+| `sglang:inter_token_latency_seconds`                                                                  | histogram | ITL                                                                                                               | GAP                                            |
+| `sglang:request_time_per_output_token_seconds`                                                        | histogram | TPOT                                                                                                              | GAP                                            |
+| `sglang:prompt_tokens_histogram` / `uncached_prompt_tokens_histogram` / `generation_tokens_histogram` | histogram | Workload shape                                                                                                    | GAP                                            |
+| `sglang:spec_num_steps` / `spec_num_draft_tokens`                                                     | gauge     | **Active config**, not cumulative counts                                                                          | GAP vs Basalt's cumulative draft counters      |
+| `sglang:startup_time_seconds` / `startup_cuda_graph_time_seconds`                                     | gauge     | Startup cost                                                                                                      | GAP                                            |
+| `sglang:get_loads_duration_seconds`                                                                   | histogram | Load duration                                                                                                     | ≈ load-duration signal                         |
 
 Feature-gated additions in the collector (not in the docs' core example): sliding-window
 /SWA KV pool usage (`window_token_usage`, `swa_token_usage`,
@@ -464,12 +464,12 @@ passes, `queue_time_seconds`, `per_stage_req_latency_seconds`, realtime token
 counters. The Rust frontend (`sglang-server`) adds, per
 [rust/.../metrics.rs](https://github.com/sgl-project/sglang/blob/main/rust/sglang-server/src/api_server/core/metrics.rs):
 
-| Metric | Type | Labels | Basalt equivalent / GAP |
-| --- | --- | --- | --- |
-| `sglang:frontend_queue_depth` | gauge | `stage=intake\|tokenizer\|mm\|scheduler` | GAP — per-stage backpressure Basalt doesn't expose |
-| `sglang:frontend_queue_full_total` | counter | `stage=tokenizer\|mm\|scheduler\|mm_family` | ≈ refusal-by-reason family |
-| `sglang:frontend_media_fetch_slot_wait_seconds` | histogram | — | GAP |
-| `sglang:http_requests_total` / `http_responses_total` / `http_requests_active` | counter/gauge | — | ≈ `requests_total` |
+| Metric                                                                         | Type          | Labels                                      | Basalt equivalent / GAP                            |
+| ------------------------------------------------------------------------------ | ------------- | ------------------------------------------- | -------------------------------------------------- |
+| `sglang:frontend_queue_depth`                                                  | gauge         | `stage=intake\|tokenizer\|mm\|scheduler`    | GAP — per-stage backpressure Basalt doesn't expose |
+| `sglang:frontend_queue_full_total`                                             | counter       | `stage=tokenizer\|mm\|scheduler\|mm_family` | ≈ refusal-by-reason family                         |
+| `sglang:frontend_media_fetch_slot_wait_seconds`                                | histogram     | —                                           | GAP                                                |
+| `sglang:http_requests_total` / `http_responses_total` / `http_requests_active` | counter/gauge | —                                           | ≈ `requests_total`                                 |
 
 Labels on request metrics: `model_name`, `engine_type`, `is_streaming`, `tp_rank`,
 `pp_rank`, `moe_ep_rank` (verified in the docs' exposition example) — multi-rank
@@ -510,23 +510,23 @@ localization) with no Basalt column.
 
 ### Today's 52 tick columns, grouped — coverage per engine
 
-| Basalt column group (count) | Ollama (PR #16998) | llama.cpp | vLLM | SGLang |
-| --- | --- | --- | --- | --- |
-| Prefill/decode tok/s (2) | — (derive from counters) | ✅ both gauges | — (derive from counters) | decode only (`gen_throughput`) |
-| KV used/capacity/peak/max-ctx (4) | — | peak only (`n_tokens_max`) | usage % only | used tokens + usage ratio |
-| Live-slot tok/s/ctx/reused (3) | — | ctx + cached (no tok/s) | — | — |
-| Prefix-cache hit % (1) | — | ✅ via cached/total | ✅ (requests; token-tier version finer) | ✅ precomputed gauge |
-| GPU mem used/total/peak/parts (7) | — | — | — | — |
-| GPU util/temp/power (3) | — | — | — | — |
-| RAM used/total/parts (5) | — | — | — | — |
-| Expert lookups/hit%/slots (6) | — | — | — | — |
-| Preemption (2) | — | ✅ counter | ✅ counter (+ histogram) | retracted-req gauge |
-| KV/queue refusals by reason (4) | — | disk-cache skip reasons only | `admission_rejections` (1) | `frontend_queue_full_total` by stage |
-| Running/waiting/slots (3) | queued + capacity (2) | ✅ processing/deferred (2) | ✅ (+by-reason) | ✅ (2) |
-| Conversation-cache parked/bytes/restores/evictions (4) | — | disk prompt-cache family (8, `--cache-disk`) | KV-connector families (gated) | hicache/window (gated) |
-| Draft total/accepted/% (3) | — | ✅ full family + per-position | ✅ full family + per-position | config gauges only |
-| Prompt/generation tokens (2) | ✅ counters | ✅ counters | ✅ counters | ✅ counters |
-| model_state/uptime/requests/in_flight (4) | loaded count + version | `/props` + `/health` (derived) | `/health` (liveness only) | `/get_server_info` (derived) |
+| Basalt column group (count)                            | Ollama (PR #16998)       | llama.cpp                                    | vLLM                                    | SGLang                               |
+| ------------------------------------------------------ | ------------------------ | -------------------------------------------- | --------------------------------------- | ------------------------------------ |
+| Prefill/decode tok/s (2)                               | — (derive from counters) | ✅ both gauges                               | — (derive from counters)                | decode only (`gen_throughput`)       |
+| KV used/capacity/peak/max-ctx (4)                      | —                        | peak only (`n_tokens_max`)                   | usage % only                            | used tokens + usage ratio            |
+| Live-slot tok/s/ctx/reused (3)                         | —                        | ctx + cached (no tok/s)                      | —                                       | —                                    |
+| Prefix-cache hit % (1)                                 | —                        | ✅ via cached/total                          | ✅ (requests; token-tier version finer) | ✅ precomputed gauge                 |
+| GPU mem used/total/peak/parts (7)                      | —                        | —                                            | —                                       | —                                    |
+| GPU util/temp/power (3)                                | —                        | —                                            | —                                       | —                                    |
+| RAM used/total/parts (5)                               | —                        | —                                            | —                                       | —                                    |
+| Expert lookups/hit%/slots (6)                          | —                        | —                                            | —                                       | —                                    |
+| Preemption (2)                                         | —                        | ✅ counter                                   | ✅ counter (+ histogram)                | retracted-req gauge                  |
+| KV/queue refusals by reason (4)                        | —                        | disk-cache skip reasons only                 | `admission_rejections` (1)              | `frontend_queue_full_total` by stage |
+| Running/waiting/slots (3)                              | queued + capacity (2)    | ✅ processing/deferred (2)                   | ✅ (+by-reason)                         | ✅ (2)                               |
+| Conversation-cache parked/bytes/restores/evictions (4) | —                        | disk prompt-cache family (8, `--cache-disk`) | KV-connector families (gated)           | hicache/window (gated)               |
+| Draft total/accepted/% (3)                             | —                        | ✅ full family + per-position                | ✅ full family + per-position           | config gauges only                   |
+| Prompt/generation tokens (2)                           | ✅ counters              | ✅ counters                                  | ✅ counters                             | ✅ counters                          |
+| model_state/uptime/requests/in_flight (4)              | loaded count + version   | `/props` + `/health` (derived)               | `/health` (liveness only)               | `/get_server_info` (derived)         |
 
 **Hardware metrics (GPU util/temp/power, VRAM/RAM parts, expert tiers — 21 of 52
 columns) have NO equivalent in any of the four external engines.** They are Basalt's
@@ -619,13 +619,13 @@ KV/cache/GPU/turn). **Biggest surface, highest churn:** SGLang.
 
 ## 8. Apple Silicon runnability (spec claim, verified)
 
-| Engine | Runs on Apple Silicon | How | Source |
-| --- | --- | --- | --- |
-| Basalt | unverified here | CUDA/NVIDIA-oriented stack per `docs/local-llm.md` (cuBLAS, NVFP4) — no macOS claim found | docs/local-llm.md |
-| Ollama | ✅ native | MLX-powered since 2026-03-30 preview; default for supported models from v0.40.0 | [ollama.com/blog/mlx](https://ollama.com/blog/mlx) |
-| llama.cpp | ✅ native | Metal enabled by default on macOS builds | [docs/build.md](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md) |
-| vLLM | ✅ via plugin | `vllm-project/vllm-metal` (MLX backend, Metal GPU); core vLLM is not macOS-native | [vllm-metal](https://github.com/vllm-project/vllm-metal), [docs](https://docs.vllm.ai/projects/vllm-metal/en/latest/) |
-| SGLang | ✅ opt-in | MLX backend + MPS platform | [apple_metal docs](https://docs.sglang.io/docs/hardware-platforms/apple_metal) |
+| Engine    | Runs on Apple Silicon | How                                                                                       | Source                                                                                                                |
+| --------- | --------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Basalt    | unverified here       | CUDA/NVIDIA-oriented stack per `docs/local-llm.md` (cuBLAS, NVFP4) — no macOS claim found | docs/local-llm.md                                                                                                     |
+| Ollama    | ✅ native             | MLX-powered since 2026-03-30 preview; default for supported models from v0.40.0           | [ollama.com/blog/mlx](https://ollama.com/blog/mlx)                                                                    |
+| llama.cpp | ✅ native             | Metal enabled by default on macOS builds                                                  | [docs/build.md](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md)                                      |
+| vLLM      | ✅ via plugin         | `vllm-project/vllm-metal` (MLX backend, Metal GPU); core vLLM is not macOS-native         | [vllm-metal](https://github.com/vllm-project/vllm-metal), [docs](https://docs.vllm.ai/projects/vllm-metal/en/latest/) |
+| SGLang    | ✅ opt-in             | MLX backend + MPS platform                                                                | [apple_metal docs](https://docs.sglang.io/docs/hardware-platforms/apple_metal)                                        |
 
 The spec's claim ("all four external engines run on Apple Silicon") holds; Basalt is
 the exception and is not part of that claim.

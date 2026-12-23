@@ -10,7 +10,7 @@ Method: every engine verified against primary sources fetched 2026-12-21 — eng
 and source at the pinned version (Basalt at tag `v0.10.0`, the version `docs/local-llm.md`
 runs), `main`/`master` for the four external engines, `huggingface_hub` source for the
 download pipeline, and the HF/Ollama APIs queried live. Claims that could not be verified
-are flagged. Companion doc: `engine-metric-surfaces.md` (ticket #28) covers the *monitor*
+are flagged. Companion doc: `engine-metric-surfaces.md` (ticket #28) covers the _monitor_
 side of the same engines.
 
 Repo constraints honored throughout: one Rust binary + SQLite; Engine trait seam
@@ -38,7 +38,7 @@ Node** via SSH against a loopback port, so no engine ever needs to be exposed.
    `DELETE /models`, `GET /models/sse` (progress events) — plus a **service daemon**
    (`llama service start/status/restart/stop`, UNIX-socket API with `/service/spawn`)
    (`tools/server/README.md` lines 2160-2767, master 2026-12-21). The map's "static
-   engines load = config-write + restart (confirmed)" holds for *persistence*, but the
+   engines load = config-write + restart (confirmed)" holds for _persistence_, but the
    runtime lifecycle of llama.cpp (and Basalt) is API-controllable.
 3. **vLLM's sleep/wake HTTP endpoints are dev-mode gated.** `POST /sleep`, `/wake_up`,
    `GET /is_sleeping`, `POST /release_kv_cache_memory` exist only with
@@ -69,19 +69,19 @@ Node** via SSH against a loopback port, so no engine ever needs to be exposed.
   (Ollama `^[A-Za-z0-9./:_-]+$`, HF `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`, filesystem paths
   under a configured models dir) and pass via `ssh host -- <argv>` style exec, never
   string-concatenated shell.
-- **Two config layers** (map #27): engine *launch args* (how the process starts: ports,
-  paths, GPU, memory knobs) and *per-model params* (context, KV, sampling defaults).
+- **Two config layers** (map #27): engine _launch args_ (how the process starts: ports,
+  paths, GPU, memory knobs) and _per-model params_ (context, KV, sampling defaults).
   Each engine's persistence story differs — dynamic APIs vs config-file-write + restart —
   per the table below.
 - **Universal lifecycle mapping** (verified per engine below):
 
-| Engine | Artifact | Process model | Config surface | Dynamic load/unload? | "Load" over SSH | "Kill" |
-| --- | --- | --- | --- | --- | --- | --- |
-| Basalt | `.basalt` pack (NVFP4/MXFP8) | bare `bin/basalt serve` (foreground), engine subprocess | `basalt_config.json` (JSON v2) | **Yes** (HTTP controls) | `POST /v1/load` or config-write + restart | `POST /v1/unload`; SIGTERM for process |
-| Ollama | registry blob (GGUF inside) | systemd `ollama.service` | env vars only (systemd `Environment=`) | **Yes** (native) | `ollama pull` + `ollama run`/`keep_alive` | `ollama stop`; `systemctl restart` for config |
-| llama.cpp | GGUF file(s) | bare `llama-server` / `llama service` daemon / docker | CLI args + INI presets | **Yes in router mode**; no in single-model mode | `POST /models/load` (router) or config-write + restart | `POST /models/unload`; SIGINT/SIGTERM |
-| vLLM | HF safetensors repo | bare `vllm serve` / docker | CLI args + YAML `--config` | sleep/wake only (dev mode); no model swap | config-write + restart | process signal + respawn |
-| SGLang | HF safetensors repo | bare `sglang serve` / docker | CLI args + YAML `--config` | weight reload only (admin key); no model swap | config-write + restart | process signal + respawn |
+| Engine    | Artifact                     | Process model                                           | Config surface                         | Dynamic load/unload?                            | "Load" over SSH                                        | "Kill"                                        |
+| --------- | ---------------------------- | ------------------------------------------------------- | -------------------------------------- | ----------------------------------------------- | ------------------------------------------------------ | --------------------------------------------- |
+| Basalt    | `.basalt` pack (NVFP4/MXFP8) | bare `bin/basalt serve` (foreground), engine subprocess | `basalt_config.json` (JSON v2)         | **Yes** (HTTP controls)                         | `POST /v1/load` or config-write + restart              | `POST /v1/unload`; SIGTERM for process        |
+| Ollama    | registry blob (GGUF inside)  | systemd `ollama.service`                                | env vars only (systemd `Environment=`) | **Yes** (native)                                | `ollama pull` + `ollama run`/`keep_alive`              | `ollama stop`; `systemctl restart` for config |
+| llama.cpp | GGUF file(s)                 | bare `llama-server` / `llama service` daemon / docker   | CLI args + INI presets                 | **Yes in router mode**; no in single-model mode | `POST /models/load` (router) or config-write + restart | `POST /models/unload`; SIGINT/SIGTERM         |
+| vLLM      | HF safetensors repo          | bare `vllm serve` / docker                              | CLI args + YAML `--config`             | sleep/wake only (dev mode); no model swap       | config-write + restart                                 | process signal + respawn                      |
+| SGLang    | HF safetensors repo          | bare `sglang serve` / docker                            | CLI args + YAML `--config`             | weight reload only (admin key); no model swap   | config-write + restart                                 | process signal + respawn                      |
 
 ---
 
@@ -89,7 +89,7 @@ Node** via SSH against a loopback port, so no engine ever needs to be exposed.
 
 ### 1.1 Model artifact
 
-- **Format**: `.basalt` pack — Basalt's own container, *not* GGUF or safetensors. 64 KiB
+- **Format**: `.basalt` pack — Basalt's own container, _not_ GGUF or safetensors. 64 KiB
   header (magic `BASALTMF`, version 2 = one file, version 3 = parts), up to 511 named
   sections each with offset, size and **SHA-256**, 2 MiB alignment. One file holds
   weights, tokenizer, chat template, MTP/DSpark drafter, hyper-connection copies, vision
@@ -196,10 +196,10 @@ v0.10.0). Default single-port deployments need no adjustment.
   also published (`florian862-art/Qwen4-35B-A3B-STQ-Basalt`, `docs/models/qwen4-35b-a3b.md`).
 - **Tool**: `hf download` (huggingface-hub CLI; Basalt docs run it via
   `uv tool run --from huggingface-hub hf download ... --local-dir models`). Mechanics in
-  the shared section below: resume, Xet CAS, disk-space *warning*, gated-token story
+  the shared section below: resume, Xet CAS, disk-space _warning_, gated-token story
   (moot for these packs — ungated).
 - **Format rule**: `.basalt` only. vLLM/Basalt-style NVFP4 safetensors files
-  (`nvidia/Qwen4-35B-A3B-NVFP4`) are *not* Basalt packs — Basalt reads its own conversion
+  (`nvidia/Qwen4-35B-A3B-NVFP4`) are _not_ Basalt packs — Basalt reads its own conversion
   (`docs/local-llm.md`; pack built from GGUF via `tools/convert/convert.py`,
   `docs/model-file.md`).
 - **Disk space**: check free space against the pack size before downloading — the
@@ -261,7 +261,7 @@ v0.10.0). Default single-port deployments need no adjustment.
 - **Config surface**: **environment variables only** — no config file. On systemd:
   `systemctl edit ollama.service` → `[Service] Environment="KEY=VALUE"` lines (or
   `/etc/systemd/system/ollama.service.d/override.conf`), then `systemctl daemon-reload
-  && systemctl restart ollama` (docs FAQ "How do I configure Ollama server?"; docs
+&& systemctl restart ollama` (docs FAQ "How do I configure Ollama server?"; docs
   "Linux" "Customizing"). Key vars: `OLLAMA_HOST` (default `127.0.0.1:11434`),
   `OLLAMA_MODELS`, `OLLAMA_KEEP_ALIVE` (default **5 minutes**; negative = infinite,
   0 = none — `envconfig/config.go:126-137`), `OLLAMA_MAX_LOADED_MODELS` (default 3 ×
@@ -324,7 +324,7 @@ ssh <node> 'printf "FROM /srv/models/model-Q4_K_M.gguf\n" > /tmp/Modelfile && ol
   only the files missing from the local server." (openapi `x-mint` on `/api/pull`.)
 - **Resume + checksum** (source `transfer/download.go:198-349`): blobs at or above the
   resume threshold keep a `<dest>.tmp` partial; a retry sends `Range: bytes=<size>-`
-  (206 PartialContent continues, a 200 resets); sha256 is streamed *during* download —
+  (206 PartialContent continues, a 200 resets); sha256 is streamed _during_ download —
   resumed prefixes are re-hashed — and a digest or size mismatch deletes the `.tmp` and
   fails with `digest mismatch`. Content-addressed storage makes re-pulls cheap.
 - **Format rule**: registry models are GGUF-based; for HF-origin weights use the import
@@ -385,7 +385,7 @@ ssh <node> 'printf "FROM /srv/models/model-Q4_K_M.gguf\n" > /tmp/Modelfile && ol
     `llama service status|restart|stop`; **`llama service run`** is the foreground form
     for systemd/launchd (README "Service mode"). Service files: `~/.config/llama.cpp/`
     (`service.sock`, `service.json` PID/address/args, `service.log`). **Security**: anyone
-    with socket access gets the whole router API *without* the API key — keep the socket
+    with socket access gets the whole router API _without_ the API key — keep the socket
     directory private (README "Service socket and endpoints").
 - **Config surface**: **CLI args only** (every arg has an `LLAMA_ARG_*` env equivalent);
   router models additionally take an **INI preset file** (`--models-preset`): sections
@@ -396,7 +396,7 @@ ssh <node> 'printf "FROM /srv/models/model-Q4_K_M.gguf\n" > /tmp/Modelfile && ol
 - **Clean restart**: SIGINT and SIGTERM both run the graceful `shutdown_handler`; a
   **second** interrupt terminates immediately (`tools/server/server.cpp:399-410` +
   `signal_handler`). Under a service: `llama service restart` reuses the running
-  service's arguments; new arguments *replace the entire previous set* (README "Manage
+  service's arguments; new arguments _replace the entire previous set_ (README "Manage
   the service").
 
 ### 3.3 SSH command recipes
@@ -514,7 +514,7 @@ next task reloads); sleeping status readable from `GET /props`; `/health`, `/pro
   (+ `-rocm`, `-cpu`, `-xpu` variants; short `vllm/vllm` names from v0.33.0 —
   `docs/deployment/docker.md`).
 - **Config surface**: CLI args, **or a YAML config file**: `vllm serve --config
-  config.yaml` with long-form argument keys (`model:`, `host:`, `port:`,
+config.yaml` with long-form argument keys (`model:`, `host:`, `port:`,
   `uvicorn-log-level:` ...); precedence command line > config file > defaults;
   recipes.vllm.ai converts a recipe into `config.yaml` + `env.sh`
   (`docs/configuration/serve_args.md`). Env vars: `VLLM_*` prefixed
@@ -613,9 +613,9 @@ sleep mode is on (`vllm/entrypoints/serve/checkpoint/api_router.py`).
   command for the detected GPUs and waits at an interactive prompt (edit flags, `e` for
   `$EDITOR`, Enter to launch; `--dry-run` prints the command without starting)
   (`docs/basic_usage/cli_guide.mdx`). Classic form: `python3 -m sglang.launch_server
-  --model-path MODEL --port 30000`. Docker: `docker run --rm --gpus all --ipc=host
-  -p 30000:30000 lmsysorg/sglang:latest sglang serve MODEL_PATH --host 0.0.0.0 --port
-  30000` (`docs/get-started/quickstart.mdx`). Other CLI subcommands: `sglang generate`,
+--model-path MODEL --port 30000`. Docker: `docker run --rm --gpus all --ipc=host
+-p 30000:30000 lmsysorg/sglang:latest sglang serve MODEL_PATH --host 0.0.0.0 --port
+30000` (`docs/get-started/quickstart.mdx`). Other CLI subcommands: `sglang generate`,
   `sglang version`, `sglang list` (models the Cookbook has commands for)
   (`python/sglang/cli/main.py:27-48`). Readiness marker: the log line
   `The server is fired up and ready to roll!` (quickstart; cli guide).
@@ -776,21 +776,21 @@ All from `huggingface_hub` source (main, 2026-12-21) and the official docs
 What the Hub cannot do today with the engines' own surfaces, per engine — the "blocked
 on Engine" markers the spec (#27 destination) would carry:
 
-| Engine | Gap | Ask / workaround |
-| --- | --- | --- |
-| Basalt | Persistent config changes need a file write + process restart; no HTTP config API, no config-reload signal | Workaround: SSH file write + `systemctl restart`. Ask (optional): a config-reload route or `SIGHUP` re-read |
-| Basalt | No built-in model downloader; packs come from HF | Workaround: `hf download` over SSH. Ask (optional): a download route or registry |
-| Basalt | No service unit shipped; foreground process | Workaround: Node-side systemd unit; document `LimitMEMLOCK` for `ple-io ram` |
-| Basalt | `api-key` is command-line only — changing auth = restart | Workaround: keep loopback (no key needed); ask: key-in-file |
-| llama.cpp | Single-model mode has no load/unload API; service socket = full API without key | Workaround: use router mode for dynamic management; keep `~/.config/llama.cpp` private (0700) |
-| vLLM | Sleep/wake endpoints are dev-mode gated ("not exposed to users") | Workaround: loopback-only over SSH; ask: a non-dev lifecycle route if the Hub needs sanctioned control |
-| vLLM | No runtime model swap; `/invocations` unauthenticated even with `--api-key` | Workaround: restart per model; keep loopback |
-| SGLang | No model-swap API; `/v1/models` only on the Rust frontend; weight reload is admin-key gated | Workaround: restart per model; `/model_info` for state; record frontend kind per Node |
-| Ollama | env-var config requires a systemd restart to apply; no `/metrics` shipped | None blocking — restart is cheap; monitoring rides `/api/ps` + journal |
+| Engine    | Gap                                                                                                        | Ask / workaround                                                                                            |
+| --------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Basalt    | Persistent config changes need a file write + process restart; no HTTP config API, no config-reload signal | Workaround: SSH file write + `systemctl restart`. Ask (optional): a config-reload route or `SIGHUP` re-read |
+| Basalt    | No built-in model downloader; packs come from HF                                                           | Workaround: `hf download` over SSH. Ask (optional): a download route or registry                            |
+| Basalt    | No service unit shipped; foreground process                                                                | Workaround: Node-side systemd unit; document `LimitMEMLOCK` for `ple-io ram`                                |
+| Basalt    | `api-key` is command-line only — changing auth = restart                                                   | Workaround: keep loopback (no key needed); ask: key-in-file                                                 |
+| llama.cpp | Single-model mode has no load/unload API; service socket = full API without key                            | Workaround: use router mode for dynamic management; keep `~/.config/llama.cpp` private (0700)               |
+| vLLM      | Sleep/wake endpoints are dev-mode gated ("not exposed to users")                                           | Workaround: loopback-only over SSH; ask: a non-dev lifecycle route if the Hub needs sanctioned control      |
+| vLLM      | No runtime model swap; `/invocations` unauthenticated even with `--api-key`                                | Workaround: restart per model; keep loopback                                                                |
+| SGLang    | No model-swap API; `/v1/models` only on the Rust frontend; weight reload is admin-key gated                | Workaround: restart per model; `/model_info` for state; record frontend kind per Node                       |
+| Ollama    | env-var config requires a systemd restart to apply; no `/metrics` shipped                                  | None blocking — restart is cheap; monitoring rides `/api/ps` + journal                                      |
 
 No ask is needed for the core lifecycle anywhere: **every** shortlisted engine can be
 listed, loaded, unloaded/killed, configured, and downloaded over SSH today. Basalt and
-llama.cpp additionally offer *runtime* (no-restart) load/unload; Ollama is natively
+llama.cpp additionally offer _runtime_ (no-restart) load/unload; Ollama is natively
 dynamic; vLLM/SGLang are restart-static with narrow dynamic levers (sleep/wake, weight
 reload).
 
@@ -798,23 +798,23 @@ reload).
 
 ## 9. Cross-engine comparison (management axes)
 
-| Axis | Basalt | Ollama | llama.cpp | vLLM | SGLang |
-| --- | --- | --- | --- | --- | --- |
-| Artifact format | `.basalt` pack (NVFP4/MXFP8) | registry blob (GGUF inside) | GGUF (+ mmproj/draft sidecars) | safetensors repo | safetensors repo |
-| Artifact location | operator dir (config-relative) | `$OLLAMA_MODELS/blobs` + `manifests` | cache / `--models-dir` / presets | HF cache / `--download-dir` | HF cache |
-| Identified by | alias / file path (+ 16-hex cache id) | `[host/][ns/]model[:tag]` | `repo:quant` / path / alias | repo id / `--served-model-name` | `--model-path` string |
-| Process | foreground `bin/basalt serve` + engine subprocess | systemd `ollama.service` | bare / router / `llama service` daemon / docker | bare `vllm serve` / docker | bare `sglang serve` / docker |
-| Config file | JSON v2 (`//` comments) | none (env vars) | INI presets (router) + CLI args | YAML `--config` | YAML `--config` |
-| Config apply | restart | `systemctl restart` | restart / `?reload=1` | restart | restart |
-| List + state | `/v1/models`, `/v1/status` | `ollama list` / `/api/tags`, `ollama ps` / `/api/ps` | `GET /models` (router), `/props`, `/v1/models` | `/v1/models`, `/health` | `/model_info`, `/ready`, `/v1/models` (Rust FE) |
-| Dynamic load | `POST /v1/load` | `ollama run` / `keep_alive` | `POST /models/load` | — (restart) | — (restart) |
-| Dynamic unload | `POST /v1/unload`, `/sleep`, `/pause` | `ollama stop` / `keep_alive: 0` | `POST /models/unload` | `/sleep` (dev mode) | — |
-| Kill | SIGTERM → engine QUIT | `systemctl stop` | SIGINT/SIGTERM (2nd = force) | process signal | process signal |
-| Download | HF (`hf download`) | registry pull (resume + sha256) | built-in `-hf`/`POST /models` (resumable) / `hf download` | auto at start / `hf download` | auto at start / `hf download` |
-| Download progress | tqdm (CLI) | NDJSON `{status,digest,total,completed}` | SSE `download_progress` | hf CLI progress | hf CLI progress |
-| Confirm load | `200 {"status":"loaded"}`, `/health` percent | `/api/ps` row + `expires_at` | `/models` status, `?wait=1`, SSE | `/health_generate`, `/v1/models` | `The server is fired up...`, `/ready`, `/model_info` |
-| Confirm kill | `200 {"status":"unloaded"}`, `/v1/status` | gone from `/api/ps` | `/models` status, process gone | `/is_sleeping`, metrics | `/ready` 503, log |
-| Loopback auth | none needed (Origin/Host checks pass curl); `--api-key` CLI-only | none on localhost | `--api-key` optional; service socket = no-key | `--api-key` partial (`/v1` prefixes only) | `--api-key` + `--admin-api-key` |
+| Axis              | Basalt                                                           | Ollama                                               | llama.cpp                                                 | vLLM                                      | SGLang                                               |
+| ----------------- | ---------------------------------------------------------------- | ---------------------------------------------------- | --------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------- |
+| Artifact format   | `.basalt` pack (NVFP4/MXFP8)                                     | registry blob (GGUF inside)                          | GGUF (+ mmproj/draft sidecars)                            | safetensors repo                          | safetensors repo                                     |
+| Artifact location | operator dir (config-relative)                                   | `$OLLAMA_MODELS/blobs` + `manifests`                 | cache / `--models-dir` / presets                          | HF cache / `--download-dir`               | HF cache                                             |
+| Identified by     | alias / file path (+ 16-hex cache id)                            | `[host/][ns/]model[:tag]`                            | `repo:quant` / path / alias                               | repo id / `--served-model-name`           | `--model-path` string                                |
+| Process           | foreground `bin/basalt serve` + engine subprocess                | systemd `ollama.service`                             | bare / router / `llama service` daemon / docker           | bare `vllm serve` / docker                | bare `sglang serve` / docker                         |
+| Config file       | JSON v2 (`//` comments)                                          | none (env vars)                                      | INI presets (router) + CLI args                           | YAML `--config`                           | YAML `--config`                                      |
+| Config apply      | restart                                                          | `systemctl restart`                                  | restart / `?reload=1`                                     | restart                                   | restart                                              |
+| List + state      | `/v1/models`, `/v1/status`                                       | `ollama list` / `/api/tags`, `ollama ps` / `/api/ps` | `GET /models` (router), `/props`, `/v1/models`            | `/v1/models`, `/health`                   | `/model_info`, `/ready`, `/v1/models` (Rust FE)      |
+| Dynamic load      | `POST /v1/load`                                                  | `ollama run` / `keep_alive`                          | `POST /models/load`                                       | — (restart)                               | — (restart)                                          |
+| Dynamic unload    | `POST /v1/unload`, `/sleep`, `/pause`                            | `ollama stop` / `keep_alive: 0`                      | `POST /models/unload`                                     | `/sleep` (dev mode)                       | —                                                    |
+| Kill              | SIGTERM → engine QUIT                                            | `systemctl stop`                                     | SIGINT/SIGTERM (2nd = force)                              | process signal                            | process signal                                       |
+| Download          | HF (`hf download`)                                               | registry pull (resume + sha256)                      | built-in `-hf`/`POST /models` (resumable) / `hf download` | auto at start / `hf download`             | auto at start / `hf download`                        |
+| Download progress | tqdm (CLI)                                                       | NDJSON `{status,digest,total,completed}`             | SSE `download_progress`                                   | hf CLI progress                           | hf CLI progress                                      |
+| Confirm load      | `200 {"status":"loaded"}`, `/health` percent                     | `/api/ps` row + `expires_at`                         | `/models` status, `?wait=1`, SSE                          | `/health_generate`, `/v1/models`          | `The server is fired up...`, `/ready`, `/model_info` |
+| Confirm kill      | `200 {"status":"unloaded"}`, `/v1/status`                        | gone from `/api/ps`                                  | `/models` status, process gone                            | `/is_sleeping`, metrics                   | `/ready` 503, log                                    |
+| Loopback auth     | none needed (Origin/Host checks pass curl); `--api-key` CLI-only | none on localhost                                    | `--api-key` optional; service socket = no-key             | `--api-key` partial (`/v1` prefixes only) | `--api-key` + `--admin-api-key`                      |
 
 ---
 
@@ -827,11 +827,11 @@ reload).
   (install, `hf download` pack step), `docs/configuration/index.md` (config file,
   precedence, server flags), `docs/configuration/models.md` (router, `/v1/models`
   statuses, parking), `docs/models/qwen4-35b-a3b.md` (packs), `docs/changelog/0.9.0.md`
-  + `0.10.0.md` (control-route age), `serve/handler.py` (route tables, control bodies,
-  origin/host checks), `serve/security.py` (`host_allowed`, `origin_allowed`),
-  `serve/server.py:914-922` (SIGTERM path), `serve/engine/process.py:364` (engine
-  subprocess), HF API `api/models/jesdga/Qwen4-35B-A3B-Basalt?blobs=true` (pack files,
-  ungated). Repo-local: `docs/local-llm.md`, `docs/research/engine-metric-surfaces.md` §1.
+  - `0.10.0.md` (control-route age), `serve/handler.py` (route tables, control bodies,
+    origin/host checks), `serve/security.py` (`host_allowed`, `origin_allowed`),
+    `serve/server.py:914-922` (SIGTERM path), `serve/engine/process.py:364` (engine
+    subprocess), HF API `api/models/jesdga/Qwen4-35B-A3B-Basalt?blobs=true` (pack files,
+    ungated). Repo-local: `docs/local-llm.md`, `docs/research/engine-metric-surfaces.md` §1.
 - **Ollama**: docs.ollama.com — `/cli` (commands incl. `stop`, `launch`), `/linux`
   (systemd unit, customize, logs), `/faq` (env vars, keep_alive, model directory,
   concurrency), `/import` (safetensors/GGUF import), `/api/pull`, `/api/ps`, `/api/tags`;
@@ -855,13 +855,13 @@ reload).
   coverage warning, frontend selection), `docs/configuration/serve_args.md` (YAML
   `--config`, precedence, recipes conversion), `docs/configuration/model_resolution.md`
   (architectures resolution), `docs/features/sleep_mode` (levels, `VLLM_SERVER_DEV_MODE=1`
-  + `--enable-sleep-mode`, curl examples, dev-endpoint warning),
-  `docs/deployment/docker.md` (image names), source (main):
-  `vllm/entrypoints/serve/dev/sleep/api_router.py` (`/sleep`, `/wake_up`, `/is_sleeping`,
-  `/release_kv_cache_memory`), `vllm/entrypoints/serve/checkpoint/api_router.py`
-  (`/checkpoint/*`), `vllm/entrypoints/serve/instrumentator/health.py:21,42`
-  (`/health`, `/health_generate`), `vllm/entrypoints/launchers/launcher.py:492-497`
-  (UDS, `0.0.0.0` default), `vllm/entrypoints/common/cli_args.py:313-318` (port 8000).
+  - `--enable-sleep-mode`, curl examples, dev-endpoint warning),
+    `docs/deployment/docker.md` (image names), source (main):
+    `vllm/entrypoints/serve/dev/sleep/api_router.py` (`/sleep`, `/wake_up`, `/is_sleeping`,
+    `/release_kv_cache_memory`), `vllm/entrypoints/serve/checkpoint/api_router.py`
+    (`/checkpoint/*`), `vllm/entrypoints/serve/instrumentator/health.py:21,42`
+    (`/health`, `/health_generate`), `vllm/entrypoints/launchers/launcher.py:492-497`
+    (UDS, `0.0.0.0` default), `vllm/entrypoints/common/cli_args.py:313-318` (port 8000).
 - **SGLang**: `docs/docs/basic_usage/cli_guide.mdx` (`sglang serve` guide, `--dry-run`),
   `docs/docs/get-started/quickstart.mdx` (docker/uv launch, readiness line),
   `docs/docs/basic_usage/native_api.mdx` (endpoint inventory, admin-key gating,
