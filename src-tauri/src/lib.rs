@@ -17,6 +17,7 @@ pub mod config_history;
 pub mod delivery;
 pub mod dispatcher;
 pub mod download;
+pub mod fleet;
 pub mod footprint;
 pub mod hub;
 pub mod interaction;

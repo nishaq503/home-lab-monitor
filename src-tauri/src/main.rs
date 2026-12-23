@@ -8,8 +8,8 @@
 mod gui;
 
 use home_lab_monitor::{
-    archive, bridge, collector, config, delivery, hub, interaction, manage, routing, secrets,
-    server, slack, storage_box, store,
+    archive, bridge, collector, config, delivery, fleet, hub, interaction, manage, routing,
+    secrets, server, slack, storage_box, store,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -247,10 +247,11 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
 }
 
 /// The headless bridge stack: the Bridge, its transport (when the
-/// Node's 0600 store holds the shared bot token), and the routing
-/// layer (#105) over it.
+/// Node's 0600 store holds the shared bot token), the routing layer
+/// (#105), and the fleet manager (#107) riding as the transport's
+/// outermost router.
 type HeadlessBridge = (
-    bridge::Bridge,
+    Arc<bridge::Bridge>,
     Option<Arc<slack::SlackTransport>>,
     Option<Arc<routing::Routing>>,
 );
@@ -281,7 +282,7 @@ fn headless_bridge(
         }
         None => Arc::new(bridge::LogSink),
     };
-    let bridge = bridge::Bridge::new(
+    let bridge = Arc::new(bridge::Bridge::new(
         bridge::BridgeConfig {
             omp_bin: cfg.agent.omp_bin.clone(),
             repos: cfg.repos.clone(),
@@ -293,7 +294,7 @@ fn headless_bridge(
             audit: Some(Arc::clone(store)),
         },
         sink,
-    );
+    ));
     // The interaction UX (#104) + the routing layer (#105): the question
     // surface and the routing table ride the chat transport when one is
     // live — questions deliver through it, inbound routes back through
@@ -313,7 +314,21 @@ fn headless_bridge(
             Some(Arc::clone(store)),
         );
         bridge.attach_routing(Arc::clone(&router));
-        t.set_router(router.clone() as Arc<dyn interaction::InboundRouter>);
+        // The fleet manager (#107) rides as the outermost router: goals
+        // and #fleet commands are consumed here; everything else falls
+        // through to the routing layer (#105).
+        let fleet = Arc::new(fleet::FleetManager::new(
+            Arc::clone(&bridge),
+            t.clone(),
+            Arc::clone(&router) as Arc<dyn interaction::InboundRouter>,
+            cfg.repos.clone(),
+            cfg.node_name.clone(),
+            cfg.agent.home_repo.clone(),
+            std::time::Duration::from_secs_f64(cfg.agent.idle_timeout_s),
+            std::time::Duration::from_secs_f64(cfg.agent.proposal_ttl_s),
+            Some(Arc::clone(store)),
+        ));
+        t.set_router(fleet as Arc<dyn interaction::InboundRouter>);
         routing = Some(router);
     }
     Ok((bridge, transport, routing))

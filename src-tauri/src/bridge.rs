@@ -39,7 +39,7 @@
 //! Slack transport is ticket #73, which wires the real sink
 //! ([`LogSink`] is the logging default until then).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -71,6 +71,14 @@ pub enum BridgeError {
     #[error("no bridge session for repo {repo:?}")]
     NoSession {
         /// Repo without a live session.
+        repo: String,
+    },
+    /// A supervisor already runs (or is exiting) for the repo — the
+    /// on-demand spin-up/refuse path (#107): a double spawn inside one
+    /// Node is never arbitrated away silently, it is refused here.
+    #[error("repo {repo:?} is already supervised")]
+    Supervised {
+        /// Repo whose supervisor is already up.
         repo: String,
     },
     /// Writing a frame to the session's stdin failed.
@@ -388,6 +396,18 @@ pub struct Bridge {
     routing: Mutex<Option<Arc<crate::routing::Routing>>>,
     state: Arc<Mutex<BridgeState>>,
     sessions: Arc<Mutex<SessionsRegistry>>,
+    /// repo → the instant its last pipe frame arrived (#107): the
+    /// idle-timeout clock the fleet manager reads to spin a served
+    /// session down. A working session keeps it fresh (frames flow);
+    /// an idle one ages past the timeout.
+    activity: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// Repos with a turn in flight (#107): the doorbell steers these
+    /// and prompts the rest. Updated from the frame stream.
+    busy: Arc<Mutex<HashSet<String>>>,
+    /// Repos with a supervisor thread up (#107): the spin-up guard —
+    /// an in-Node double spawn is refused, a cross-Node one is the
+    /// user's doing (visible in Slack).
+    supervising: Arc<Mutex<HashSet<String>>>,
     stopping: Arc<AtomicBool>,
     started: AtomicBool,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -403,6 +423,9 @@ impl Bridge {
             sink,
             state: Arc::new(Mutex::new(BridgeState::default())),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            activity: Arc::new(Mutex::new(BTreeMap::new())),
+            busy: Arc::new(Mutex::new(HashSet::new())),
+            supervising: Arc::new(Mutex::new(HashSet::new())),
             threads: Mutex::new(Vec::new()),
             interaction: Mutex::new(None),
             routing: Mutex::new(None),
@@ -538,7 +561,90 @@ impl Bridge {
         self.send_command(repo, &json!({"type": "abort"}))
     }
 
-    /// Spawn one repo's supervisor thread.
+    /// Idle doorbell: deliver a new prompt (a goal) to the live
+    /// session — the steer sibling for #107's doorbell (prompt idle /
+    /// steer mid-turn).
+    /// shortcut: the prompt payload mirrors the probed steer shape
+    /// (`message`); the RPC command table verifies `prompt` but its
+    /// exact fields are not probe-captured — pin against
+    /// `rpc-wire.schema.json` when the harness prompt verb is captured.
+    pub fn prompt(&self, repo: &str, message: &str) -> Result<(), BridgeError> {
+        self.send_command(repo, &json!({"type": "prompt", "message": message}))
+    }
+
+    /// Whether the repo has a live session stdin right now.
+    pub fn has_live_session(&self, repo: &str) -> bool {
+        lock(&self.sessions)
+            .get(repo)
+            .map(|entry| lock(entry).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Whether the repo has a turn in flight (#107): the doorbell
+    /// steers these and prompts the rest.
+    pub fn turn_active(&self, repo: &str) -> bool {
+        lock(&self.busy).contains(repo)
+    }
+
+    /// The instant the repo's last pipe frame arrived (#107), if one
+    /// was seen; the fleet manager's idle-timeout clock.
+    pub fn last_activity(&self, repo: &str) -> Option<Instant> {
+        lock(&self.activity).get(repo).copied()
+    }
+
+    /// The persisted session id for a repo, if the state file recorded
+    /// one (#107): the idle-timeout resume and the on-demand spin-up
+    /// resume ride it.
+    pub fn persisted_session(&self, repo: &str) -> Option<String> {
+        lock(&self.state)
+            .sessions
+            .get(repo)
+            .map(|record| record.session_id.clone())
+    }
+
+    /// Spin up or resume one repo's session on demand (#107): the
+    /// fleet manager's spin-up (user-posted or proposal-approved) and
+    /// the idle-timeout resume ride it. A repo whose supervisor is
+    /// already up is refused — the double spin-up is the user's doing
+    /// across Nodes (visible in Slack), never a silent in-Node
+    /// duplicate. An idle spin-down parks the supervisor (releasing the
+    /// guard), so a post after spin-down resumes the saved session.
+    ///
+    /// # Errors
+    /// [`BridgeError::Supervised`] when a supervisor already runs,
+    /// [`BridgeError::Io`] when the supervisor thread failed to spawn.
+    pub fn spin_up(&self, repo: &str, resume: Option<String>) -> Result<(), BridgeError> {
+        if lock(&self.supervising).contains(repo) {
+            return Err(BridgeError::Supervised {
+                repo: repo.to_owned(),
+            });
+        }
+        match self.spawn_supervisor(repo.to_owned(), resume) {
+            Ok(_) => Ok(()),
+            Err(source) => Err(BridgeError::Io {
+                path: self.cfg.session_dir.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// Request an idle-timeout spin-down for one repo (#107): close the
+    /// session's stdin — owner-side EOF is the clean shutdown that saves
+    /// the session (#52). The child exits 0; the supervisor reads that as
+    /// a spin-down (not a crash) and parks instead of respawning. The
+    /// next post resumes the saved session.
+    pub fn request_spin_down(&self, repo: &str) {
+        if let Some(entry) = lock(&self.sessions).get(repo) {
+            *lock(entry) = None;
+        }
+        audit_lifecycle(&self.cfg.audit, "spin-down", repo, "idle-timeout");
+    }
+
+    /// Spawn one repo's supervisor thread. The single choke point for
+    /// starting supervision (the app-start plan and #107's on-demand
+    /// spin-up both ride it): it tracks the repo in `supervising` for
+    /// the spin-up guard and hands the fleet-coordination state to the
+    /// supervisor.
     fn spawn_supervisor(
         &self,
         repo: String,
@@ -548,24 +654,38 @@ impl Bridge {
         let sink = Arc::clone(&self.sink);
         let state = Arc::clone(&self.state);
         let sessions = Arc::clone(&self.sessions);
+        let activity = Arc::clone(&self.activity);
+        let busy = Arc::clone(&self.busy);
+        let supervising = Arc::clone(&self.supervising);
         let stopping = Arc::clone(&self.stopping);
         let interaction = lock(&self.interaction).clone();
         let routing = lock(&self.routing).clone();
-        std::thread::Builder::new()
+        lock(&self.supervising).insert(repo.clone());
+        let closure_repo = repo.clone();
+        let result = std::thread::Builder::new()
             .name(format!("bridge-{repo}"))
             .spawn(move || {
                 let mut supervisor = Supervisor {
                     cfg,
-                    repo,
+                    repo: closure_repo.clone(),
                     sink,
                     state,
                     sessions,
+                    activity,
+                    busy,
                     interaction,
                     routing,
                     stopping,
                 };
                 supervisor.supervise(resume);
-            })
+                // The supervisor has parked or stopped: release the
+                // spin-up guard for this repo.
+                lock(&supervising).remove(&closure_repo);
+            });
+        if result.is_err() {
+            lock(&self.supervising).remove(&repo);
+        }
+        result
     }
 }
 
@@ -604,6 +724,10 @@ struct Supervisor {
     sink: Arc<dyn RecoverySink>,
     state: Arc<Mutex<BridgeState>>,
     sessions: Arc<Mutex<SessionsRegistry>>,
+    /// repo → last pipe frame instant (#107): the idle-timeout clock.
+    activity: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// Repos with a turn in flight (#107): the doorbell's steer set.
+    busy: Arc<Mutex<HashSet<String>>>,
     stopping: Arc<AtomicBool>,
     /// The interaction layer (#104), when a chat transport is wired.
     interaction: Option<Arc<crate::interaction::Interaction>>,
@@ -615,6 +739,10 @@ struct Supervisor {
 enum SessionEnd {
     /// The Bridge stopped; the child is down by design.
     Stopped,
+    /// An idle-timeout spin-down (#107): the child exited cleanly on
+    /// the owner-side EOF that saves the session. The supervisor parks
+    /// (no respawn); the next post resumes the saved session.
+    SpunDown,
     /// The child died on its own; `healthy` = it survived long enough
     /// to reset the backoff.
     Crashed {
@@ -690,6 +818,12 @@ impl Supervisor {
             }
             match self.run(&mut child, &mut resume, spawned_at) {
                 SessionEnd::Stopped => break,
+                // #107: an idle-timeout spin-down parks the supervisor —
+                // the session is saved, the next post resumes it.
+                SessionEnd::SpunDown => {
+                    lock(&self.busy).remove(&self.repo);
+                    break;
+                }
                 SessionEnd::Crashed { healthy } => {
                     if healthy {
                         attempt = 0;
@@ -742,6 +876,20 @@ impl Supervisor {
         if self.stopping.load(Ordering::SeqCst) {
             return SessionEnd::Stopped;
         }
+        // #107: a clean exit (code 0) that is not a stop is an idle
+        // spin-down — the owner-side EOF shutdown saved the session.
+        // Park the supervisor: no respawn, no re-post, no crash note.
+        // The interaction question state dies with the session (#104).
+        if status
+            .as_ref()
+            .and_then(|s| s.code())
+            .is_some_and(|c| c == 0)
+        {
+            if let Some(interaction) = &self.interaction {
+                interaction.clear(&self.repo);
+            }
+            return SessionEnd::SpunDown;
+        }
         let healthy = spawned_at.elapsed() >= self.cfg.healthy_after;
         if let Some(status) = &status {
             tracing::warn!(repo = %self.repo, ?status, healthy, "bridge: session down");
@@ -784,6 +932,9 @@ impl Supervisor {
         if let Some(routing) = &self.routing {
             routing.frame(&self.repo, &frame);
         }
+        // #107: every frame is activity — the idle-timeout clock. A
+        // working session keeps it fresh; an idle one ages past timeout.
+        lock(&self.activity).insert(self.repo.clone(), Instant::now());
         match frame.get("type").and_then(Value::as_str).unwrap_or("") {
             "ready" => {
                 tracing::debug!(repo = %self.repo, "bridge: harness ready; asking state");
@@ -817,6 +968,9 @@ impl Supervisor {
                     tracing::debug!(repo = %self.repo, method, "bridge: inform-only ui frame ignored");
                     return;
                 }
+                // #107: a blocked turn is mid-turn — the doorbell
+                // steers rather than prompting a fresh turn on top.
+                lock(&self.busy).insert(self.repo.clone());
                 tracing::info!(repo = %self.repo, method, "bridge: question pending");
                 pending.push(PendingQuestion {
                     question: render_request(frame),
@@ -830,6 +984,8 @@ impl Supervisor {
                 }
             }
             "prompt_result" | "session_settled" => {
+                // #107: the turn settled — the repo is idle again.
+                lock(&self.busy).remove(&self.repo);
                 if !pending.is_empty() {
                     tracing::debug!(
                         repo = %self.repo,
@@ -841,6 +997,11 @@ impl Supervisor {
                 if let Some(interaction) = &self.interaction {
                     interaction.clear(&self.repo);
                 }
+            }
+            // #107: a turn in flight marks the repo busy — the doorbell
+            // steers these instead of prompting a fresh turn on top.
+            "agent_start" | "turn_start" | "message_update" | "tool_execution_start" => {
+                lock(&self.busy).insert(self.repo.clone());
             }
             _ => {}
         }
@@ -926,7 +1087,7 @@ pub(crate) fn sleep_chunked(delay: Duration, stopping: &AtomicBool) -> bool {
 
 #[cfg(test)]
 #[cfg(unix)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
@@ -956,6 +1117,7 @@ if [ -n "$HLM_FAKE_QUESTION" ]; then
 elif [ -n "$HLM_FAKE_INFOONLY" ]; then
   printf '%s\n' "{\"type\":\"extension_ui_request\",\"id\":\"s1\",\"method\":\"setStatus\",\"text\":\"${HLM_FAKE_INFOONLY}\"}"
 fi
+if [ -n "$HLM_FAKE_BUSY" ]; then printf '%s\n' '{"type":"turn_start"}'; fi
 if [ -n "$HLM_FAKE_SETTLE" ]; then printf '%s\n' '{"type":"session_settled"}'; fi
 while IFS= read -r line; do
   if [ -n "$HLM_FAKE_RELAY_LOG" ]; then
@@ -980,7 +1142,7 @@ exit 0
 
     /// Write a fake child: a wrapper exporting `knobs`, then the
     /// shared script body.
-    fn fake_child(dir: &Path, name: &str, knobs: &[(&str, &str)]) -> PathBuf {
+    pub(crate) fn fake_child(dir: &Path, name: &str, knobs: &[(&str, &str)]) -> PathBuf {
         let script = dir.join(name);
         let mut body = String::from("#!/bin/sh\n");
         for (key, value) in knobs {
@@ -997,6 +1159,8 @@ exit 0
             name: name.to_owned(),
             path: path.to_path_buf(),
             auto_start,
+            model: None,
+            engine: None,
         }
     }
 

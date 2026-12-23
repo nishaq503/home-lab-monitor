@@ -53,7 +53,7 @@ use crate::store::Store;
 pub const DEFAULT_DIGEST_CADENCE: Duration = Duration::from_mins(30);
 
 /// The on-demand trigger: `digest` text in a repo channel.
-const DIGEST_COMMAND: &str = "digest";
+pub(crate) const DIGEST_COMMAND: &str = "digest";
 
 /// The hooks-spool tail poll: the spool is appended by harness hooks,
 /// never by the Bridge — a short poll keeps the soft ping immediate.

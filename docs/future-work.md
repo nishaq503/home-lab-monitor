@@ -428,9 +428,9 @@
 - **Question-thread registry is recorded at open, not discovered** —
   #73's `SlackTransport::record_question_thread` is the seam crash
   recovery re-posts through; #104 records each interaction question's
-  thread as it opens. Goal→thread mapping (#107) still owns opening
-  goal threads. Trigger: #107 lands → record goal threads through the
-  same seam.
+  thread as it opens, and #107's goal→thread mapping records a delivered
+  goal's thread through the same seam. Trigger: threads need discovery
+  rather than open-time recording → add a poll-discovery path.
 - **Repo→channel sanitization can collide** — `repo_channel` lowercases
   and maps anything outside `[a-z0-9-_]` to `-` (Slack's channel
   alphabet), so "My Repo" and "my-repo" both provision `repo-my-repo`.
@@ -886,11 +886,6 @@
   and the box-full prompt's row deletion awaits the `box-cleanup-delete`
   verb's UI seam. Trigger: #106 lands → wire the designation flow to the
   provisioning seam + the box-full prompt to `box-cleanup-delete`.
-- **Command audit rows for #107's verbs await the mechanism (#103)** —
-  #105 records the `command` row at the digest dispatch point
-  (`Surface::Agent`, metadata only); spin-up/goal verbs need the
-  proposal machinery. Trigger: #107 lands → record command rows at
-  its dispatch points.
 - **Late unpinned reactors are pin-checked but not reject-audited
   (#104)** — the inbound batch audits every unpinned reactor on first
   sighting; the `reactions.get` tick path pin-filters silently because
@@ -898,14 +893,6 @@
   the batch path's). #104 routes reactors through the pin on both paths
   (#103's rule stays upstream). Trigger: reaction-driven actions gain
   per-reactor side effects → dedupe first sightings and audit them.
-- **Proposal-outcome rows await the #107 mechanism (#103)** — lifecycle
-  verbs cover spawn/resume/spin-down/crash-recovery/question-re-issue;
-  proposal sent/approved/declined needs the proposal state machine.
-  Trigger: #107 lands → audit outcomes at its decision points.
-- **Idle-timeout spin-down rides `stop()`'s verb (#103)** — the Bridge
-  audits its shutdown as `spin-down`; an idle-timeout spin-down (#107)
-  would either reuse the verb or need a distinct one. Trigger: #107
-  lands → decide whether idle shutdowns get their own verb.
 - **Audit dedup collapses on six columns (#103)** — the Hub-side merge
   keys on (ts, surface, verb, node, target, result); two distinct events
   in the same millisecond with identical metadata collapse to one row.
@@ -957,6 +944,33 @@
   and drops; digest items instead stay queued and deliver after the
   window lifts. Trigger: a user wants suppressed pings held for
   later → hold them like the digest queue.
+- **Agent-origin spin-up has no producer yet (#107)** — the fleet manager
+  gates an agent-origin `#fleet` spin-up behind a ✅ proposal and tests it
+  at the route seam, but nothing posts it in production: the home
+  orchestrator has no `#fleet`-posting MCP tool, and
+  `SlackTransport::check_inbound` drops non-◆ bot posts to `#fleet` (only
+  pinned-user posts and reaction-carrying posts route). Trigger: add a
+  `post_fleet` tool (#84) and route `#fleet` control-bus bot posts (except
+  `◆ `-stamped ones) → end-to-end agent spin-ups.
+- **Spin-up model/engine are recorded, not forwarded (#107)** — the fleet
+  manager parses model/engine from `#fleet` commands (repo-declaration
+  defaults fill unnamed ones) and names them in the proposal, but
+  `Bridge::spawn_child` passes no model/engine flag to omp (the exact flags
+  are unprobed), so a spun-up session runs the harness default rather than
+  the named model. Trigger: probe omp's model/engine CLI flags → forward
+  them in `spawn_child` (`RepoDecl` already carries both).
+- **Top-level repo-channel posts are goals, not answers (#107)** — the
+  fleet manager consumes a top-level user post in `#repo-*` as a goal
+  (doorbell/steer the session); answers and defers now arrive only as
+  thread replies and reactions (#104's surface). A user who types an
+  answer or `defer` at top level has it treated as a new goal. Trigger:
+  users answer at top level → disambiguate (e.g. treat top-level text as
+  an answer while a question is pending, or require a goal prefix).
+- **Doorbell prompt frame is not probe-captured (#107)** — the idle
+  doorbell sends `{"type":"prompt","message":…}`, mirroring the probed
+  `steer` shape; the RPC command table verifies the `prompt` verb but not
+  its exact fields (shortcut comment in `bridge.rs`). Trigger: capture
+  omp's RPC prompt verb → pin against `rpc-wire.schema.json`.
 - **Management targets await the provisioning registry (#106/#31)** —
   the management plane resolves SSH targets only through the designated
   box and the explicit test seam; every other Node refuses honestly

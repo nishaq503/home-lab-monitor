@@ -948,6 +948,8 @@ exit 0
                         name: "webapp".to_owned(),
                         path: dir.path().to_path_buf(),
                         auto_start: true,
+                        model: None,
+                        engine: None,
                     }],
                     state_path: dir.path().join("state.json"),
                     session_dir: dir.path().join("sessions"),

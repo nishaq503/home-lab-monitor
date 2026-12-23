@@ -105,6 +105,11 @@ pub const DEFAULT_BOX_INTERVAL_S: f64 = 3600.0;
 /// Default archive bound (#102, spec #57 Family 6): 85% of disk used —
 /// the pct bound is the default of the exactly-one pair the user enables.
 pub const DEFAULT_ARCHIVE_BOUND_PCT: f64 = 85.0;
+/// Default idle-timeout spin-down window (#107, spec #57 Family 7):
+/// ~4 h without activity spins a served session down (session saved).
+pub const DEFAULT_IDLE_TIMEOUT_S: f64 = 4.0 * 60.0 * 60.0;
+/// Default Spin-up proposal expiry (#107): 1 hour, configurable.
+pub const DEFAULT_PROPOSAL_TTL_S: f64 = 60.0 * 60.0;
 /// One declared Engine: registry-validated id plus its base URL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEntry {
@@ -148,6 +153,19 @@ pub struct AgentConfig {
     /// `blocked: true` line soft-pings `#alerts`. Unset: TUI sessions
     /// stay unobserved (the Bridge cannot attach RPC to them anyway).
     pub hooks_spool: Option<PathBuf>,
+    /// `agent.home_repo` — the home-repo orchestrator: the fleet
+    /// manager (#107, spec #57 Family 7). Auto-start, exempt from the
+    /// idle timeout; a post in an unserved repo's channel wakes it.
+    /// Unset: unserved-repo posts spool only (no wake path).
+    pub home_repo: Option<String>,
+    /// `agent.idle_timeout_s` — the idle-timeout spin-down window
+    /// (#107): a served session with no activity for this long is
+    /// spun down (session saved; the next post `--resume`s it). The
+    /// fleet manager is exempt. Default ~4 h.
+    pub idle_timeout_s: f64,
+    /// `agent.proposal_ttl_s` — a Spin-up proposal (#107) expires
+    /// unacted after this long, with an expiry note. Default 1 h.
+    pub proposal_ttl_s: f64,
 }
 
 /// One declared Repo (`[[repos]]`): the Bridge spawns or resumes its
@@ -161,6 +179,11 @@ pub struct RepoDecl {
     pub path: PathBuf,
     /// Spawn fresh at app start when no session id is persisted yet.
     pub auto_start: bool,
+    /// `model` — the default model a `#fleet` spin-up names for this
+    /// repo when the command leaves it unnamed (#107).
+    pub model: Option<String>,
+    /// `engine` — the default Engine a spin-up names, like `model`.
+    pub engine: Option<String>,
 }
 
 /// Resolved runtime configuration: every schema key with valid value.
@@ -527,6 +550,28 @@ pub fn resolve(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+            home_repo: non_empty_opt(
+                section.home_repo.as_deref(),
+                "home_repo",
+                "unset",
+                &mut warnings,
+            ),
+            idle_timeout_s: float_key(
+                None,
+                section.idle_timeout_s,
+                DEFAULT_IDLE_TIMEOUT_S,
+                "idle_timeout_s",
+                positive_secs,
+                &mut warnings,
+            ),
+            proposal_ttl_s: float_key(
+                None,
+                section.proposal_ttl_s,
+                DEFAULT_PROPOSAL_TTL_S,
+                "proposal_ttl_s",
+                positive_secs,
+                &mut warnings,
+            ),
         },
         None => AgentConfig {
             enabled: false,
@@ -534,6 +579,9 @@ pub fn resolve(
             slack_user_id: None,
             slack_team_id: None,
             hooks_spool: None,
+            home_repo: None,
+            idle_timeout_s: DEFAULT_IDLE_TIMEOUT_S,
+            proposal_ttl_s: DEFAULT_PROPOSAL_TTL_S,
         },
     };
     if agent.enabled {
@@ -553,6 +601,22 @@ pub fn resolve(
         Some(entries) => validate_repo_entries(entries)?,
         None => Vec::new(),
     };
+    if agent.enabled {
+        // The fleet manager (#107) must name a declared repo; an
+        // undeclared one leaves the wake path inert (a warning, not a
+        // hard error — monitoring stands, the agent plane degrades).
+        if let Some(home) = agent.home_repo.as_deref() {
+            match repos.iter().find(|r| r.name == home) {
+                None => warnings.push(format!(
+                    "agent.home_repo \"{home}\" does not name a declared repo; the fleet-manager wake path is inert (#107)"
+                )),
+                Some(decl) if !decl.auto_start => warnings.push(format!(
+                    "agent.home_repo \"{home}\" is not auto-start; the fleet manager may be down when an unserved repo needs it (#107)"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
     let alerts = resolve_alerts(file.alerts.as_ref(), &mut warnings)?;
     let delivery = resolve_delivery(file.delivery.as_ref(), &mut warnings);
     let tick_s = float_key(
@@ -1067,6 +1131,16 @@ fn float_key(
     }
 }
 
+/// A duration key must be a positive, finite number of seconds; anything
+/// else degrades to the default with a warning (the `float_key` rule).
+fn positive_secs(v: f64) -> Option<&'static str> {
+    if v.is_finite() && v > 0.0 {
+        None
+    } else {
+        Some("not a positive finite number of seconds")
+    }
+}
+
 /// Loopback means `localhost` or IPv4/IPv6 loopback address; anything else
 /// — including host that does not parse — counts as exposed.
 pub fn is_loopback(host: &str) -> bool {
@@ -1470,7 +1544,7 @@ struct EngineFileEntry {
     url: String,
 }
 
-/// One `[agent]` table: both keys optional, unknown keys rejected (the
+/// One `[agent]` table: every key optional, unknown keys rejected (the
 /// whole file degrades like any malformed one).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1480,16 +1554,22 @@ struct AgentFileSection {
     slack_user_id: Option<String>,
     slack_team_id: Option<String>,
     hooks_spool: Option<String>,
+    home_repo: Option<String>,
+    idle_timeout_s: Option<f64>,
+    proposal_ttl_s: Option<f64>,
 }
 
 /// One `[[repos]]` table: `name`/`path` required (validated with a
-/// precise error, engines-style), `auto_start` defaults false.
+/// precise error, engines-style), `auto_start` defaults false, and the
+/// spin-up defaults (`model`/`engine`, #107) optional.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoFileEntry {
     name: Option<String>,
     path: Option<String>,
     auto_start: Option<bool>,
+    model: Option<String>,
+    engine: Option<String>,
 }
 
 /// One `[storage_box]` table: every key optional, unknown keys rejected
@@ -1553,6 +1633,15 @@ struct DeliveryFileSection {
     deadman_interval_s: Option<f64>,
 }
 
+/// An optional free-text value: trimmed, and empty-or-whitespace counts
+/// as unset (the `non_empty_opt` shape, without the warning — spin-up
+/// defaults are pure conveniences).
+fn optional_trimmed(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Validate `[[repos]]` file entries: unique safe names, non-empty
 /// tilde-expanded paths. A declared repo the Bridge cannot spawn must
 /// not be silently dropped (ticket #60's engines rule) — hard errors.
@@ -1588,6 +1677,8 @@ fn validate_repo_entries(entries: &[RepoFileEntry]) -> Result<Vec<RepoDecl>, Str
             name: name.to_owned(),
             path,
             auto_start: entry.auto_start.unwrap_or(false),
+            model: optional_trimmed(entry.model.as_deref()),
+            engine: optional_trimmed(entry.engine.as_deref()),
         });
     }
     Ok(repos)
@@ -1796,6 +1887,9 @@ mod tests {
                     slack_user_id: None,
                     slack_team_id: None,
                     hooks_spool: None,
+                    home_repo: None,
+                    idle_timeout_s: DEFAULT_IDLE_TIMEOUT_S,
+                    proposal_ttl_s: DEFAULT_PROPOSAL_TTL_S,
                 },
                 repos: vec![],
                 alerts: AlertsConfig::with_defaults(),
@@ -3005,6 +3099,87 @@ url = \"http://100.1.2.40:8090\"
         assert!(
             !r.warnings.iter().any(|w| w.contains("slack_")),
             "a disabled agent draws no pin warning"
+        );
+    }
+
+    #[test]
+    fn fleet_manager_keys_parse_with_defaults_and_warn_on_misconfiguration() {
+        // Defaults: ~4 h idle, 1 h proposal expiry, no home repo.
+        let r = resolve(
+            Some("[agent]\nenabled = true\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.agent.idle_timeout_s, DEFAULT_IDLE_TIMEOUT_S);
+        assert_eq!(r.config.agent.proposal_ttl_s, DEFAULT_PROPOSAL_TTL_S);
+        assert_eq!(r.config.agent.home_repo, None);
+        // Explicit values ride through.
+        let toml = r#"
+            [agent]
+            enabled = true
+            home_repo = "home"
+            idle_timeout_s = 60.0
+            proposal_ttl_s = 120.0
+            [[repos]]
+            name = "home"
+            path = "/home/home"
+            auto_start = true
+            model = "qwen3"
+            engine = "vllm"
+        "#;
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.agent.home_repo.as_deref(), Some("home"));
+        assert_eq!(r.config.agent.idle_timeout_s, 60.0);
+        assert_eq!(r.config.agent.proposal_ttl_s, 120.0);
+        let home = r
+            .config
+            .repos
+            .iter()
+            .find(|r| r.name == "home")
+            .expect("home");
+        assert_eq!(home.model.as_deref(), Some("qwen3"));
+        assert_eq!(home.engine.as_deref(), Some("vllm"));
+        // A non-positive duration degrades to the default with a warning.
+        let r = resolve(
+            Some("[agent]\nenabled = true\nidle_timeout_s = 0\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.agent.idle_timeout_s, DEFAULT_IDLE_TIMEOUT_S);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("idle_timeout_s")),
+            "the non-positive warning: {:?}",
+            r.warnings
+        );
+        // A home repo that names nothing declared draws the inert-wake warning.
+        let r = resolve(
+            Some("[agent]\nenabled = true\nhome_repo = \"ghost\"\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("home_repo") && w.contains("inert")),
+            "the undeclared-home warning: {:?}",
+            r.warnings
+        );
+        // A declared but non-auto-start home repo draws the down-when-needed warning.
+        let r = resolve(
+            Some("[agent]\nenabled = true\nhome_repo = \"home\"\n[[repos]]\nname = \"home\"\npath = \"/home/home\"\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("home_repo") && w.contains("auto-start")),
+            "the non-auto-start-home warning: {:?}",
+            r.warnings
         );
     }
 }
