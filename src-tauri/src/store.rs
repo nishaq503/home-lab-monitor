@@ -811,6 +811,38 @@ impl Store {
         }
     }
 
+    /// The newest Tick of every `(node, engine)` pair in the store,
+    /// ordered by Node then Engine — the fleet table's cross-Node read
+    /// (#99, spec #57 §Hub): the Hub's consolidated store spans every
+    /// ingested Node plus its own rows, while every other tick read is
+    /// Node-scoped (spec #66).
+    pub fn fleet_latest(&self) -> Result<Vec<(String, String, Tick)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT node, engine, MAX(ts) FROM ticks GROUP BY node, engine ORDER BY node, engine",
+        )?;
+        let pairs = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let cols = tick_read_cols();
+        let mut out = Vec::with_capacity(pairs.len());
+        for (node, engine, ts) in pairs {
+            let mut tick_stmt = conn.prepare(&format!(
+                "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? AND ts = ?"
+            ))?;
+            let tick = tick_stmt.query_row(rusqlite::params![node, engine, ts], row_to_tick)?;
+            out.push((node, engine, tick));
+        }
+        Ok(out)
+    }
+
     /// Persist turns; blank ids dropped (Python-era truthiness filter), id
     /// already stored for this Node replaced in place (`ON CONFLICT(node,
     /// id)`). Turns are Basalt-only — Engine implied (ADR-0005).
@@ -1053,12 +1085,27 @@ impl Store {
         Ok(rows)
     }
 
-    /// Bucketed tick history for one Engine: newest `window_s` seconds
-    /// (None/0 = everything), averaged into at most `max_points` buckets of
-    /// at least one second, values rounded to 3 decimals — Python-era
-    /// `/api/history` payload shape, Engine-keyed per spec #66.
+    /// Bucketed tick history for this Node's one Engine: newest
+    /// `window_s` seconds (None/0 = everything), averaged into at most
+    /// `max_points` buckets of at least one second, values rounded to 3
+    /// decimals — Python-era `/api/history` payload shape, Engine-keyed
+    /// per spec #66.
     pub fn history(
         &self,
+        engine: &str,
+        window_s: Option<f64>,
+        max_points: u32,
+    ) -> Result<History, StoreError> {
+        self.history_for(&self.node, engine, window_s, max_points)
+    }
+
+    /// [`history`] over an arbitrary Node's rows — the fleet drill-down
+    /// reads foreign Nodes of the consolidated store through this seam
+    /// (#99, spec #57 §Hub). An unknown Node buckets empty, matching an
+    /// unknown Engine.
+    pub fn history_for(
+        &self,
+        node: &str,
         engine: &str,
         window_s: Option<f64>,
         max_points: u32,
@@ -1067,7 +1114,7 @@ impl Store {
         let conn = self.lock()?;
         let (lo, n): (Option<f64>, i64) = conn.query_row(
             "SELECT MIN(ts), COUNT(*) FROM ticks WHERE node = ? AND engine = ?",
-            rusqlite::params![self.node.as_str(), engine],
+            rusqlite::params![node, engine],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if n == 0 {
@@ -1086,14 +1133,14 @@ impl Store {
         let mut stmt = conn.prepare(&history_sql())?;
         let mut points = stmt
             .query_map(
-                rusqlite::params![bucket, bucket, self.node.as_str(), engine, since],
+                rusqlite::params![bucket, bucket, node, engine, since],
                 row_to_point,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         // Event feed (spec #57 Family 2): per-bucket SUM of reset-safe
         // counter deltas over the same window's raw ticks — the same
         // bucket sequence the AVG query grouped, oldest first.
-        let events = event_counts(&conn, self.node.as_str(), engine, since, bucket)?;
+        let events = event_counts(&conn, node, engine, since, bucket)?;
         for (point, (_, counts)) in points.iter_mut().zip(events) {
             point.events = counts;
         }
@@ -2697,6 +2744,121 @@ mod tests {
         // untouched by what it ingested.
         assert!(store.latest_tick("basalt").expect("latest").is_none());
         assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+
+    #[test]
+    fn fleet_latest_returns_the_newest_tick_per_node_and_engine() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        // Own Node rows plus two ingested foreign Nodes, one running two
+        // Engines.
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 10.0,
+                    gpu_util: Some(1.0),
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        store
+            .ingest_ticks(
+                "gpu-box",
+                "basalt",
+                &[
+                    Tick {
+                        ts: 20.0,
+                        gpu_util: Some(2.0),
+                        ..Tick::default()
+                    },
+                    Tick {
+                        ts: 30.0,
+                        gpu_util: Some(3.0),
+                        ..Tick::default()
+                    },
+                ],
+            )
+            .expect("ingest");
+        store
+            .ingest_ticks(
+                "gpu-box",
+                "ollama",
+                &[Tick {
+                    ts: 25.0,
+                    gpu_used: Some(4096.0),
+                    ..Tick::default()
+                }],
+            )
+            .expect("ingest");
+        store
+            .ingest_ticks(
+                "sparse-box",
+                "llamacpp",
+                &[Tick {
+                    ts: 5.0,
+                    ..Tick::default()
+                }],
+            )
+            .expect("ingest");
+
+        let latest = store.fleet_latest().expect("fleet latest");
+        let keys: Vec<(&str, &str, f64)> = latest
+            .iter()
+            .map(|(node, engine, tick)| (node.as_str(), engine.as_str(), tick.ts))
+            .collect();
+        // One entry per (node, engine) — the newest tick of that key.
+        assert_eq!(
+            keys,
+            vec![
+                ("gpu-box", "basalt", 30.0),
+                ("gpu-box", "ollama", 25.0),
+                ("sparse-box", "llamacpp", 5.0),
+                ("test-node", "basalt", 10.0),
+            ]
+        );
+        // The carried tick is the full newest row.
+        let gpu_basalt = latest
+            .iter()
+            .find(|(n, e, _)| n == "gpu-box" && e == "basalt")
+            .expect("gpu-box basalt");
+        assert_eq!(gpu_basalt.2.gpu_util, Some(3.0));
+    }
+
+    #[test]
+    fn history_for_buckets_a_foreign_nodes_rows() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        let now = now_secs();
+        store
+            .ingest_ticks(
+                "gpu-box",
+                "basalt",
+                &[Tick {
+                    ts: now - 10.0,
+                    gpu_util: Some(0.25),
+                    ..Tick::default()
+                }],
+            )
+            .expect("ingest");
+        // The consolidated store buckets any Node's rows — the fleet
+        // drill-down reads foreign Nodes through this seam.
+        let hist = store
+            .history_for("gpu-box", "basalt", Some(3600.0), 600)
+            .expect("history");
+        assert_eq!(hist.window_s, Some(3600.0));
+        let utils: Vec<Option<f64>> = hist.points.iter().map(|p| p.gpu_util).collect();
+        assert_eq!(utils, vec![Some(0.25)]);
+        // The store's own Node view is untouched: own history stays empty.
+        assert!(
+            store
+                .history("basalt", Some(3600.0), 600)
+                .expect("own history")
+                .points
+                .is_empty()
+        );
     }
 
     #[test]

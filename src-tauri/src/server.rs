@@ -30,7 +30,7 @@
 //! request order; each request handled on its own thread, Python-era
 //! ThreadingHTTPServer model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -54,6 +54,12 @@ const AUDIT_FEED_LIMIT: i64 = 50;
 /// Alert event-history feed cap (#96 rides it): newest first, capped.
 const ALERT_FEED_LIMIT: i64 = 50;
 
+/// Fleet-table staleness horizon (#99): a Node whose newest tick is
+/// older than this reads offline. Nodes flush at 1 Hz while the Hub is
+/// present and at the configured default (~30 s) otherwise, so 300 s is
+/// ten default cycles of slack — a still-pushing Node never reads stale.
+const STALE_AFTER_S: f64 = 300.0;
+
 /// Frozen dashboard, embedded at compile time: headless and desktop
 /// serve the same bytes. Assets live under `src-tauri/web/` (moved
 /// from the retired Python package's tree, #24).
@@ -61,12 +67,22 @@ const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
 const STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
 
+/// Hub fleet surface (#99, spec #57 §Hub): the Beszel-style systems
+/// table + per-Node drill-down. A NEW surface — not bound by ADR-0001's
+/// dashboard freeze — embedded like the dashboard's assets.
+const FLEET_HTML: &[u8] = include_bytes!("../web/fleet.html");
+const FLEET_JS: &[u8] = include_bytes!("../web/fleet.js");
+const FLEET_CSS: &[u8] = include_bytes!("../web/fleet.css");
+
 /// Served assets: request path (no leading slash) → bytes. Python era
 /// resolved paths under `web/` on disk; this is same file set.
 const WEB_FILES: &[(&str, &[u8])] = &[
     ("index.html", INDEX_HTML),
     ("app.js", APP_JS),
     ("style.css", STYLE_CSS),
+    ("fleet.html", FLEET_HTML),
+    ("fleet.js", FLEET_JS),
+    ("fleet.css", FLEET_CSS),
 ];
 
 /// Why server could not start or serve.
@@ -415,6 +431,8 @@ fn route_get(
     }
     let name = if path == "/" {
         "index.html"
+    } else if path == "/fleet" {
+        "fleet.html"
     } else {
         path.trim_start_matches('/')
     };
@@ -437,6 +455,7 @@ fn api_get(
 ) -> ResponseBox {
     match path {
         "/api/snapshot" => finish(snapshot_value(store, poller, hub)),
+        "/api/fleet" => finish(fleet_value(store, hub)),
         "/api/history" => finish(history_value(query, store)),
         "/api/turns" => finish(turns_value(query, store)),
         "/api/db" => finish(db_value(store)),
@@ -513,11 +532,71 @@ fn history_value(query: Option<&str>, store: &Store) -> Result<Value, String> {
     // primary Engine; an id with no rows (unknown included) buckets empty.
     let engine = query_param(query, "engine")
         .unwrap_or_else(|| store.engines().first().map_or("", String::as_str));
-    to_value(
-        store
-            .history(engine, window, 600)
-            .map_err(|e| e.to_string())?,
-    )
+    // Additive `node` param (#99): the fleet drill-down buckets any Node
+    // of the consolidated store; absent, the store's own Node.
+    let hist = match query_param(query, "node") {
+        Some(node) => store.history_for(node, engine, window, 600),
+        None => store.history(engine, window, 600),
+    };
+    to_value(hist.map_err(|e| e.to_string())?)
+}
+
+/// `/api/fleet` payload (#99, spec #57 §Hub): the fleet systems table's
+/// data — one row per Node of the consolidated store, each carrying its
+/// Engines and their newest Ticks. The reporting tiers ride the Tick's
+/// columns: baseline health (GPU/RAM/VRAM, temps, power) for every Node,
+/// serving stats only where an Engine reports. The docked Hub is itself
+/// a Node and reports into its own store; fleet membership follows
+/// presence (ADR-0005) — the Hub's own row joins the table only while
+/// presence is detected, and an away Hub stays out.
+fn fleet_value(store: &Store, hub: &HubContext) -> Result<Value, String> {
+    #[derive(Default)]
+    struct FleetNode {
+        engines: BTreeSet<String>,
+        ticks: serde_json::Map<String, Value>,
+        last_ts: Option<f64>,
+    }
+    let now = now_secs();
+    let mut nodes: BTreeMap<String, FleetNode> = BTreeMap::new();
+    for (node, engine, tick) in store.fleet_latest().map_err(|e| e.to_string())? {
+        let entry = nodes.entry(node).or_default();
+        entry.engines.insert(engine.clone());
+        entry.ticks.insert(engine, to_value(&tick)?);
+        entry.last_ts = Some(entry.last_ts.map_or(tick.ts, |prev| prev.max(tick.ts)));
+    }
+    // The Hub's own row: configured Engines complete it (null where an
+    // Engine has no rows yet, mirroring the snapshot's `ticks` map).
+    let own = store.node_name().to_owned();
+    if !store.engines().is_empty() || nodes.contains_key(&own) {
+        let entry = nodes.entry(own.clone()).or_default();
+        for engine in store.engines() {
+            entry.engines.insert(engine.clone());
+            entry.ticks.entry(engine.clone()).or_insert(Value::Null);
+        }
+        // Away Hub is not a Node: membership follows presence.
+        if !hub.presence().is_detected() {
+            nodes.remove(&own);
+        }
+    }
+    let nodes: Vec<Value> = nodes
+        .into_iter()
+        .map(|(name, row)| {
+            let online = row.last_ts.is_some_and(|ts| ts >= now - STALE_AFTER_S);
+            json!({
+                "node": name,
+                "hub": name == store.node_name(),
+                "online": online,
+                "last_ts": row.last_ts,
+                "engines": row.engines,
+                "ticks": row.ticks,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "now": now,
+        "stale_after_s": STALE_AFTER_S,
+        "nodes": nodes,
+    }))
 }
 
 fn turns_value(query: Option<&str>, store: &Store) -> Result<Value, String> {
@@ -1705,5 +1784,153 @@ mod tests {
         // ...and a different name claiming the token is refused.
         let (status, _, _) = post_ingest(f.port, &ingest_body_as("other", 300.0), Some(&f.token));
         assert_eq!(status, 403);
+    }
+
+    /// One ingest batch as a named Node: a single tick carrying the
+    /// given gauge (#99 fleet tests seed foreign Nodes with it).
+    fn ingest_one(
+        port: u16,
+        token: &str,
+        node: &str,
+        engine: &str,
+        ts: f64,
+        gpu_util: Option<f64>,
+    ) {
+        let body = json!({
+            "node": node,
+            "ticks": [{ "engine": engine, "tick": { "ts": ts, "gpu_util": gpu_util } }],
+        })
+        .to_string();
+        let (status, _, _) = post_ingest(port, &body, Some(token));
+        assert_eq!(status, 200);
+    }
+
+    /// A second minted token: pairing pins one token to one Node name,
+    /// so each seeded foreign Node needs its own.
+    fn mint(port: u16) -> String {
+        let (status, _, resp) = post(port, "/api/pairing/mint", "");
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&resp).expect("json")["token"]
+            .as_str()
+            .expect("token")
+            .to_owned()
+    }
+
+    #[test]
+    fn fleet_table_lists_every_reported_node_with_latest_ticks() {
+        let f = fixture();
+        let now = now_secs();
+        // gpu-box: fresh Basalt-ish ticks. sparse-box: stale, hardware-
+        // sparse (an Engine whose surface NULLs the hardware columns).
+        ingest_one(f.port, &f.token, "gpu-box", "basalt", now - 2.0, Some(0.5));
+        ingest_one(
+            f.port,
+            &mint(f.port),
+            "sparse-box",
+            "llamacpp",
+            now - 400.0,
+            None,
+        );
+
+        let (status, _, body) = get(f.port, "/api/fleet");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["stale_after_s"], json!(STALE_AFTER_S));
+        let nodes = v["nodes"].as_array().expect("nodes");
+
+        // gpu-box: online, its latest tick carried under its Engine.
+        let gpu = nodes
+            .iter()
+            .find(|n| n["node"] == json!("gpu-box"))
+            .expect("gpu-box row");
+        assert_eq!(gpu["online"], json!(true));
+        assert_eq!(gpu["hub"], json!(false));
+        assert_eq!(gpu["engines"], json!(["basalt"]));
+        assert_eq!(gpu["ticks"]["basalt"]["gpu_util"], json!(0.5));
+        assert_eq!(gpu["ticks"]["basalt"]["ts"], json!(now - 2.0));
+
+        // sparse-box: past the staleness horizon — offline.
+        let sparse = nodes
+            .iter()
+            .find(|n| n["node"] == json!("sparse-box"))
+            .expect("sparse-box row");
+        assert_eq!(sparse["online"], json!(false));
+        assert_eq!(sparse["ticks"]["llamacpp"]["gpu_util"], Value::Null);
+
+        // The Hub's own row: this loopback GET is a presence signal, so
+        // the docked Hub reports as a Node with its configured Engines.
+        let own = nodes
+            .iter()
+            .find(|n| n["node"] == json!("test-node"))
+            .expect("own row");
+        assert_eq!(own["hub"], json!(true));
+        assert_eq!(own["engines"], json!(["basalt"]));
+        assert_eq!(own["ticks"]["basalt"], Value::Null);
+    }
+
+    #[test]
+    fn the_hub_row_follows_presence_docked_in_away_out() {
+        let f = fixture();
+        // Direct assembly — no HTTP fetch to note presence: away. The
+        // away Hub is not a Node; its row stays out of the fleet table.
+        f.hub.presence().set_focused(false);
+        let away = fleet_value(&f.store, &f.hub).expect("fleet value");
+        let nodes = away["nodes"].as_array().expect("nodes");
+        assert!(nodes.iter().all(|n| n["node"] != json!("test-node")));
+        // Docked: the window holds focus — the Hub reports into its own
+        // store and its row joins the table.
+        f.hub.presence().set_focused(true);
+        let docked = fleet_value(&f.store, &f.hub).expect("fleet value");
+        let nodes = docked["nodes"].as_array().expect("nodes");
+        let own = nodes
+            .iter()
+            .find(|n| n["node"] == json!("test-node"))
+            .expect("own row");
+        assert_eq!(own["hub"], json!(true));
+        assert_eq!(own["engines"], json!(["basalt"]));
+    }
+
+    #[test]
+    fn history_node_param_buckets_a_foreign_node() {
+        let f = fixture();
+        let now = now_secs();
+        ingest_one(
+            f.port,
+            &f.token,
+            "gpu-box",
+            "basalt",
+            now - 10.0,
+            Some(0.25),
+        );
+        // The additive `node` param reads the consolidated store.
+        let (status, _, body) = get(f.port, "/api/history?node=gpu-box&window=3600");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        let points = v["points"].as_array().expect("points");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0]["gpu_util"], json!(0.25));
+        // Without the param: the store's own Node (nothing recorded).
+        let (_, _, body) = get(f.port, "/api/history?window=3600");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert!(v["points"].as_array().expect("points").is_empty());
+        // An unknown Node buckets empty, matching an unknown Engine.
+        let (_, _, body) = get(f.port, "/api/history?node=nope&window=3600");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert!(v["points"].as_array().expect("points").is_empty());
+    }
+
+    #[test]
+    fn the_fleet_route_serves_the_fleet_surface() {
+        let f = fixture();
+        let (status, headers, _) = get(f.port, "/fleet");
+        assert_eq!(status, 200);
+        assert_eq!(
+            header_of(&headers, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        let (status, _, _) = get(f.port, "/fleet.js");
+        assert_eq!(status, 200);
+        let (status, _, _) = get(f.port, "/fleet.css");
+        assert_eq!(status, 200);
     }
 }

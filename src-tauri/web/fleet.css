@@ -1,0 +1,257 @@
+/* Hub fleet surface (#99) — Beszel-style systems table + per-Node
+ * drill-down. Tokens, table and tile primitives come from style.css;
+ * this file is the surface's own layout. No motion this wave (spec
+ * #57 Family 5): static tints only. */
+
+.fleet-page {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 20px 22px 48px;
+}
+.fleet-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.fleet-head h1 {
+  font-size: 18px;
+  margin: 0;
+}
+.fleet-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fleet-sub .stale {
+  color: var(--warn);
+}
+
+/* ------------------------------------------------------- systems table */
+
+.fleet-tablewrap {
+  overflow-x: auto;
+}
+.fleet-table th button {
+  all: unset;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.fleet-table th button:hover {
+  color: var(--fg);
+}
+.fleet-table th button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.fleet-table th .arrow {
+  font-size: 9px;
+}
+.fleet-table tbody tr {
+  cursor: pointer;
+}
+.fleet-nodecell {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.fleet-nodebtn {
+  all: unset;
+  cursor: pointer;
+  color: var(--fg);
+  font-weight: 600;
+}
+.fleet-nodebtn:hover {
+  color: var(--accent);
+}
+.fleet-nodebtn:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.fleet-hubchip,
+.echip {
+  display: inline-block;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 16px;
+}
+.fleet-hubchip {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.echip.on {
+  border-color: var(--accent);
+  color: var(--fg);
+  cursor: pointer;
+}
+.echip.on.sel {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+.echip.on:not(.sel):hover {
+  color: var(--accent);
+}
+.echip.on:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ------------------------------------------------------------ drill-down */
+
+.fleet-back {
+  all: unset;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 12px;
+}
+.fleet-back:hover {
+  text-decoration: underline;
+}
+.fleet-back:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.fleet-nodehead {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 8px 0 14px;
+}
+.fleet-nodehead h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.fleet-nodehead .fleet-seen {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fleet-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.wpill {
+  all: unset;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 9px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.wpill:hover {
+  color: var(--fg);
+}
+.wpill:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+.wpill.active {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.fleet-section {
+  margin: 18px 0 8px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.fleet-serving {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 6px 14px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+}
+.fleet-serving div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fleet-serving dt {
+  color: var(--muted);
+}
+.fleet-serving dd {
+  margin: 0;
+  font-family: ui-monospace, monospace;
+}
+.fleet-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.fleet-chart {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.fc-title {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc-title b {
+  color: var(--fg);
+  font-family: ui-monospace, monospace;
+}
+.fc-empty {
+  color: var(--muted);
+  font-size: 11px;
+  padding: 14px 0;
+  text-align: center;
+}
+.fleet-chart svg {
+  width: 100%;
+  height: 56px;
+  display: block;
+  margin-top: 4px;
+}
+
+/* ----------------------------------------------------------- empty state */
+
+.fleet-empty {
+  color: var(--muted);
+  background: var(--card);
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 26px 18px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.fleet-empty code {
+  font-family: ui-monospace, monospace;
+  color: var(--fg);
+}

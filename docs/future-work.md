@@ -795,3 +795,31 @@
   archive ordering needs them → feed from engine sleep/state rather
   than label presence. (2) #102/#106 lands and the Hub UI needs
   cross-Node recency → add a ledger ride to the Hub data path.
+- **Fleet CPU/disk columns await a Node-side hardware collector (#99)** —
+  the fleet table ships the spec's CPU and disk columns reading "–":
+  the tick schema carries no CPU/disk gauges, and spec #57 files hardware
+  tick columns under "Not Engine asks" (DCGM/nvidia-smi or NULL —
+  Node-side), with no ticket in this wave collecting them. The baseline
+  tier today rides the Tick's GPU/RAM/VRAM/temp/power columns. Trigger:
+  a Node-side hardware-collection ticket lands → additive tick columns
+  (ADR-0002 machinery + the parity whitelist) and the fleet cells fill.
+- **Fleet harness tier is inert until #108 (#99)** — the reporting tier
+  "harness stats only from Nodes running an agent harness" has no data
+  path yet: agent events and `surface=agent` audit rows ride the ingest
+  seam in #108 (Agent fleet data path + Hub drill-down). Until it lands
+  no Node reports harness data, and the fleet surface renders none —
+  the gating is structural (no fabricated stats). Trigger: #108 merges →
+  wire the harness stats from ingested agent rows (Node → repo →
+  orchestrator → subagent).
+- **Fleet membership rides activity-based presence (#99)** — "fleet
+  membership follows presence" uses ADR-0005's in-app signals (window
+  focused, loopback UI fetch within 60 s), so a docked-but-idle Hub
+  drops out of its own fleet table until the next activity, and an away
+  Hub's row is hidden even while it serves the UI over the tailnet.
+  Trigger: users report the Hub row flickering → add dock detection
+  (AC power / ethernet) or presence hysteresis.
+- **No nav link from the frozen dashboard to the fleet surface (#99)** —
+  ADR-0001 keeps the dashboard frozen, so `/fleet` is reached directly
+  (bookmark / Hub shell) rather than from the dashboard's nav. Trigger:
+  the freeze relaxes for navigation, or a Hub shell lands → link the
+  fleet surface from it.
