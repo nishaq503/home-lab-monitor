@@ -90,6 +90,10 @@ _Avoid_: storage node, backup node
 The move of a **Model** from a full **Node**'s disk to a **Storage box**, least-recently-used first, when the Node crosses its archive threshold.
 _Avoid_: offload (reserved for memory tiers), evict
 
+**Usage ledger**:
+The last-used timestamp per (**Node**, **Model**), recorded from existing collector/engine state — recency, not frequency, no pin. **Archive** ordering (least-recently-used first) and the box-full prompt read it (#98).
+_Avoid_: usage counts (this is never a frequency), LRU cache (this records; it does not evict)
+
 **Pull-back**:
 The return of an **Archived** **Model** to its **Node** so the **Engine** can load it; triggered automatically by loading an archived **Model**.
 _Avoid_: restore (reserved for conversation park/restore), fetch

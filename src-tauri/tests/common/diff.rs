@@ -63,8 +63,9 @@ const API_FILES: &[&str] = &[
 const ROW_FILES: &[&str] = &["db/ticks.json", "db/turns.json"];
 
 /// Tables whitelisted as additive schema divergences: ADR-0002 `meta`,
-/// #82 `audit`, #89 `alerts` (the committed baseline predates them).
-const RESERVED_TABLES: [&str; 3] = ["meta", "audit", "alerts"];
+/// #82 `audit`, #89 `alerts`, #98 `model_usage` (the committed baseline
+/// predates them).
+const RESERVED_TABLES: [&str; 4] = ["meta", "audit", "alerts", "model_usage"];
 
 fn load(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -410,7 +411,8 @@ fn diff_schema(a: &Value, b: &Value, out: &mut Vec<String>) {
     }
     for name in tb.keys() {
         if !ta.contains_key(name) && !RESERVED_TABLES.contains(&name.as_str()) {
-            // ADR-0002: meta table; #82: the additive audit table.
+            // ADR-0002: meta table; #82: audit; #89: alerts; #98: the
+            // usage ledger.
             out.push(format!(
                 "db/schema.json tables.{name}: undeclared new table"
             ));

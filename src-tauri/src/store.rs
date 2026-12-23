@@ -187,6 +187,14 @@ const AUDIT_SQL: &str = "CREATE TABLE IF NOT EXISTS audit (\n    ts REAL NOT NUL
 /// committed parity baseline predates it, so it is whitelisted there.
 const ALERTS_SQL: &str = "CREATE TABLE IF NOT EXISTS alerts (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    node TEXT NOT NULL,\n    engine TEXT NOT NULL,\n    rule TEXT NOT NULL,\n    tier TEXT NOT NULL,\n    value REAL,\n    opened_at REAL NOT NULL,\n    resolved_at REAL\n);";
 
+/// Usage ledger table (#98, spec #57 Family 6): additive, created
+/// idempotently on every open like the audit table. One row per
+/// (node, model): the last-used timestamp the LRU consumers —
+/// archive ordering and the box-full prompt (#102/#106) — read.
+/// Exempt from Prune (Tick/Turn-only) like audit, so the recency
+/// history persists.
+const MODEL_USAGE_SQL: &str = "CREATE TABLE IF NOT EXISTS model_usage (\n    node TEXT NOT NULL,\n    model TEXT NOT NULL,\n    last_used REAL NOT NULL,\n    PRIMARY KEY (node, model)\n);";
+
 /// `node_name` key in meta table.
 const NODE_KEY: &str = "node_name";
 
@@ -713,6 +721,10 @@ impl Store {
         // on every open like the audit table — every migration path lands
         // it without a version bump.
         conn.execute_batch(ALERTS_SQL)?;
+        // Usage ledger table (#98, spec #57 Family 6): idempotent on
+        // every open like the audit table — every migration path lands
+        // it without a version bump.
+        conn.execute_batch(MODEL_USAGE_SQL)?;
         let node = if let Some(name) = stored_node_name(&conn)? {
             name
         } else {
@@ -832,6 +844,45 @@ impl Store {
         ))?;
         let rows = stmt
             .query_map(rusqlite::params![self.node.as_str(), limit], row_to_turn)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Record last-used observations for `models` at `ts` (#98, spec
+    /// #57 Family 6): the usage ledger's one row per (node, model)
+    /// upserts to the MAX timestamp — recency, never frequency, and a
+    /// repeated or older observation never moves `last_used`
+    /// backwards.
+    pub fn record_model_usage(&self, models: &[String], ts: f64) -> Result<(), StoreError> {
+        if models.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        for model in models {
+            conn.execute(
+                "INSERT INTO model_usage (node, model, last_used) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(node, model) DO UPDATE \
+                 SET last_used = MAX(last_used, excluded.last_used)",
+                rusqlite::params![self.node.as_str(), model, ts],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// This Node's usage ledger, least-recently-used first (#98): the
+    /// (model, last_used) rows the archive ordering and the box-full
+    /// prompt (#102/#106) consume. Ties break by model name, so the
+    /// order is deterministic.
+    pub fn model_usage(&self) -> Result<Vec<(String, f64)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT model, last_used FROM model_usage WHERE node = ? \
+             ORDER BY last_used ASC, model ASC",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.node.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -2889,6 +2940,93 @@ mod tests {
             })
             .expect("audit");
         assert_eq!(store.audit_events(1).expect("events").len(), 1);
+    }
+
+    #[test]
+    fn model_usage_ledger_records_recency_not_frequency() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        assert!(store.model_usage().expect("empty").is_empty());
+        // Two observations in one pass (two ring requests naming m1):
+        // one row, one ts — recency, never a count (#98).
+        store
+            .record_model_usage(&["m1".to_owned(), "m1".to_owned(), "m2".to_owned()], 10.0)
+            .expect("record");
+        // A later observation moves m3 and m1 forward...
+        store
+            .record_model_usage(&["m3".to_owned()], 15.0)
+            .expect("record");
+        store
+            .record_model_usage(&["m1".to_owned()], 20.0)
+            .expect("record");
+        // ...and an older batch never moves a model backwards.
+        store
+            .record_model_usage(&["m1".to_owned()], 12.0)
+            .expect("record");
+        // LRU-first: least-recently-used rows lead (archive ordering).
+        assert_eq!(
+            store.model_usage().expect("ledger"),
+            vec![
+                ("m2".to_owned(), 10.0),
+                ("m3".to_owned(), 15.0),
+                ("m1".to_owned(), 20.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_usage_rows_survive_prune() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        store
+            .record_model_usage(&["m1".to_owned()], 100.0)
+            .expect("ledger");
+        let result = store.prune(1_000.0).expect("prune");
+        assert_eq!(result.deleted_ticks, 1);
+        // Prune stays Tick/Turn-only (#98): the ledger persists, so
+        // archive ordering keeps its recency history.
+        assert_eq!(
+            store.model_usage().expect("ledger"),
+            vec![("m1".to_owned(), 100.0)]
+        );
+    }
+
+    #[test]
+    fn model_usage_table_is_added_to_existing_dbs_on_open() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+        {
+            // A v2-era DB: engine-dimension schema, no ledger table.
+            let conn = rusqlite::Connection::open(&path).expect("create");
+            conn.execute_batch(&format!(
+                "{}{}{}PRAGMA user_version = 2;",
+                ticks_ddl("ticks"),
+                turns_ddl("turns"),
+                META_SQL
+            ))
+            .expect("v2 schema");
+        }
+        let store = Store::open(&path, "test-node", &["basalt"]).expect("open");
+        // The additive table lands on open without a rebuild, and rows
+        // read back through it.
+        store
+            .record_model_usage(&["m1".to_owned()], 1.0)
+            .expect("ledger");
+        assert_eq!(
+            store.model_usage().expect("ledger"),
+            vec![("m1".to_owned(), 1.0)]
+        );
     }
 
     #[test]

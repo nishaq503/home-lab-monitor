@@ -27,13 +27,21 @@ use crate::store::{Store, Tick, Turn, now_secs, round3};
 /// One poll pass's output: gauge Tick, turn records harvested same pass
 /// (best-effort: empty when engine's request ring unavailable), raw
 /// `/v1/status` payload whose fields poll loop exposes through
-/// [`Poller::snapshot`], and meta-table entries the poll loop records.
+/// [`Poller::snapshot`], the models observed this pass (usage ledger
+/// feed, #98), and meta-table entries the poll loop records.
 #[derive(Debug)]
 pub struct Harvest {
     /// Gauge tick, `ts` stamped at harvest time.
     pub tick: Tick,
     /// Turns from engine's request ring; empty when ring unavailable.
     pub turns: Vec<Turn>,
+    /// Models observed loaded or in use this pass — the usage
+    /// ledger's feed (#98, spec #57 Family 6): Basalt's request-ring
+    /// `model`, Ollama's `/api/ps`, llama.cpp's loaded models. The
+    /// poll loop records them through [`Store::record_model_usage`];
+    /// duplicates are fine (the ledger upserts to the max timestamp).
+    /// Empty when the pass observed no model.
+    pub models: Vec<String>,
     /// Raw engine-status payload of successful pass.
     pub status: Value,
     /// Meta-table entries to record this pass (spec #57 churn guard:
@@ -230,6 +238,11 @@ impl EnginePoller {
                     .map_err(|e| e.to_string())?;
                 self.store
                     .upsert_turns(&h.turns)
+                    .map_err(|e| e.to_string())?;
+                // Usage ledger (#98): the pass's observed models ride
+                // the existing harvest path — no extra polling.
+                self.store
+                    .record_model_usage(&h.models, h.tick.ts)
                     .map_err(|e| e.to_string())?;
                 for (key, value) in &h.meta {
                     if let Ok(Some(previous)) = self.store.meta_value(key) {
@@ -562,17 +575,19 @@ impl EngineCollector for BasaltCollector {
         let tick = build_tick(&metrics, &status, slot.as_ref());
 
         // Turn harvest best-effort too.
-        let turns = self
+        let ring: Vec<Value> = self
             .get_json("/api/monitor")
             .ok()
             .and_then(|mon| mon.get("requests").and_then(Value::as_array).cloned())
-            .map_or_default(|requests| {
-                requests
-                    .iter()
-                    .filter(|r| r.is_object())
-                    .map(turn_row)
-                    .collect()
-            });
+            .map_or_default(|requests| requests.into_iter().filter(|r| r.is_object()).collect());
+        let turns: Vec<Turn> = ring.iter().map(turn_row).collect();
+        // Usage ledger feed (#98): the ring's requests name the model
+        // they served — recent requests are the recency signal.
+        let models: Vec<String> = ring
+            .iter()
+            .filter_map(|r| r.get("model").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
 
         // Version meta (spec #57 churn guard, #94): /v1/status's
         // `engine` field carries the version (ADR-0002 convention).
@@ -580,6 +595,7 @@ impl EngineCollector for BasaltCollector {
         Ok(Harvest {
             tick,
             turns,
+            models,
             status,
             meta,
         })
@@ -943,6 +959,10 @@ impl EngineCollector for OllamaCollector {
         let loaded: Vec<String> = ps.models.into_iter().map(|m| m.name).collect();
         let first_model = loaded.first().map(String::as_str);
 
+        // Usage ledger feed (#98): loaded models are the recency
+        // signal — Ollama keeps recently used models loaded (#48).
+        let models = loaded.clone();
+
         let tick = Tick {
             ts: now_secs(),
             // Ollama exposes no request activity: loaded models read
@@ -973,6 +993,7 @@ impl EngineCollector for OllamaCollector {
         Ok(Harvest {
             tick,
             turns: Vec::new(),
+            models,
             status,
             // Version into meta (spec #57 churn guard): the store's
             // meta table records it; the status payload surfaces it.
@@ -1162,6 +1183,10 @@ impl LlamaCollector {
         };
         let tick = build_llama_tick(&models, state);
 
+        // Usage ledger feed (#98): the standalone server's identity is
+        // its launch model path — the plane's identification of it.
+        let observed: Vec<String> = model_path.iter().cloned().collect();
+
         let mut status = json!({
             // A standalone server that answers /health serves its model.
             "model": model_path,
@@ -1173,6 +1198,7 @@ impl LlamaCollector {
         Ok(Harvest {
             tick,
             turns: Vec::new(),
+            models: observed,
             status,
             meta: version_meta(self.name(), version),
         })
@@ -1281,9 +1307,18 @@ impl LlamaCollector {
         });
         add_metrics_hint(&mut status, metrics_disabled, LLAMA_METRICS_FLAG);
 
+        // Usage ledger feed (#98): the catalog's loaded models are
+        // the recency signal.
+        let models: Vec<String> = catalog_models
+            .iter()
+            .filter(|(_, s)| s == "loaded")
+            .map(|(id, _)| id.clone())
+            .collect();
+
         Ok(Harvest {
             tick,
             turns: Vec::new(),
+            models,
             status,
             meta: version_meta(self.name(), version),
         })
@@ -1869,6 +1904,8 @@ impl EngineCollector for VllmCollector {
             tick,
             // No request ring exists (#50): turns stay empty.
             turns: Vec::new(),
+            // Single-model engine — no usage ledger feed (#98).
+            models: Vec::new(),
             status,
             meta: version_meta(self.name(), version),
         })
@@ -2166,6 +2203,8 @@ impl EngineCollector for SglangCollector {
             tick,
             // No request ring exists (#51): turns stay empty.
             turns: Vec::new(),
+            // Single-model engine — no usage ledger feed (#98).
+            models: Vec::new(),
             status,
             meta: version_meta(self.name(), version),
         })
@@ -2458,6 +2497,7 @@ basalt_quoted \"5\"\n";
                     ..Tick::default()
                 },
                 turns: Vec::new(),
+                models: Vec::new(),
                 status: serde_json::json!({
                     "model": "m1",
                     "engine": "0.10.0",
@@ -2605,6 +2645,143 @@ basalt_quoted \"5\"\n";
         let slow_passes = slow.attempts.load(Ordering::SeqCst);
         assert!(fast_passes >= 4, "fast Engine starved: {fast_passes}");
         assert!(slow_passes >= 1, "slow Engine never passed: {slow_passes}");
+    }
+
+    /// Test double carrying usage-ledger observations (#98): the
+    /// ledger rides the harvest path — the poll loop persists
+    /// `Harvest.models` and nothing else feeds it. This double makes
+    /// no HTTP calls at all: a fed ledger proves the feed added no
+    /// polling.
+    struct LedgerEngine {
+        models: Vec<String>,
+        ts: f64,
+    }
+
+    impl EngineCollector for LedgerEngine {
+        fn name(&self) -> &'static str {
+            "ledger-fake"
+        }
+
+        fn harvest(&self) -> Result<Harvest, CollectorError> {
+            Ok(Harvest {
+                tick: Tick {
+                    ts: self.ts,
+                    ..Tick::default()
+                },
+                turns: Vec::new(),
+                models: self.models.clone(),
+                status: serde_json::json!({}),
+                meta: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn poller_feeds_the_usage_ledger_from_the_harvest_path() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(
+                &dir.path().join("monitor.db"),
+                "test-node",
+                &["ledger-fake"],
+            )
+            .expect("open"),
+        );
+        let poller = Poller::new(
+            vec![Box::new(LedgerEngine {
+                // m1 twice: two ring requests in one pass — one row,
+                // one ts (recency, never frequency).
+                models: vec!["m1".to_owned(), "m1".to_owned(), "m2".to_owned()],
+                ts: 10.0,
+            })],
+            store.clone(),
+            1.0,
+            AlertsConfig::with_defaults(),
+            None,
+        );
+        poller.poll_once();
+        assert_eq!(
+            store.model_usage().expect("ledger"),
+            vec![("m1".to_owned(), 10.0), ("m2".to_owned(), 10.0)]
+        );
+    }
+
+    /// Basalt's request ring names the model each request served —
+    /// the ledger's recency signal for Basalt (#98). The ring is the
+    /// pass's existing `/api/monitor` fetch: no new request.
+    #[test]
+    fn basalt_harvest_feeds_the_ledger_from_ring_models() {
+        let fake = FakeLlama::start(&[
+            ("/metrics?format=prometheus", 200, ""),
+            ("/v1/status", 200, "{}"),
+            ("/slots", 200, "[]"),
+            (
+                "/api/monitor",
+                200,
+                r#"{"requests": [
+                    {"id": "r1", "model": "qwen4"},
+                    {"id": "r2", "model": "qwen4"},
+                    {"id": "r3", "model": "smollm2"}
+                ]}"#,
+            ),
+        ]);
+        let collector = BasaltCollector::new(&fake.url, 3.0).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        // Duplicates ride through (the ledger upserts to max ts);
+        // turns still map from the same ring.
+        assert_eq!(h.models, ["qwen4", "qwen4", "smollm2"]);
+        assert_eq!(h.turns.len(), 3);
+    }
+
+    /// Ollama's `/api/ps` loaded models feed the ledger (#98) — the
+    /// pass's existing fetch; the request set stays the three plan
+    /// endpoints (`ollama_harvest_polls_only_the_three_plan_endpoints`).
+    #[test]
+    fn ollama_harvest_feeds_the_ledger_with_loaded_models() {
+        let fake = FakeOllama::start(&[
+            ("/api/version", 200, version_fixture()),
+            ("/api/ps", 200, ps_loaded_fixture()),
+            ("/api/tags", 200, tags_fixture()),
+        ]);
+        let collector = OllamaCollector::new(&fake.url, 3.0);
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.models, ["qwen3:1.7b", "llama3.2:3b"]);
+    }
+
+    /// The router catalog's loaded models feed the ledger (#98);
+    /// unloaded and loading rows do not.
+    #[test]
+    fn llama_router_feeds_the_ledger_with_loaded_models_only() {
+        let fake = FakeLlama::start(&[
+            ("/models", 200, &router_models_fixture().to_string()),
+            (
+                "/metrics?model=qwen3-1.7b&autoload=false",
+                200,
+                &metrics_fixture(1.0, 0.0),
+            ),
+            (
+                "/props?model=qwen3-1.7b&autoload=false",
+                200,
+                &router_props_fixture().to_string(),
+            ),
+        ]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, true).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.models, ["qwen3-1.7b"]);
+    }
+
+    /// Standalone llama.cpp's identity is its launch model path —
+    /// the ledger's feed for the single-model mode (#98).
+    #[test]
+    fn llama_standalone_feeds_the_ledger_with_its_model_path() {
+        let fake = FakeLlama::start(&[
+            ("/health", 200, r#"{"status":"ok"}"#),
+            ("/props", 200, &props_fixture().to_string()),
+            ("/metrics", 200, &metrics_fixture(2.0, 1.0)),
+        ]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, false).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.models, ["/srv/models/qwen3-1.7b-q4_k_m.gguf"]);
     }
 
     /// Fake Ollama HTTP surface: routes (path → status + JSON body) served

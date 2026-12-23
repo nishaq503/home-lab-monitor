@@ -783,3 +783,15 @@
   markup or a quote could break the row or inject (local-only trust
   boundary today). Trigger: a hardening pass or a markup-bearing engine
   string shows up → route the remaining interpolations through `esc()`.
+- **Usage ledger feed gaps (#98)** — the ledger rides Basalt's request
+  ring, Ollama's `/api/ps`, and llama.cpp's loaded models (both modes).
+  vLLM/SGLang do not feed it: single-model engines with no per-model
+  recency signal (vLLM's `model_name` label sticks after first serve,
+  SGLang's `model_path` is static config — either way "always fresh"
+  makes LRU ordering meaningless). The ledger is Node-local; Hub-side
+  rows for the box-full prompt (#106) are not wired (the audit rows'
+  precedent: ride the Hub snapshot/ingest). Triggers: (1) the fleet UI
+  (#99) needs a last-used column on vLLM/SGLang model rows, or #102's
+  archive ordering needs them → feed from engine sleep/state rather
+  than label presence. (2) #102/#106 lands and the Hub UI needs
+  cross-Node recency → add a ledger ride to the Hub data path.
