@@ -359,7 +359,8 @@ fn http_json(
 
 /// The Engine's own refusal: status + body, control characters
 /// output-encoded and bounded (the envelope carries it, not a log).
-fn engine_refusal(status: u16, body: &str) -> NodeError {
+/// Shared with the download verb's router path (#81).
+pub(crate) fn engine_refusal(status: u16, body: &str) -> NodeError {
     let detail = crate::ssh::encode_remote_output(body.as_bytes());
     let detail: String = detail.chars().take(512).collect();
     if detail.is_empty() {
@@ -389,6 +390,8 @@ mod tests {
             models_dir: PathBuf::from("/nonexistent-models"),
             engine_config_paths: HashMap::new(),
             config_error: None,
+            tools_dir: None,
+            secrets_base: None,
         }
     }
 

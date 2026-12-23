@@ -13,6 +13,7 @@ pub mod collector;
 pub mod config;
 pub mod config_history;
 pub mod dispatcher;
+pub mod download;
 pub mod footprint;
 pub mod secrets;
 pub mod server;

@@ -49,8 +49,9 @@ use crate::ssh::{HubSsh, SshError, SshTarget};
 /// by the Hub at connect; moves when the verb set or wire shape changes
 /// (adding a verb is a protocol change, ADR-0008). v2: `load`/`unload`
 /// registered with their per-engine adapters (#79). v3: `configure` read
-/// mode reports the config file `path` (config history, #80).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// mode reports the config file `path` (config history, #80). v4:
+/// `download` registered with its per-target native execution (#81).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The fixed remote command for one Dispatcher session — template text
 /// carrying no Node data (#38). With the `command=` forced-command line
@@ -71,10 +72,10 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 pub(crate) const RESTART_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The closed verb allowlist (ADR-0008). The ADR's full set still carries
-/// `download` (#81), `archive`/`pull-back` (#102), and
-/// `box-cleanup-delete` (#93/#102) — each registers here together with
-/// its handler and validation when its ticket lands (incremental freeze:
-/// no stub handlers, no fake success responses).
+/// `archive`/`pull-back` (#102) and `box-cleanup-delete` (#93/#102) —
+/// each registers here together with its handler and validation when its
+/// ticket lands (incremental freeze: no stub handlers, no fake success
+/// responses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
     /// Version handshake: protocol + app version.
@@ -95,6 +96,9 @@ pub enum Verb {
     Load,
     /// Unload a model from the Engine (per-engine adapter, #79).
     Unload,
+    /// Download a Model from an allowlisted source (per-target native
+    /// execution, #81).
+    Download,
 }
 
 impl Verb {
@@ -110,6 +114,7 @@ impl Verb {
             Verb::Df => "df",
             Verb::Load => "load",
             Verb::Unload => "unload",
+            Verb::Download => "download",
         }
     }
 
@@ -125,6 +130,7 @@ impl Verb {
             "df" => Some(Verb::Df),
             "load" => Some(Verb::Load),
             "unload" => Some(Verb::Unload),
+            "download" => Some(Verb::Download),
             _ => None,
         }
     }
@@ -271,6 +277,7 @@ pub fn dispatch_with(request: &[u8], ctx: &NodeContext) -> Response {
         Verb::Df => handle_df(ctx, &args),
         Verb::Load => handle_load(ctx, &args),
         Verb::Unload => handle_unload(ctx, &args),
+        Verb::Download => handle_download(ctx, &args),
     };
     match result {
         Ok(data) => Response::ok(data),
@@ -305,6 +312,13 @@ pub struct NodeContext {
     /// facts refuse with it; `version` keeps working so the Hub can
     /// still handshake a misconfigured Node.
     pub config_error: Option<String>,
+    /// Download verb: directory the native tools (`hf`, `ollama`) are
+    /// resolved from by absolute path — the stub seam in tests;
+    /// `None` → bare name on PATH.
+    pub tools_dir: Option<PathBuf>,
+    /// Download verb: the Node secrets root holding the HF_TOKEN store;
+    /// `None` → the platform default store.
+    pub secrets_base: Option<PathBuf>,
 }
 
 /// dispatcher.toml — the Dispatcher's deployment facts (ticket #72):
@@ -373,6 +387,8 @@ impl NodeContext {
             http_timeout_s,
             models_dir,
             engine_config_paths,
+            tools_dir: None,
+            secrets_base: None,
             config_error: if errors.is_empty() {
                 None
             } else {
@@ -756,6 +772,55 @@ fn handle_unload(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
     let (engine, url) = engine_target(ctx, args)?;
     let model = model_arg(args)?;
     crate::verb_adapters::unload(&http_agent(ctx), &engine, &url, &model)
+}
+
+/// `download`: fetch a Model from an allowlisted source — the per-target
+/// native execution ([`crate::download`], #81): HF repos via `hf
+/// download` (`.incomplete` + Range resume, LFS etag sha256 — both
+/// native to the tool), the Ollama registry via `ollama pull` (layered;
+/// Range resume + sha256 streamed during download), llama.cpp via the
+/// router's resumable `POST /models` (+ `/models/sse` progress). The
+/// Hub's df pre-flight gates the launch above the protocol; HF_TOKEN
+/// rides the child env only (ADR-0007: never argv, never the envelope).
+fn handle_download(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let source = source_arg(args)?;
+    // The source set IS the download host allowlist, checked through
+    // #72's validator so the mapping stays pinned to it: hf and the
+    // llama.cpp router fetch from HuggingFace, ollama from its registry.
+    let host = match source {
+        "hf" | "llamacpp" => "huggingface.co",
+        _ => "registry.ollama.ai",
+    };
+    validate_download_host(host)?;
+    let engine_url = match source {
+        "llamacpp" => {
+            let (engine, url) = engine_target(ctx, args)?;
+            if !matches!(engine.as_str(), "llama.cpp" | "llama.cpp-router") {
+                return Err(NodeError::Validation(format!(
+                    "source \"llamacpp\": the resumable download needs a llama.cpp engine, got {engine:?}"
+                )));
+            }
+            Some(url)
+        }
+        _ => None,
+    };
+    let model = model_arg(args)?;
+    crate::download::run(&http_agent(ctx), ctx, source, &model, engine_url.as_deref())
+}
+
+/// The `source` argument: one of the three allowlisted download sources
+/// (the closed set — the trust boundary for what may be fetched).
+fn source_arg(args: &Args) -> Result<&str, NodeError> {
+    let source = args
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or_else(|| NodeError::Validation("args: source must be a string".into()))?;
+    match source {
+        "hf" | "ollama" | "llamacpp" => Ok(source),
+        other => Err(NodeError::Validation(format!(
+            "source {other:?}: not one of hf, ollama, llamacpp"
+        ))),
+    }
 }
 
 /// The `engine` argument: a registry-charset id declared in this
@@ -1359,6 +1424,8 @@ mod tests {
             models_dir: PathBuf::from("/nonexistent-models"),
             engine_config_paths: HashMap::new(),
             config_error: None,
+            tools_dir: None,
+            secrets_base: None,
         }
     }
 
@@ -1391,7 +1458,6 @@ mod tests {
         for verb in [
             "rm",
             "version; rm -rf /",
-            "download",
             "",
             "VERSION",
             " box-cleanup-delete",
@@ -1436,6 +1502,7 @@ mod tests {
             Verb::Df,
             Verb::Load,
             Verb::Unload,
+            Verb::Download,
         ] {
             assert_eq!(Verb::parse(verb.wire()), Some(verb));
             let request = build_request(verb, &Map::new());

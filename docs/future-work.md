@@ -480,3 +480,33 @@
   the caller; no config.toml/UI surface picks it yet (the PAT rides
   `HubSecrets` per #63). Trigger: the management UI (#84) or a settings
   ticket lands → add the repo selection to the config surface.
+- **Download cancel + a total SSE budget** — #81 ships downloads without
+  cancel (spec: out of scope): the llama.cpp router path holds the verb
+  on `/models/sse` until the router's terminal event, with a per-read
+  silence budget (`download::SSE_SILENCE`, 120 s) and no total budget —
+  a hung router holds the SSH session until the stream dies. Trigger:
+  download cancel lands → wire cancel + a total budget; until then a
+  stalled download is answered by reconnecting (the resumable POST keeps
+  partials).
+- **Download size hint from the registry API** — `Downloads::download`
+  gates on the df answer alone unless the caller supplies
+  `size_bytes`; HF carries per-file sizes (`api/models/<repo>?blobs=true`)
+  and the Ollama manifest the blob totals. Trigger: the management UI
+  (#106) download modal lands → wire the source's size lookup into
+  `DownloadRequest.size_bytes` so the pre-flight is a real capacity
+  check, not just a reachability one.
+- **HF_TOKEN rides the child env, not stdin** — spec #57 sketches "HF_TOKEN
+  via stdin"; #81 hands it to the `hf` child via env (`HF_TOKEN`), the
+  mechanism the CLI verifies (docs/research/engine-management-surfaces.md
+  §6) and #63's pinned hand-off (`secrets.rs`,
+  `token_rides_env_never_argv`). The token never rides argv, the
+  envelope, or a response — tool output is redacted against it
+  (`download::redact`). Trigger: the `hf` CLI grows a stdin token
+  mechanism, or #82's audit shows token-adjacent leakage → revisit the
+  delivery channel.
+- **llama.cpp SSE framing is name-matched, not byte-verified** — the
+  event names (`download_finished` / `download_failed`) are live-verified;
+  the wire framing (data:/event: lines, multi-line payloads) is not, so
+  `download::sse_verdict` matches the event name loosely per line.
+  Trigger: the first live router download shows framing drift → pin the
+  framing from a recorded stream.

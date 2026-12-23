@@ -110,3 +110,9 @@ restart signal only same-uid engine processes (Linux `/proc` discovery),
 and `configure` writes only files this account owns. An engine the
 Dispatcher cannot reach with those bounds answers an honest refusal,
 never a fake success.
+
+The `download` verb (#81) runs the native tools as the same user: `hf`
+(HuggingFace CLI) and `ollama` must be on the SSH user's PATH. HF_TOKEN
+is read at download time from this account's 0600 secret store
+(`<config dir>/secrets/node/hf_token`) and rides only the child process's
+environment — never argv, never SSH, never audit (ADR-0007).
