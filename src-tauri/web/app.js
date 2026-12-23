@@ -305,6 +305,30 @@ function sparkline(el, pts, color, h = 34) {
 	el.appendChild(svg);
 }
 
+/** Histogram renderer (spec #57 Family 1, #77): one HTML bar per log2 token
+ * bucket, height = turn count — no SVG time axis to fight. The hover title
+ * carries the exact range; the axis carries compact bucket-start labels. */
+function renderHistogram(el, spec) {
+	el.innerHTML = "";
+	const b = spec.buckets || [];
+	if (!b.length) {
+		el.innerHTML = `<div class="empty">${spec.empty || "no turns in window"}</div>`;
+		return;
+	}
+	const max = Math.max(...b.map((x) => x.n));
+	const range = (x) => (x.lo === x.hi ? `${x.lo}` : `${x.lo}–${x.hi}`);
+	const turns = (x) => `${x.n} turn${x.n === 1 ? "" : "s"}`;
+	el.innerHTML =
+		`<div class="hist" role="img" aria-label="${spec.aria || "histogram"}: ` +
+		b.map((x) => `${range(x)} tok: ${turns(x)}`).join("; ") +
+		`">` +
+		b.map((x) => `<i class="hist-bar" style="height:${((x.n / max) * 100).toFixed(1)}%" title="${range(x)} tok · ${turns(x)}"></i>`).join("") +
+		`</div>` +
+		`<div class="hist-x" aria-hidden="true">` +
+		b.map((x) => `<span>${x.lo >= 1024 ? x.lo / 1024 + "k" : x.lo}</span>`).join("") +
+		`</div>`;
+}
+
 // --------------------------------------------------------- group model
 
 const GROUPS = [
@@ -564,7 +588,34 @@ function phaseMeans(c) {
 	return { queue: col("q"), prefill: col("p"), decode: col("d") };
 }
 
-/** Chart specs per group: [{title, spec}] fed to renderChart. */
+/** Log2 token buckets from stored turns inside the selected window (spec
+ * #57 Family 1, #77): bucket 0 is exactly zero; bucket k >= 1 covers
+ * [2^(k-1), 2^k - 1]. Buckets with no turns between the first and last
+ * non-empty one stay as zero bars; leading all-zero buckets are trimmed.
+ * Labels are absolute token values, so buckets stay comparable across
+ * windows even when trimming shifts their positions. */
+function tokenHistogram(turns, field) {
+	const counts = new Map();
+	for (const t of windowTurns(turns)) {
+		const v = t[field];
+		if (v == null) continue;
+		const k = v <= 0 ? 0 : 1 + Math.floor(Math.log2(v));
+		counts.set(k, (counts.get(k) || 0) + 1);
+	}
+	if (!counts.size) return [];
+	const ks = [...counts.keys()];
+	const lo = Math.min(...ks),
+		hi = Math.max(...ks);
+	const out = [];
+	for (let k = lo; k <= hi; k++) {
+		const lower = k === 0 ? 0 : 2 ** (k - 1);
+		out.push({ lo: lower, hi: k === 0 ? 0 : 2 * lower - 1, n: counts.get(k) || 0 });
+	}
+	return out;
+}
+
+/** Chart specs per group: [{title, spec}] fed to renderSpec (SVG charts or
+ * histogram bars). */
 function chartsFor(key, c) {
 	const G = 2 ** 30;
 	if (key === "serving") {
@@ -594,6 +645,24 @@ function chartsFor(key, c) {
 								{ name: "decode", color: PAL.c2, points: pm.decode },
 							]
 						: [],
+				},
+			},
+			{
+				title: "Prompt tokens per turn · log2 buckets (tok)",
+				spec: {
+					hist: true,
+					aria: "prompt tokens per turn",
+					buckets: basaltOnly ? [] : tokenHistogram(c.turns, "prompt_tokens"),
+					empty: basaltOnly ? "Basalt-only — no Basalt Engine configured; turn token counts are not recorded" : undefined,
+				},
+			},
+			{
+				title: "Generation length per turn · log2 buckets (tok)",
+				spec: {
+					hist: true,
+					aria: "generation length per turn",
+					buckets: basaltOnly ? [] : tokenHistogram(c.turns, "predicted_n"),
+					empty: basaltOnly ? "Basalt-only — no Basalt Engine configured; turn token counts are not recorded" : undefined,
 				},
 			},
 		];
@@ -791,11 +860,18 @@ function chartsHtml(c, key) {
 	);
 }
 
+/** Render one chart spec into its panel: workload histograms (#77) are HTML
+ * bars; everything else is the SVG time-series chart. */
+function renderSpec(el, spec) {
+	if (spec.hist) renderHistogram(el, spec);
+	else renderChart(el, spec);
+}
+
 function wireCharts(c, key) {
 	chartsFor(key, c).forEach((s, i) => {
 		const id = `ch-${key}-${i}`;
 		if (visHidden(id)) return; // hidden panel: clientWidth is 0; the chart renders on unhide
-		renderChart($(id), s.spec);
+		renderSpec($(id), s.spec);
 	});
 }
 
@@ -809,7 +885,7 @@ function wireVisToggles() {
 		const { vis, group, idx } = box.dataset;
 		visSetHidden(vis, !box.checked);
 		box.closest(".panel").classList.toggle("hidden", !box.checked);
-		if (box.checked) renderChart($(vis), chartsFor(group, ctx())[idx].spec);
+		if (box.checked) renderSpec($(vis), chartsFor(group, ctx())[idx].spec);
 	});
 }
 

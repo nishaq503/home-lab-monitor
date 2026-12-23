@@ -441,6 +441,35 @@ svg.chart text {
   font-size: 11px;
   fill: var(--muted);
 }
+/* workload histogram (spec #57 #77): HTML bars, one per log2 token bucket */
+
+.hist {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 150px;
+}
+.hist-bar {
+  flex: 1;
+  min-width: 2px;
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+}
+.hist-x {
+  display: flex;
+  gap: 3px;
+  margin-top: 4px;
+}
+.hist-x span {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 10px;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 .empty {
   color: var(--muted);
   font-size: 0.78rem;

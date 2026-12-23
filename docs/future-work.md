@@ -402,3 +402,11 @@
   band stays hatched and labelled derived until then. Trigger: A1 lands
   (per-turn queue wait in the ring records) → swap the derived means for
   the stored field and drop the hatch flag.
+- **Generation-length histogram counts `predicted_n`, not
+  `completion_tokens`** — #77 buckets the Basalt ring's generated-token
+  count (the turns table's "gen" column); `completion_tokens` (OpenAI-style
+  usage) can differ when reasoning tokens are recorded, so the histogram and
+  the more-info dialog's "completion" row can disagree on reasoning-heavy
+  turns. Trigger: reasoning turns become common or a user reconciles the
+  histogram against usage totals → switch the field or split reasoning into
+  its own series.
