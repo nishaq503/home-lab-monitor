@@ -795,6 +795,28 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
     }
 
+    /// Every foreign-Node tick ordered by Node, Engine, then ts — the
+    /// Storage box's gap-pull export (#100): the rows failover pushes
+    /// merged in during a Hub outage, never this store's own Node.
+    pub fn export_ticks(&self) -> Result<Vec<(String, String, Tick)>, StoreError> {
+        let conn = self.lock()?;
+        let cols = tick_read_cols();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT ts, {cols}, node, engine FROM ticks WHERE node != ? ORDER BY node, engine, ts"
+        ))?;
+        // row_to_tick reads ts + the tick columns at fixed indices; the
+        // Node/Engine pair rides after them (ts occupies column 0).
+        let tail = TICK_COLUMNS.len() + QUANTILE_COLUMNS.len() + 1;
+        let rows = stmt.query_map(rusqlite::params![self.node.as_str()], move |r| {
+            let tick = row_to_tick(r)?;
+            let node: String = r.get(tail)?;
+            let engine: String = r.get(tail + 1)?;
+            Ok((node, engine, tick))
+        })?;
+        rows.map(|row| row.map_err(StoreError::from))
+            .collect::<Result<Vec<_>, _>>()
+    }
+
     /// Newest Tick for one Engine, if any (spec #66: reads key the Engine
     /// dimension — never mixed across Engines).
     pub fn latest_tick(&self, engine: &str) -> Result<Option<Tick>, StoreError> {
@@ -2744,6 +2766,62 @@ mod tests {
         // untouched by what it ingested.
         assert!(store.latest_tick("basalt").expect("latest").is_none());
         assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+
+    #[test]
+    fn export_ticks_returns_the_foreign_rows_and_orders_them() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        // Own rows never ride the export; foreign rows do, ordered by
+        // Node, Engine, then ts (the box's gap-pull source, #100).
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 10.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        store
+            .ingest_ticks(
+                "gpu-box",
+                "basalt",
+                &[
+                    Tick {
+                        ts: 101.0,
+                        ..Tick::default()
+                    },
+                    Tick {
+                        ts: 100.0,
+                        ..Tick::default()
+                    },
+                ],
+            )
+            .expect("ingest");
+        store
+            .ingest_ticks(
+                "laptop",
+                "vllm",
+                &[Tick {
+                    ts: 50.0,
+                    ..Tick::default()
+                }],
+            )
+            .expect("ingest");
+        let exported = store.export_ticks().expect("export");
+        assert_eq!(
+            exported
+                .iter()
+                .map(|(node, engine, tick)| (node.as_str(), engine.as_str(), tick.ts))
+                .collect::<Vec<_>>(),
+            [
+                ("gpu-box", "basalt", 100.0),
+                ("gpu-box", "basalt", 101.0),
+                ("laptop", "vllm", 50.0)
+            ]
+        );
     }
 
     #[test]

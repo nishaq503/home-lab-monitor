@@ -86,6 +86,10 @@ _Avoid_: dashboard
 A **Node** designated by the user to hold periodic snapshots of the **Hub** store, receive fleet pushes during Hub outages, and hold **Archived** **Models**. May run an **Engine** or an **agent harness**, or be storage-only.
 _Avoid_: storage node, backup node
 
+**Gap-pull**:
+The **Hub**'s recovery read from a **Storage box**: after a Hub outage, the ticks the **Nodes** failover-pushed to the box are pulled back and merged idempotently by (**Node**, **Engine**, ts) — the outage window closes without lost or duplicated ticks.
+_Avoid_: resync (this pulls a window, not a snapshot)
+
 **Archive**:
 The move of a **Model** from a full **Node**'s disk to a **Storage box**, least-recently-used first, when the Node crosses its archive threshold.
 _Avoid_: offload (reserved for memory tiers), evict

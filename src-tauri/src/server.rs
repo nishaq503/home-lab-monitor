@@ -38,7 +38,7 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpSe
 
 use crate::collector::Poller;
 use crate::config::is_loopback;
-use crate::hub::{AuthDecision, HubContext, IngestBatch};
+use crate::hub::{AuthDecision, HubContext, IngestBatch, IngestTick};
 use crate::secrets::BasicCredential;
 use crate::store::{Store, Tick, now_secs};
 
@@ -183,39 +183,36 @@ impl Server {
                         let _ = request.respond(resp);
                         continue;
                     }
-                    // Presence signal (#83): a loopback UI client
-                    // fetched — the ingest route itself is
-                    // machine-to-machine and never counts.
+                    // Machine-to-machine routes (#83, #100): ingest and
+                    // the box's export never count as UI presence; a
+                    // non-loopback bind's HTTP Basic (#92) leaves them
+                    // to their Bearer contract (#91) — the
+                    // Authorization header cannot carry both schemes.
+                    let url = request.url();
+                    let path = url.split_once('?').map_or(url, |(p, _)| p);
+                    let m2m = path == "/api/ingest" || path == "/api/export";
                     if request
                         .remote_addr()
                         .is_some_and(|addr| addr.ip().is_loopback())
-                        && request.url() != "/api/ingest"
+                        && !m2m
                     {
                         self.hub.presence().note_loopback_fetch();
                     }
-                    // Hub UI bind (#92): a non-loopback bind demands HTTP
-                    // Basic on every surface except ingest — the
-                    // machine-to-machine route keeps its Bearer contract
-                    // (#91), and the Authorization header cannot carry
-                    // both schemes.
-                    if let Some(cred) = &self.basic {
-                        let url = request.url();
-                        let path = url.split_once('?').map_or(url, |(p, _)| p);
-                        if path != "/api/ingest"
-                            && !basic_ok(request_header(&request, "authorization"), cred)
-                        {
-                            let resp = header(
-                                header(
-                                    error_response("authentication required", 401),
-                                    "WWW-Authenticate",
-                                    r#"Basic realm="home-lab-monitor""#,
-                                ),
-                                "Server",
-                                SERVER,
-                            );
-                            let _ = request.respond(resp);
-                            continue;
-                        }
+                    if let Some(cred) = &self.basic
+                        && !m2m
+                        && !basic_ok(request_header(&request, "authorization"), cred)
+                    {
+                        let resp = header(
+                            header(
+                                error_response("authentication required", 401),
+                                "WWW-Authenticate",
+                                r#"Basic realm="home-lab-monitor""#,
+                            ),
+                            "Server",
+                            SERVER,
+                        );
+                        let _ = request.respond(resp);
+                        continue;
                     }
                     let store = Arc::clone(&self.store);
                     let poller = Arc::clone(&self.poller);
@@ -241,6 +238,12 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller, hub: &Hu
         None => (url.as_str(), None),
     };
     let response = match *request.method() {
+        Method::Get if path == "/api/export" => {
+            // Gap-pull (#100): the box's export route — the Bearer
+            // header gates it like ingest (#91), so it dispatches with
+            // the request in hand.
+            route_export(store, hub, request_header(&request, "authorization"))
+        }
         Method::Get => route_get(path, query, store, poller, hub),
         Method::Post => {
             // Python-era do_POST reads body before dispatching:
@@ -765,6 +768,46 @@ fn route_mint(hub: &HubContext) -> ResponseBox {
     }
 }
 
+/// GET /api/export (#100): the Storage box's gap-pull source — every
+/// foreign-Node tick (the failover pushes merged in during a Hub
+/// outage), grouped into the ingest batch shape the Hub merges with.
+/// Token-gated like ingest (#91's Bearer contract): the registry
+/// decides — membership, not a pin (export is not Node-bound); 401
+/// without a known token. Additive: the frozen routes are untouched.
+fn route_export(store: &Store, hub: &HubContext, auth: Option<&str>) -> ResponseBox {
+    let token = match auth.and_then(bearer_token) {
+        Some(token) => token,
+        None => return error_response("export: bearer token required", 401),
+    };
+    match hub.registry().contains(token) {
+        Ok(true) => {}
+        Ok(false) => return error_response("export: unknown token", 401),
+        Err(e) => return error_response(&format!("export: pairing registry: {e}"), 500),
+    }
+    let rows = match store.export_ticks() {
+        Ok(rows) => rows,
+        Err(e) => return error_response(&format!("export: {e}"), 500),
+    };
+    let mut grouped: BTreeMap<(String, String), Vec<Tick>> = BTreeMap::new();
+    for (node, engine, tick) in rows {
+        grouped.entry((node, engine)).or_default().push(tick);
+    }
+    let batches: Vec<IngestBatch> = grouped
+        .into_iter()
+        .map(|((node, engine), ticks)| IngestBatch {
+            node,
+            ticks: ticks
+                .into_iter()
+                .map(|tick| IngestTick {
+                    engine: engine.clone(),
+                    tick,
+                })
+                .collect(),
+        })
+        .collect();
+    json_response(&json!({ "batches": batches }), 200)
+}
+
 /// Python-era suffix → content-type table; unmapped suffixes are
 /// octet-stream.
 fn content_type(path: &str) -> &'static str {
@@ -1038,6 +1081,19 @@ mod tests {
         )
     }
 
+    /// One export GET (#100): optional `Authorization: Bearer` header.
+    fn get_export(port: u16, token: Option<&str>) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let auth = token
+            .map(|t| format!("\r\nAuthorization: Bearer {t}"))
+            .unwrap_or_default();
+        exchange(
+            port,
+            &format!(
+                "GET /api/export HTTP/1.1\r\nHost: 127.0.0.1{auth}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    }
+
     #[test]
     fn exposed_bind_demands_basic_on_every_surface() {
         let f = fixture_exposed();
@@ -1075,6 +1131,46 @@ mod tests {
         let (status, _, resp) = post_ingest(f.port, &ingest_body(100.0), Some(&f.token));
         assert_eq!(status, 200);
         assert_eq!(directive_of(&resp), Some(30.0));
+    }
+
+    #[test]
+    fn the_export_route_is_token_gated_and_serves_the_gap() {
+        let f = fixture();
+        // Foreign rows: the failover pushes merged in during an outage;
+        // the store's own Node never rides the export (#100).
+        f.store
+            .ingest_ticks(
+                "gpu-box",
+                "basalt",
+                &[Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                }],
+            )
+            .expect("ingest");
+        f.store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 200.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        // No token, and an unknown one: 401 — the gate answers first.
+        assert_eq!(get_export(f.port, None).0, 401);
+        assert_eq!(get_export(f.port, Some("nope")).0, 401);
+        // A registry token: the outage window, in batch shape.
+        let (status, _, body) = get_export(f.port, Some(&f.token));
+        assert_eq!(status, 200);
+        let payload: crate::hub::ExportPayload = serde_json::from_slice(&body).expect("payload");
+        assert_eq!(payload.batches.len(), 1);
+        assert_eq!(payload.batches[0].node, "gpu-box");
+        assert_eq!(payload.batches[0].ticks[0].tick.ts, 100.0);
+        // The exposed bind's Basic gate leaves the export route to its
+        // Bearer contract (#92/#100): a token answers 200 without Basic.
+        let exposed = fixture_exposed();
+        assert_eq!(get_export(exposed.port, Some(&exposed.token)).0, 200);
     }
 
     #[test]

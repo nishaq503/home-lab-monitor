@@ -560,12 +560,20 @@
   the current trust boundary; ADR-0005 sequences pairing separately).
   Trigger: #91 lands → validate the token and pin token ↔ Node name in
   `route_ingest` (the wire contract is already fixed by the pusher).
-- **Pusher replay is unbounded** — the Node pusher's watermarks advance
-  only on success, so a Hub outage's whole backlog rides the next
-  successful flush (idempotent, but one big POST after a long outage).
-  #100 owns the bounded buffer + Storage-box failover that caps outage
-  windows. Trigger: #100 lands, or a long outage shows a flush large
-  enough to matter → chunk the backlog or bound the replay window.
+- **Failover gaps have edges #100 leaves open** — the bounded replay +
+  Storage-box failover landed (#100): blips ride the next flush capped
+  at `failover_buffer_ticks` per Engine; past `failover_after_s` the
+  full backlog failover-pushes to the box; the Hub gap-pulls the window
+  on revival. Three edges remain: (1) the gap-pull is one-shot at boot —
+  a box unreachable then strands the gap until the next start; (2) a
+  replacement Hub's fresh tokens are unknown to the box until its first
+  snapshot sync, so a gap-pull right after replacement is refused; (3)
+  the export gate is registry membership — any paired Node token can
+  pull the whole gap (deliberate looseness on the tailnet trust
+  boundary). Triggers: outages spanning restarts or box downtime →
+  periodic retry; replacement-Hub gaps matter → sync the registry
+  before pulling; the box faces untrusted tokens → per-Node export
+  scoping.
 - **Stamp shapes settled at #84, feel not yet exercised** — the
   structural-stamping split is wired: Bridge posts carry the reserved
   `◆ ` marker (`slack::post_bridge`), agent posts the bracketed repo

@@ -18,6 +18,8 @@
 //! | `hub_url` | `--hub-url` | unset (Node-push inert) |
 //! | `hub_token` | `--hub-token` | unset |
 //! | `flush_interval_s` | — | `30.0` |
+//! | `failover_after_s` | — | `300.0` |
+//! | `failover_buffer_ticks` | — | `1000` |
 //!
 //! Engines are declared as an `[[engines]]` array of tables — `id`
 //! validated against [`crate::collector::ENGINES`], per-entry `url`, no
@@ -42,6 +44,8 @@
 //! a storage-only Node (`engines = []`) is legitimate — and the hub
 //! side (`node`/`addr`/`user`/`dir` + `keep`/`interval_s`) pushes
 //! consistent `VACUUM INTO` snapshots to the designated box over SFTP.
+//! `url` is the box's data-path HTTP listener: Nodes failover-push to
+//! it past `failover_after_s` and a revived Hub gap-pulls it (#100).
 //! A half-designated push section refuses.
 //!
 //! The `[delivery]` section (#95) carries alert delivery: `webhook_url`
@@ -81,6 +85,15 @@ pub const DEFAULT_ENGINE: &str = "basalt";
 /// Default Node-push flush interval in seconds (ADR-0005): the outage
 /// cadence and the Hub's no-presence directive value.
 pub const DEFAULT_FLUSH_INTERVAL_S: f64 = 30.0;
+
+/// Outage duration past which a Node failover-pushes to the Storage box
+/// (#100, ADR-0005): short blips stay absorbed by the bounded replay
+/// buffer instead.
+pub const DEFAULT_FAILOVER_AFTER_S: f64 = 300.0;
+/// Bound on the Hub replay backlog per Engine (#100): the newest ticks
+/// ride a flush; a longer blip's overflow drops from the replay (the
+/// local store keeps every tick).
+pub const DEFAULT_FAILOVER_BUFFER_TICKS: usize = 1000;
 /// Default harness binary for the Bridge: `omp` on PATH (pin per Node
 /// with `agent.omp_bin`, #52 §6).
 pub const DEFAULT_OMP_BIN: &str = "omp";
@@ -162,6 +175,11 @@ pub struct Config {
     /// Default Node-push flush interval in seconds: the outage cadence
     /// and the Hub's no-presence directive.
     pub flush_interval_s: f64,
+    /// Outage duration past which flushes fail over to the Storage box
+    /// (#100); blips below it stay absorbed by the bounded replay.
+    pub failover_after_s: f64,
+    /// Bound on the Hub replay backlog per Engine (#100).
+    pub failover_buffer_ticks: usize,
     /// Agent-control gate (`[agent]`); inert by default.
     pub agent: AgentConfig,
     /// Declared repos (`[[repos]]`), in file order; may be empty.
@@ -182,8 +200,9 @@ pub struct Config {
 /// file placement: no remote command, no Dispatcher — and a
 /// storage-only Node is legitimate. The hub side
 /// (`node`/`addr`/`user`/`dir`) pushes consistent `VACUUM INTO`
-/// snapshots to the designated box, keeping the last `keep`. Inert by
-/// default.
+/// snapshots to the designated box, keeping the last `keep`. `url` is
+/// the box's data-path HTTP listener — the Nodes' failover-push target
+/// and the Hub's gap-pull source (#100). Inert by default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StorageBoxConfig {
     /// `storage_box.receive` — receiving enabled on this Node.
@@ -204,6 +223,10 @@ pub struct StorageBoxConfig {
     pub keep: usize,
     /// `storage_box.interval_s` — push cadence in seconds.
     pub interval_s: f64,
+    /// `storage_box.url` — the box's data-path HTTP listener base URL:
+    /// the Nodes' failover-push target and the Hub's gap-pull source
+    /// (#100); `None` keeps both inert.
+    pub url: Option<String>,
 }
 
 /// CLI flags overriding config file; every field mirrors [`Config`] key
@@ -477,6 +500,31 @@ pub fn resolve(
         },
         &mut warnings,
     );
+    let failover_after_s = float_key(
+        None,
+        file.failover_after_s,
+        DEFAULT_FAILOVER_AFTER_S,
+        "failover_after_s",
+        |t| {
+            if t.is_finite() && t > 0.0 {
+                None
+            } else {
+                Some("must be positive and finite")
+            }
+        },
+        &mut warnings,
+    );
+    let failover_buffer_ticks = match file.failover_buffer_ticks {
+        Some(0) => {
+            warnings.push(format!(
+                "failover_buffer_ticks: 0 would drop the whole replay backlog; \
+                 using default {DEFAULT_FAILOVER_BUFFER_TICKS}"
+            ));
+            DEFAULT_FAILOVER_BUFFER_TICKS
+        }
+        Some(n) => n,
+        None => DEFAULT_FAILOVER_BUFFER_TICKS,
+    };
     Ok(Resolution {
         config: Config {
             engines,
@@ -520,6 +568,8 @@ pub fn resolve(
             hub_url,
             hub_token,
             flush_interval_s,
+            failover_after_s,
+            failover_buffer_ticks,
             agent,
             repos,
             alerts,
@@ -540,7 +590,7 @@ fn resolve_storage_box(
     section: Option<&StorageBoxFileSection>,
     warnings: &mut Vec<String>,
 ) -> Result<StorageBoxConfig, String> {
-    let (receive, dir, node, addr, user, keep) = match section {
+    let (receive, dir, node, addr, user, keep, url) = match section {
         Some(s) => (
             s.receive.unwrap_or(false),
             s.dir.clone(),
@@ -548,8 +598,9 @@ fn resolve_storage_box(
             s.addr.clone(),
             s.user.clone(),
             s.keep,
+            s.url.clone(),
         ),
-        None => (false, None, None, None, None, None),
+        None => (false, None, None, None, None, None, None),
     };
     if let Some(dir) = &dir {
         // The dir rides sftp batch lines (space-separated, no quoting)
@@ -568,6 +619,9 @@ fn resolve_storage_box(
             );
         }
     }
+
+    // The data-path URL (#100): the same non-empty discipline as hub_url.
+    let url = non_empty_opt(url.as_deref(), "storage_box.url", "(unset)", warnings);
     // Box side: receiving enabled requires the receive directory.
     if receive && dir.is_none() {
         return Err("storage_box.receive requires storage_box.dir".to_owned());
@@ -627,6 +681,7 @@ fn resolve_storage_box(
         user,
         keep,
         interval_s,
+        url,
     })
 }
 
@@ -1176,6 +1231,8 @@ struct FileConfig {
     hub_url: Option<String>,
     hub_token: Option<String>,
     flush_interval_s: Option<f64>,
+    failover_after_s: Option<f64>,
+    failover_buffer_ticks: Option<usize>,
     engine: Option<String>,
     engines: Option<Vec<EngineFileEntry>>,
     agent: Option<AgentFileSection>,
@@ -1226,6 +1283,7 @@ struct StorageBoxFileSection {
     user: Option<String>,
     keep: Option<usize>,
     interval_s: Option<f64>,
+    url: Option<String>,
 }
 
 /// One `[alerts.<rule>]` table: every key optional (a missing key takes
@@ -1488,6 +1546,8 @@ mod tests {
                 hub_url: None,
                 hub_token: None,
                 flush_interval_s: 30.0,
+                failover_after_s: DEFAULT_FAILOVER_AFTER_S,
+                failover_buffer_ticks: DEFAULT_FAILOVER_BUFFER_TICKS,
                 agent: AgentConfig {
                     enabled: false,
                     omp_bin: "omp".into(),
@@ -1503,6 +1563,7 @@ mod tests {
                     user: None,
                     keep: DEFAULT_BOX_KEEP,
                     interval_s: DEFAULT_BOX_INTERVAL_S,
+                    url: None,
                 },
             }
         );
@@ -2423,5 +2484,67 @@ dir = \"snapshots\"
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
         assert_eq!(r.config.delivery.quiet_hours, None);
         assert!(r.warnings.iter().any(|w| w.contains("start equals end")));
+    }
+
+    #[test]
+    fn failover_keys_resolve_inert_by_default_and_degrade() {
+        // Defaults: a 300 s threshold and a 1000-tick replay bound.
+        let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.failover_after_s, DEFAULT_FAILOVER_AFTER_S);
+        assert_eq!(
+            r.config.failover_buffer_ticks,
+            DEFAULT_FAILOVER_BUFFER_TICKS
+        );
+        // File keys load; invalid values degrade per ADR-0003.
+        let r = resolve(
+            Some("failover_after_s = 45.0\nfailover_buffer_ticks = 250\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.failover_after_s, 45.0);
+        assert_eq!(r.config.failover_buffer_ticks, 250);
+        let r = resolve(
+            Some("failover_after_s = -1.0\nfailover_buffer_ticks = 0\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.failover_after_s, DEFAULT_FAILOVER_AFTER_S);
+        assert_eq!(
+            r.config.failover_buffer_ticks,
+            DEFAULT_FAILOVER_BUFFER_TICKS
+        );
+        assert!(r.warnings.iter().any(|w| w.contains("failover_after_s")));
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("failover_buffer_ticks"))
+        );
+    }
+
+    #[test]
+    fn storage_box_url_is_the_data_path_address() {
+        let toml = "\
+[storage_box]
+url = \"http://100.1.2.40:8090\"
+";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        // A url-only section is the Node-side failover shape: neither
+        // the receive nor the push role fires, nothing warns.
+        assert_eq!(
+            r.config.storage_box.url.as_deref(),
+            Some("http://100.1.2.40:8090")
+        );
+        assert!(r.warnings.is_empty());
+        // An empty url degrades to unset.
+        let r = resolve(
+            Some("[storage_box]\nurl = \"\"\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(r.config.storage_box.url.is_none());
+        assert!(r.warnings.iter().any(|w| w.contains("storage_box.url")));
     }
 }

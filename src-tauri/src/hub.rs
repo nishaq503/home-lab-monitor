@@ -19,8 +19,8 @@
 //! (ADR-0007) and rides the `/api/snapshot` `pairing` payload — the
 //! box sync data path (#93's push consumes it).
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -202,6 +202,13 @@ impl TokenRegistry {
         }
     }
 
+    /// The receive-directory registry (#100): the file the Hub's
+    /// snapshot sync lands in the box's receive directory (#93), which
+    /// the box validates failover pushes against.
+    pub fn open_receive(dir: &Path) -> Self {
+        Self::open(dir.join(REGISTRY_FILE))
+    }
+
     /// Path of the registry file under the platform config dir — the
     /// snapshot push (#93) syncs it to the Storage box at snapshot time
     /// (spec #57 §Hub pairing); `None` when the platform provides no
@@ -259,6 +266,15 @@ impl TokenRegistry {
             Some(pinned) if pinned == node => Ok(AuthDecision::Accepted),
             Some(_) => Ok(AuthDecision::Mismatch),
         }
+    }
+
+    /// Whether the registry holds this token — the export route's gate
+    /// (#100): membership, not a pin decision (export is not Node-bound).
+    pub fn contains(&self, token: &str) -> Result<bool, SecretError> {
+        let _guard = Self::lock(&self.lock);
+        Ok(Self::read(&self.path)?
+            .iter()
+            .any(|r| r.token.expose() == token))
     }
 
     /// Every record in insertion order — the snapshot's `pairing`
@@ -391,6 +407,38 @@ pub enum PushError {
     Store(#[from] crate::store::StoreError),
 }
 
+/// Node-side failover knobs (#100, ADR-0005): the Storage box a Node
+/// failover-pushes to past an outage threshold, the threshold itself,
+/// and the bound on the blip replay buffer. Built from config at the
+/// wiring (`storage_box.url`, `failover_after_s`, `failover_buffer_ticks`);
+/// inert unless `url` is set — blips then stay absorbed by the bounded
+/// buffer + replay alone.
+#[derive(Debug, Clone)]
+pub struct Failover {
+    /// The box's ingest base URL: the failover push POSTs the batch
+    /// there with the Node's pairing token — the box validates it
+    /// against the registry synced at snapshot time (#93).
+    pub url: Option<String>,
+    /// How long the Hub must stay unreachable before flushes fail over
+    /// to the box (config `failover_after_s`).
+    pub after_s: f64,
+    /// Bound on the Hub replay backlog per Engine (config
+    /// `failover_buffer_ticks`): the newest ticks ride a flush; a
+    /// longer blip's overflow drops from the replay — the local store
+    /// keeps every tick.
+    pub buffer_ticks: usize,
+}
+
+impl Default for Failover {
+    fn default() -> Self {
+        Self {
+            url: None,
+            after_s: config::DEFAULT_FAILOVER_AFTER_S,
+            buffer_ticks: config::DEFAULT_FAILOVER_BUFFER_TICKS,
+        }
+    }
+}
+
 /// Node-side push client: POSTs the Node's tick batches to the Hub's
 /// ingest listener — outbound-only, it opens no listener (a Node never
 /// grows an inbound port for the data path). Inert unless the Node
@@ -402,8 +450,11 @@ pub enum PushError {
 /// outage's backlog rides the next successful flush — replay for free
 /// from the local store.
 ///
-/// shortcut: replay is unbounded (the whole local backlog rides the next
-/// success); #100's bounded buffer + Storage-box failover caps outage windows.
+/// Failover (#100, ADR-0005): short blips stay absorbed by the bounded
+/// replay buffer — only the newest `buffer_ticks` per Engine ride a
+/// flush. Past `failover_after_s` of unreachable Hub with a box
+/// configured, the full backlog failover-pushes to the box (the
+/// durable sink); the revived Hub gap-pulls the window from it.
 pub struct Pusher {
     store: Arc<Store>,
     agent: ureq::Agent,
@@ -414,6 +465,15 @@ pub struct Pusher {
     /// Per-Engine watermark: the newest ts pushed successfully. Ticks at
     /// or below it are pushed already.
     watermarks: Mutex<HashMap<String, f64>>,
+    /// Failover knobs (#100): the box target, the outage threshold, and
+    /// the replay buffer bound.
+    failover: Failover,
+    /// Outage start (clock ms): set on the first failed flush, cleared
+    /// on the first success — the failover threshold measures from it.
+    outage_since_ms: Mutex<Option<u64>>,
+    /// Clock seam: the outage bookkeeping's time source, injected in
+    /// tests (the `Presence::detected` injectability precedent).
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl Pusher {
@@ -423,12 +483,15 @@ impl Pusher {
     /// `default_interval_s` the outage/fallback cadence (config
     /// `flush_interval_s`), `http_timeout_s` the per-request HTTP
     /// timeout.
+    /// `failover` the #100 knobs (box target, outage threshold, replay
+    /// buffer bound) — inert unless `failover.url` is set.
     pub fn new(
         store: Arc<Store>,
         url: &str,
         token: Option<String>,
         default_interval_s: f64,
         http_timeout_s: f64,
+        failover: Failover,
     ) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs_f64(http_timeout_s)))
@@ -457,6 +520,9 @@ impl Pusher {
             default_interval_s,
             interval_s: Mutex::new(default_interval_s),
             watermarks: Mutex::new(watermarks),
+            failover,
+            outage_since_ms: Mutex::new(None),
+            now: Box::new(now_ms),
         }
     }
 
@@ -470,52 +536,34 @@ impl Pusher {
     /// advance the watermarks and adopt the response's directive; on
     /// failure keep the watermarks (the backlog replays on the next
     /// success) and fall back to the default interval.
+    ///
+    /// Failover (#100, ADR-0005): the Hub replay rides only the newest
+    /// `buffer_ticks` per Engine — a long blip's overflow drops from the
+    /// replay (the local store keeps every tick). Past
+    /// `failover_after_s` of unreachable Hub with a box configured, the
+    /// full backlog also rides the box's ingest route: a success there
+    /// advances the watermarks too — the data is durable on the box and
+    /// the Hub gap-pulls the window on revival.
     pub fn flush_once(&self) -> Result<(), PushError> {
-        let mut backlog = Vec::new();
-        let mut sent_max: HashMap<&str, f64> = HashMap::new();
-        {
-            let watermarks = Self::lock(&self.watermarks);
-            for engine in self.store.engines() {
-                let since = watermarks.get(engine).copied().unwrap_or(0.0);
-                for tick in self.store.ticks_after(engine, since)? {
-                    sent_max.insert(engine.as_str(), tick.ts);
-                    backlog.push(IngestTick {
-                        engine: engine.clone(),
-                        tick,
-                    });
-                }
-            }
-        }
+        let (backlog, sent_max) = self.collect_backlog()?;
         if backlog.is_empty() {
             return Ok(());
         }
-        let batch = IngestBatch {
-            node: self.store.node_name().to_owned(),
-            ticks: backlog,
+        let node = self.store.node_name().to_owned();
+        let replay = IngestBatch {
+            node: node.clone(),
+            ticks: bound_replay(&backlog, self.failover.buffer_ticks),
         };
-        let body = serde_json::to_string(&batch)?;
-        let mut request = self
-            .agent
-            .post(&self.url)
-            .header("Content-Type", "application/json");
-        if let Some(token) = &self.token {
-            request = request.header("Authorization", &format!("Bearer {token}"));
-        }
-        // Non-2xx answers as Err (ureq's default): the outage path.
-        let mut response = match request.send(body.as_str()) {
-            Ok(response) => response,
-            Err(e) => return self.fail(e),
-        };
-        let text = match response.body_mut().read_to_string() {
+        let text = match self.post_ingest(&self.url, &replay) {
             Ok(text) => text,
-            Err(e) => return self.fail(e),
+            Err(e) => return self.on_outage(e, &node, backlog, sent_max),
         };
         // An unusable 2xx body is a failed flush: the watermarks stay
         // put, the batch replays (the merge is idempotent), and the
         // cadence falls back to the default.
         let directive: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
-            Err(e) => return self.fail(e),
+            Err(e) => return self.on_outage(e, &node, backlog, sent_max),
         };
         if let Some(interval) = directive
             .get("flush_interval_s")
@@ -525,14 +573,124 @@ impl Pusher {
             *Self::lock(&self.interval_s) = interval;
         }
         // Success: watermarks advance to the newest tick pushed per
-        // Engine — a prior failure's backlog rode this batch.
+        // Engine — a prior failure's backlog rode this batch — and the
+        // outage ends.
+        self.advance_watermarks(sent_max);
+        *Self::lock(&self.outage_since_ms) = None;
+        Ok(())
+    }
+
+    /// The unpushed backlog per Engine plus the newest tick ts per
+    /// Engine (the watermark target on success).
+    fn collect_backlog(&self) -> Result<(Vec<IngestTick>, HashMap<&str, f64>), PushError> {
+        let mut backlog = Vec::new();
+        let mut sent_max: HashMap<&str, f64> = HashMap::new();
+        let watermarks = Self::lock(&self.watermarks);
+        for engine in self.store.engines() {
+            let since = watermarks.get(engine).copied().unwrap_or(0.0);
+            for tick in self.store.ticks_after(engine, since)? {
+                sent_max.insert(engine.as_str(), tick.ts);
+                backlog.push(IngestTick {
+                    engine: engine.clone(),
+                    tick,
+                });
+            }
+        }
+        Ok((backlog, sent_max))
+    }
+
+    /// POST one batch to an ingest route; `Ok` carries the response
+    /// body text — the caller reads the directive (the box's answer is
+    /// never adopted as a cadence: the box is not the Hub).
+    fn post_ingest(&self, url: &str, batch: &IngestBatch) -> Result<String, PushError> {
+        let body = serde_json::to_string(batch)?;
+        let mut request = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/json");
+        if let Some(token) = &self.token {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        // Non-2xx answers as Err (ureq's default): the outage path.
+        let mut response = match request.send(body.as_str()) {
+            Ok(response) => response,
+            Err(e) => {
+                return Err(PushError::Request {
+                    url: url.to_owned(),
+                    source: e.into(),
+                });
+            }
+        };
+        response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| PushError::Request {
+                url: url.to_owned(),
+                source: e.into(),
+            })
+    }
+
+    /// The Hub is unreachable: outage cadence (the default interval —
+    /// a dead Hub cannot declare presence) and outage bookkeeping, then
+    /// — past `failover_after_s` with a box configured — the full
+    /// backlog rides the Storage box. The Hub's error is the returned
+    /// verdict either way; a successful failover push advances the
+    /// watermarks (the box is the durable sink) and reads as success —
+    /// the Hub gap-pulls the window on revival (#100).
+    fn on_outage(
+        &self,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        node: &str,
+        backlog: Vec<IngestTick>,
+        sent_max: HashMap<&str, f64>,
+    ) -> Result<(), PushError> {
+        *Self::lock(&self.interval_s) = self.default_interval_s;
+        {
+            let mut outage = Self::lock(&self.outage_since_ms);
+            if outage.is_none() {
+                *outage = Some((self.now)());
+            }
+        }
+        if self.failover_due()
+            && let Some(url) = &self.failover.url
+        {
+            let full = IngestBatch {
+                node: node.to_owned(),
+                ticks: backlog,
+            };
+            match self.post_ingest(url, &full) {
+                Ok(_) => {
+                    self.advance_watermarks(sent_max);
+                    return Ok(());
+                }
+                Err(e) => tracing::warn!(error = %e, "failover push to the storage box failed"),
+            }
+        }
+        Err(PushError::Request {
+            url: self.url.clone(),
+            source: source.into(),
+        })
+    }
+
+    /// Failover due: the outage has lasted `failover_after_s` since its
+    /// first failed flush.
+    fn failover_due(&self) -> bool {
+        let Some(started) = *Self::lock(&self.outage_since_ms) else {
+            return false;
+        };
+        let threshold_ms = (self.failover.after_s * 1000.0).round() as u64;
+        (self.now)().saturating_sub(started) >= threshold_ms
+    }
+
+    /// Success: watermarks advance to the newest tick pushed per
+    /// Engine — a prior failure's backlog rode this batch.
+    fn advance_watermarks(&self, sent_max: HashMap<&str, f64>) {
         let mut watermarks = Self::lock(&self.watermarks);
         for (engine, ts) in sent_max {
             if let Some(slot) = watermarks.get_mut(engine) {
                 *slot = ts;
             }
         }
-        Ok(())
     }
 
     /// Start the push loop: one thread that flushes, then sleeps the
@@ -550,19 +708,6 @@ impl Pusher {
         });
     }
 
-    /// Record a failed flush: outage cadence (the default interval — a
-    /// dead Hub cannot declare presence) and the error for the caller.
-    fn fail(
-        &self,
-        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
-    ) -> Result<(), PushError> {
-        *Self::lock(&self.interval_s) = self.default_interval_s;
-        Err(PushError::Request {
-            url: self.url.clone(),
-            source: source.into(),
-        })
-    }
-
     /// Lock a pusher mutex, recovering from a poisoned lock: the guarded
     /// state is plain data (cadence, watermarks) no panic path leaves
     /// inconsistent — a poisoned lock must not take the push loop down.
@@ -573,11 +718,140 @@ impl Pusher {
     }
 }
 
+/// Bound the replay backlog: keep each Engine's newest `buffer_ticks`
+/// ticks. The backlog arrives oldest-first per Engine in contiguous
+/// runs (one `ticks_after` read per Engine), so each run's tail rides.
+fn bound_replay(backlog: &[IngestTick], buffer_ticks: usize) -> Vec<IngestTick> {
+    let mut out = Vec::with_capacity(backlog.len());
+    let mut start = 0;
+    while start < backlog.len() {
+        let engine = &backlog[start].engine;
+        let mut end = start + 1;
+        while end < backlog.len() && &backlog[end].engine == engine {
+            end += 1;
+        }
+        let keep = (end - start).saturating_sub(buffer_ticks);
+        out.extend_from_slice(&backlog[start + keep..end]);
+        start = end;
+    }
+    out
+}
+
 /// Unix time in ms; a clock before the epoch reads as "never fetched".
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Why a gap-pull failed. Messages carry the export URL — never the
+/// bearer token.
+#[derive(Debug, thiserror::Error)]
+pub enum GapPullError {
+    /// The box's export route could not be reached, or answered with a
+    /// status the puller could not use.
+    #[error("box export from {url}: {source}")]
+    Request {
+        /// Export URL attempted.
+        url: String,
+        /// Underlying failure.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// The export payload could not be deserialized.
+    #[error("box export payload: {0}")]
+    Payload(#[from] serde_json::Error),
+    /// The merge into the local store failed.
+    #[error("{0}")]
+    Store(#[from] crate::store::StoreError),
+}
+
+/// The box's export payload (#100): the outage window as ingest
+/// batches — the shape ingest accepts, so the merge path (and its
+/// idempotence by `(node, engine, ts)`) is shared.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExportPayload {
+    /// The exported batches, one per (Node, Engine).
+    pub batches: Vec<IngestBatch>,
+}
+
+/// Hub-side gap-pull (#100, ADR-0005): after a Hub revival or
+/// replacement, pull the outage window from the Storage box's export
+/// route and merge it — the box's foreign-Node rows upsert on
+/// `(node, engine, ts)`, so replaying a window is idempotent. The pull
+/// presents `token` as `Authorization: Bearer`; the box validates it
+/// against the registry synced at snapshot time (#93).
+pub fn gap_pull(
+    store: &Store,
+    url: &str,
+    token: &str,
+    http_timeout_s: f64,
+) -> Result<usize, GapPullError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(http_timeout_s)))
+        .build()
+        .into();
+    let url = format!("{}/api/export", url.trim_end_matches('/'));
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|source| GapPullError::Request {
+            url: url.clone(),
+            source: source.into(),
+        })?;
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|source| GapPullError::Request {
+            url: url.clone(),
+            source: source.into(),
+        })?;
+    let payload: ExportPayload = serde_json::from_str(&text)?;
+    let mut merged = 0;
+    for batch in &payload.batches {
+        let mut grouped: BTreeMap<&str, Vec<Tick>> = BTreeMap::new();
+        for ingest in &batch.ticks {
+            grouped
+                .entry(ingest.engine.as_str())
+                .or_default()
+                .push(ingest.tick.clone());
+        }
+        for (engine, ticks) in &grouped {
+            store.ingest_ticks(&batch.node, engine, ticks)?;
+            merged += ticks.len();
+        }
+    }
+    Ok(merged)
+}
+
+/// Startup gap-pull (#100): one shot in a thread — a box unreachable at
+/// boot must not delay the dashboard; the gap waits for the next start
+/// (docs/future-work.md). The pull presents the registry's first
+/// token: the box validates it against the registry synced at snapshot
+/// time. A registry with no token cannot authenticate — warn, skip.
+pub fn spawn_gap_pull(store: Arc<Store>, url: &str, registry: &TokenRegistry, http_timeout_s: f64) {
+    let token = match registry.records() {
+        Ok(records) => records.first().map(|r| r.token.expose().to_owned()),
+        Err(e) => {
+            tracing::warn!(error = %e, "gap-pull: pairing registry unreadable");
+            return;
+        }
+    };
+    let Some(token) = token else {
+        tracing::warn!("gap-pull: no pairing token minted; the box cannot validate the pull");
+        return;
+    };
+    let url = url.to_owned();
+    std::thread::spawn(
+        move || match gap_pull(&store, &url, &token, http_timeout_s) {
+            Ok(merged) => tracing::info!("gap-pulled {merged} ticks from the storage box"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "gap-pull from the storage box failed; the gap waits for the next start"
+            ),
+        },
+    );
 }
 
 #[cfg(test)]
@@ -675,6 +949,55 @@ mod tests {
         }
     }
 
+    /// Fake Storage box ingest endpoint (#100 tests): records every
+    /// batch body plus its `Authorization` header; answers 200 with a
+    /// directive that must never be adopted (the box is not the Hub).
+    struct FakeBox {
+        port: u16,
+        received: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    }
+
+    impl FakeBox {
+        fn start() -> Self {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+            let port = server.server_addr().to_ip().expect("addr").port();
+            let sink = Arc::clone(&received);
+            std::thread::spawn(move || {
+                for mut request in server.incoming_requests() {
+                    let mut body = Vec::new();
+                    let _ = request.as_reader().read_to_end(&mut body);
+                    let auth = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("authorization"))
+                        .map(|h| h.value.as_str().to_owned());
+                    sink.lock()
+                        .expect("lock")
+                        .push((String::from_utf8_lossy(&body).into_owned(), auth));
+                    let _ = request.respond(tiny_http::Response::from_string(
+                        json!({ "flush_interval_s": 999.0 }).to_string(),
+                    ));
+                }
+            });
+            Self { port, received }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn records(&self) -> Vec<(String, Option<String>)> {
+            self.received.lock().expect("lock").clone()
+        }
+    }
+
+    /// Attach a controllable clock to a pusher — the failover tests
+    /// drive the outage bookkeeping deterministically.
+    fn attach_clock(pusher: &mut Pusher, clock: Arc<AtomicU64>) {
+        pusher.now = Box::new(move || clock.load(Ordering::Relaxed));
+    }
+
     fn test_store(node: &str) -> (tempfile::TempDir, Arc<Store>) {
         let dir = tempfile::tempdir().expect("tmp");
         let store =
@@ -697,7 +1020,14 @@ mod tests {
             )
             .expect("record");
         let hub = FakeHub::start(0.05);
-        let pusher = Pusher::new(Arc::clone(&store), &hub.url(), None, 30.0, 3.0);
+        let pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            None,
+            30.0,
+            3.0,
+            Failover::default(),
+        );
         store
             .record_tick(
                 "basalt",
@@ -750,7 +1080,14 @@ mod tests {
             )
             .expect("record");
         let hub = FakeHub::start(0.05);
-        let pusher = Pusher::new(Arc::clone(&store), &hub.url(), None, 7.0, 3.0);
+        let pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            None,
+            7.0,
+            3.0,
+            Failover::default(),
+        );
         store
             .record_tick(
                 "basalt",
@@ -796,7 +1133,14 @@ mod tests {
     fn the_push_loop_flushes_at_the_adopted_cadence() {
         let (dir, store) = test_store("test-node");
         let hub = FakeHub::start(0.02);
-        let pusher = Arc::new(Pusher::new(Arc::clone(&store), &hub.url(), None, 5.0, 3.0));
+        let pusher = Arc::new(Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            None,
+            5.0,
+            3.0,
+            Failover::default(),
+        ));
         // One tick before the loop starts: the first flush is non-empty,
         // so the directive is adopted instead of sleeping the default.
         store
@@ -833,6 +1177,280 @@ mod tests {
         assert!(
             count >= 5,
             "expected the adopted directive cadence, saw {count} flushes"
+        );
+        drop(dir);
+    }
+
+    // ---- #100 failover: bounded blips, threshold push ----
+
+    #[test]
+    fn a_blip_buffers_and_replays_without_touching_the_box() {
+        let (dir, store) = test_store("test-node");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        let hub = FakeHub::start(0.05);
+        let fake_box = FakeBox::start();
+        let clock = Arc::new(AtomicU64::new(1_000_000));
+        let mut pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            Some("tok".into()),
+            7.0,
+            3.0,
+            Failover {
+                url: Some(fake_box.url()),
+                after_s: 60.0,
+                buffer_ticks: 1000,
+            },
+        );
+        attach_clock(&mut pusher, Arc::clone(&clock));
+        // A successful flush pushes the pre-outage tick.
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 200.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        pusher.flush_once().expect("flush");
+        // Outage at t+10 s: a blip — below the 60 s threshold.
+        hub.set_alive(false);
+        clock.store(1_010_000, Ordering::Relaxed);
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 300.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        assert!(pusher.flush_once().is_err());
+        assert!(
+            fake_box.records().is_empty(),
+            "a blip must not touch the box"
+        );
+        // Still a blip at t+30 s: the backlog keeps buffering.
+        clock.store(1_030_000, Ordering::Relaxed);
+        assert!(pusher.flush_once().is_err());
+        assert!(fake_box.records().is_empty());
+        // Revival at t+45 s: the backlog replays to the Hub.
+        hub.set_alive(true);
+        clock.store(1_045_000, Ordering::Relaxed);
+        pusher.flush_once().expect("replay flush");
+        let bodies = hub.bodies();
+        let batch: IngestBatch =
+            serde_json::from_str(bodies.last().expect("replay body")).expect("batch");
+        assert_eq!(
+            batch.ticks.iter().map(|t| t.tick.ts).collect::<Vec<_>>(),
+            [300.0]
+        );
+        // The box never saw the blip's backlog.
+        assert!(fake_box.records().is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn past_the_threshold_the_node_failover_pushes_to_the_box() {
+        let (dir, store) = test_store("test-node");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        let hub = FakeHub::start(0.05);
+        let fake_box = FakeBox::start();
+        let clock = Arc::new(AtomicU64::new(1_000_000));
+        let mut pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            Some("tok".into()),
+            7.0,
+            3.0,
+            Failover {
+                url: Some(fake_box.url()),
+                after_s: 60.0,
+                buffer_ticks: 1000,
+            },
+        );
+        attach_clock(&mut pusher, Arc::clone(&clock));
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 200.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        // Outage starts at t=0: the first failure is still a blip.
+        hub.set_alive(false);
+        assert!(pusher.flush_once().is_err());
+        assert!(fake_box.records().is_empty());
+        // t+61 s: past the 60 s threshold — the full backlog rides the
+        // box with the Node's pairing token.
+        clock.store(1_061_000, Ordering::Relaxed);
+        assert!(
+            pusher.flush_once().is_ok(),
+            "the failover push carries the flush"
+        );
+        let records = fake_box.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1.as_deref(), Some("Bearer tok"));
+        let batch: IngestBatch = serde_json::from_str(&records[0].0).expect("failover batch");
+        assert_eq!(batch.node, "test-node");
+        assert_eq!(
+            batch.ticks.iter().map(|t| t.tick.ts).collect::<Vec<_>>(),
+            [200.0]
+        );
+        // The box's directive is never adopted: the cadence stays the
+        // outage default.
+        assert_eq!(pusher.interval_s(), 7.0);
+        // The watermarks advanced: the next flush is empty, no re-push.
+        assert!(pusher.flush_once().is_ok());
+        assert_eq!(fake_box.records().len(), 1);
+        // Revival: the Node is back to Hub-push steady state.
+        hub.set_alive(true);
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 300.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        pusher.flush_once().expect("hub flush");
+        let bodies = hub.bodies();
+        let batch: IngestBatch = serde_json::from_str(bodies.last().expect("body")).expect("batch");
+        assert_eq!(
+            batch.ticks.iter().map(|t| t.tick.ts).collect::<Vec<_>>(),
+            [300.0]
+        );
+        // The box saw only the failover window's batch.
+        assert_eq!(fake_box.records().len(), 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_replay_buffer_bounds_the_backlog_per_engine() {
+        let (dir, store) = test_store("test-node");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        let hub = FakeHub::start(0.05);
+        let pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            None,
+            7.0,
+            3.0,
+            Failover {
+                url: None,
+                after_s: 60.0,
+                buffer_ticks: 2,
+            },
+        );
+        // The outage absorbs five ticks; the bound keeps the newest two.
+        hub.set_alive(false);
+        for ts in [200.0, 201.0, 202.0, 203.0, 204.0] {
+            store
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts,
+                        ..Tick::default()
+                    },
+                )
+                .expect("record");
+        }
+        assert!(pusher.flush_once().is_err());
+        hub.set_alive(true);
+        pusher.flush_once().expect("replay flush");
+        let bodies = hub.bodies();
+        // Both the failed and the replaying flush carried the bound
+        // tail — the dropped ticks never ride.
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            let batch: IngestBatch = serde_json::from_str(body).expect("batch");
+            assert_eq!(
+                batch.ticks.iter().map(|t| t.tick.ts).collect::<Vec<_>>(),
+                [203.0, 204.0]
+            );
+        }
+        // The watermark jumped past the dropped ticks: nothing re-sent.
+        pusher.flush_once().expect("empty flush");
+        assert_eq!(hub.bodies().len(), 2);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_failover_push_carries_the_whole_backlog() {
+        let (dir, store) = test_store("test-node");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        let hub = FakeHub::start(0.05);
+        let fake_box = FakeBox::start();
+        // A zero threshold fails over on the first failure; the bound
+        // stays tight — but the box is the durable sink, so the full
+        // backlog rides the failover push, not just the bound tail.
+        let pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            Some("tok".into()),
+            7.0,
+            3.0,
+            Failover {
+                url: Some(fake_box.url()),
+                after_s: 0.0,
+                buffer_ticks: 2,
+            },
+        );
+        hub.set_alive(false);
+        for ts in [200.0, 201.0, 202.0, 203.0, 204.0] {
+            store
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts,
+                        ..Tick::default()
+                    },
+                )
+                .expect("record");
+        }
+        assert!(pusher.flush_once().is_ok());
+        let records = fake_box.records();
+        assert_eq!(records.len(), 1);
+        let batch: IngestBatch = serde_json::from_str(&records[0].0).expect("batch");
+        assert_eq!(
+            batch.ticks.iter().map(|t| t.tick.ts).collect::<Vec<_>>(),
+            [200.0, 201.0, 202.0, 203.0, 204.0]
         );
         drop(dir);
     }
@@ -909,5 +1527,72 @@ mod tests {
             reopened.authenticate(&token, "laptop").expect("auth"),
             AuthDecision::Mismatch
         );
+    }
+
+    #[test]
+    fn registry_membership_gates_the_export_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = TokenRegistry::open(dir.path().join("pairing.json"));
+        let token = registry.mint().expect("mint").expose().to_owned();
+        // Membership, not a pin decision (#100): an unpinned minted
+        // token still gates the export route; an unknown one does not.
+        assert!(registry.contains(&token).expect("contains"));
+        assert!(!registry.contains("nope").expect("contains"));
+    }
+
+    #[test]
+    fn gap_pull_merges_the_boxes_export_idempotently() {
+        let (_dir, store) = test_store("test-node");
+        // Fake box export endpoint: serves one batch (two ticks, one
+        // Engine) to any bearer — the shape the real route serves.
+        let received = Arc::new(AtomicU64::new(0));
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+        let port = server.server_addr().to_ip().expect("addr").port();
+        let body = serde_json::to_string(&ExportPayload {
+            batches: vec![IngestBatch {
+                node: "gpu-box".to_owned(),
+                ticks: vec![
+                    IngestTick {
+                        engine: "basalt".to_owned(),
+                        tick: Tick {
+                            ts: 100.0,
+                            gpu_util: Some(0.5),
+                            ..Tick::default()
+                        },
+                    },
+                    IngestTick {
+                        engine: "basalt".to_owned(),
+                        tick: Tick {
+                            ts: 101.0,
+                            gpu_util: Some(0.6),
+                            ..Tick::default()
+                        },
+                    },
+                ],
+            }],
+        })
+        .expect("payload");
+        std::thread::spawn({
+            let received = Arc::clone(&received);
+            move || {
+                for mut request in server.incoming_requests() {
+                    received.fetch_add(1, Ordering::Relaxed);
+                    let _ = request.respond(tiny_http::Response::from_string(body.clone()));
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}");
+        // First pull merges the window.
+        assert_eq!(gap_pull(&store, &url, "tok", 3.0).expect("pull"), 2);
+        // Replay of the same window: rows replace in place, never
+        // duplicate — the composite PK's idempotent merge (#100).
+        assert_eq!(gap_pull(&store, &url, "tok", 3.0).expect("re-pull"), 2);
+        assert_eq!(received.load(Ordering::Relaxed), 2);
+        let exported = store.export_ticks().expect("export");
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0].0, "gpu-box");
+        assert_eq!(exported[0].2.ts, 100.0);
+        assert_eq!(exported[0].2.gpu_util, Some(0.5));
+        assert_eq!(exported[1].2.ts, 101.0);
     }
 }

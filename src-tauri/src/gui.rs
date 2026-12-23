@@ -63,11 +63,22 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
 
     // Hub ingest context (#83, #91): presence signals + the default
     // flush interval, the pairing registry, shared by the server and
-    // the window focus signal.
-    let hub_ctx = Arc::new(hub::HubContext::new(
-        cfg.flush_interval_s,
-        hub::TokenRegistry::open_default(),
-    ));
+    // the window focus signal. A receiving-enabled box validates
+    // failover pushes against the registry synced into its receive
+    // directory (#100) — prepared here, ahead of the registry that
+    // reads it.
+    let registry = match (cfg.storage_box.receive, cfg.storage_box.dir.as_deref()) {
+        (true, Some(dir)) => {
+            let dir = storage_box::prepare_receive(dir)?;
+            tracing::info!(
+                "home-lab-monitor: storage box receiving into {}",
+                dir.display()
+            );
+            hub::TokenRegistry::open_receive(&dir)
+        }
+        _ => hub::TokenRegistry::open_default(),
+    };
+    let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s, registry));
     // Alert delivery (#95): one layer per process; the maintenance flag
     // is the tray toggle's truth (no config key — ADR-0003's autostart
     // precedent), and the tray sink binds once the shell exists.
@@ -299,23 +310,16 @@ fn start_backend(
             cfg.hub_token.clone(),
             cfg.flush_interval_s,
             cfg.http_timeout_s,
+            hub::Failover {
+                url: cfg.storage_box.url.clone(),
+                after_s: cfg.failover_after_s,
+                buffer_ticks: cfg.failover_buffer_ticks,
+            },
         ))
         .run();
         tracing::info!("home-lab-monitor: pushing ticks to {url}");
     }
-    // Storage box (#93): receiving-enabled mode — the box prepares its
-    // receive directory; the Hub's snapshots land there as SFTP file
-    // placement (no remote command, no Dispatcher). Resolve refuses
-    // `receive` without `dir`, so the guard always fires when on.
-    if cfg.storage_box.receive
-        && let Some(dir) = cfg.storage_box.dir.as_deref()
-    {
-        let dir = storage_box::prepare_receive(dir)?;
-        tracing::info!(
-            "home-lab-monitor: storage box receiving into {}",
-            dir.display()
-        );
-    }
+
     // Storage box (#93): hub-side snapshot push — inert unless a box
     // is designated. VACUUM INTO + SFTP, keep last N, no remote command.
     if let Some(node) = &cfg.storage_box.node {
@@ -327,6 +331,21 @@ fn start_backend(
             Err(e) => tracing::warn!(error = %e, "storage box snapshot push disabled"),
         }
     }
+
+    // Gap-pull (#100): hub-side — after a revival or replacement, pull
+    // the outage window from the box's export route. Gated on the push
+    // designation: a plain Node only points at the box to failover-push.
+    if cfg.storage_box.node.is_some()
+        && let Some(url) = &cfg.storage_box.url
+    {
+        hub::spawn_gap_pull(
+            Arc::clone(&store),
+            url,
+            hub_ctx.registry(),
+            cfg.http_timeout_s,
+        );
+    }
+
     let engines = cfg
         .engines
         .iter()
