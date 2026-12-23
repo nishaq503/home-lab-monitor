@@ -219,12 +219,22 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
         // contract is unit-tested in hub.rs/server.rs.
         extra.insert("pairing");
         for doc in [&mut *a, &mut *b] {
-            if let Some(tick) = doc.get_mut("tick") {
-                strip_obj_key(tick, "node");
+            if let Some(map) = doc.get_mut("tick").and_then(Value::as_object_mut) {
+                map.remove("node");
+                // The nine additive quantile columns (#94) post-date
+                // the frozen baseline; the db rows strip them the
+                // same way.
+                for (col, _) in QUANTILE_COLUMNS.iter() {
+                    map.remove(*col);
+                }
             }
             if let Some(map) = doc.get_mut("ticks").and_then(Value::as_object_mut) {
                 for value in map.values_mut() {
                     strip_obj_key(value, "ts");
+                    // Same additive columns as the `tick` object above.
+                    for (col, _) in QUANTILE_COLUMNS.iter() {
+                        strip_obj_key(value, col);
+                    }
                 }
             }
         }

@@ -543,10 +543,12 @@
   audited seam or write explicit rows.
 - **Timing-dependent tests flake under parallel load** —
   `shell::tests::probe_reports_owner_when_port_is_free` (ephemeral-port
-  race; noted in the #57 contract) and the verb_adapters process-timing
+  race; noted in the #57 contract), the verb_adapters process-timing
   tests (`vllm_swap_restarts_visibly_and_wake_retries`,
   `llama_router_mode_is_required_and_dynamic` — wake-retry counts and
-  fake-engine process timing drift when the machine is loaded). All
+  fake-engine process timing drift when the machine is loaded), and
+  `download::tests::native_integrity_failures_refuse_honestly` (fake
+  native-tool timing under load; surfaced during #94's gate runs). All
   pass in isolation; the verb_adapters pair surfaced during #82's gate
   runs and is untouched by #82. Trigger: any of them flakes in CI →
   serialize them or derive the verdicts from recorded call sequences
@@ -723,3 +725,23 @@
   a user stashes their own `snapshot-*.db` in the receive dir →
   namespace user files (e.g. exempt a `manual/` subdir) or refuse
   rotation when non-push files are present.
+- **Quantile wave 2 + the +Inf-tail clamp (#94)** — the nine quantile
+  columns populate from the #50/#51-exact latency histograms
+  (Prometheus interpolation, cumulative-since-start, #75's reset
+  guard); a quantile landing in the `+Inf` bucket clamps to the widest
+  finite boundary because SQLite REAL cannot carry infinity (Prometheus
+  returns +Inf there) — marked as a `shortcut:` in `histogram_quantile`.
+  Phase families (queue/prefill/decode/inference/render) and true
+  windowed quantiles are deferred. Trigger 1: a p90/p99 estimate
+  actually clamps to the widest finite boundary on a live engine →
+  revisit (store the clamp as NULL or add a tail flag column). Trigger
+  2: histogram wave 2 lands (phase families populated) → drop the
+  deferral note in `build_vllm_tick`/`build_sglang_tick` docs.
+- **Churn-guard required lists drift with engine versions (#94)** — the
+  required/optional marks (`collector.rs` consts +
+  `docs/research/engine-metric-surfaces.md` §churn-guard family marks)
+  pin the #49/#50/#51 explorations' family sets; an engine upgrade that
+  renames or drops a required family makes the guard warn three ticks
+  after every tick. Trigger: a churn warn fires after an engine upgrade
+  with the family genuinely renamed/removed → update the required list
+  and the marks doc together.

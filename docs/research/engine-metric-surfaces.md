@@ -564,6 +564,46 @@ stable namespace) < vLLM (documented deprecation policy, past renames) < SGLang
 (fast cadence, Rust rewrite, gated families). Ollama `/metrics` is separately
 high-risk: unmerged.
 
+### Churn-guard family marks (#94)
+
+The churn guard (`collector.rs`'s `ChurnGuard`) warns once per absence
+episode: a REQUIRED family absent `CHURN_ABSENT_TICKS` (3) consecutive
+ticks logs one rate-limited `warn`; further absent ticks stay silent and
+a reappearance re-arms. No new alert tier — #33's rule engine stays 11
+signals. Marks are grounded in the live explorations above (#49/#86
+llama.cpp, #50 vLLM, #51 SGLang); optional families are silent by
+design. An engine with no `/metrics` scrape (metrics off/degraded) is
+silent too — its `metrics_disabled` hint carries that state.
+
+- **vLLM — required (9)**: the three #50-exact latency histograms
+  (TTFT/TPOT/e2e — also the nine quantile columns' inputs),
+  `num_requests_running`, `num_requests_waiting`, `prompt_tokens_total`,
+  `generation_tokens_total`, `prompt_tokens_cached_total`,
+  `engine_sleep_state`. Optional: everything else #50 catalogs (phase
+  histograms, `*_by_source`/`*_by_reason` breakdowns, KV-cache gauges) —
+  consumption may add columns, but absence is not churn.
+- **SGLang — required (11)**: the three #51-exact latency histograms,
+  `num_running_reqs`, `num_queue_reqs`, `prompt_tokens_total`,
+  `generation_tokens_total`, `num_requests_total`, `kv_used_tokens`,
+  `max_total_num_tokens`, `gen_throughput`. Optional: the lazy trio
+  (`cached_tokens_total`, `num_aborted_requests_total`,
+  `get_loads_duration_seconds` — absent until first request/load, #51)
+  and the per-stage queue gauges.
+- **llama.cpp — required (10)**: the #49/#86 build's steady families —
+  `prompt_tokens_total`, `prompt_tokens_cached_total`,
+  `prompt_tokens_seconds`, `predicted_tokens_seconds`, `n_tokens_max`,
+  `requests_processing`, `requests_deferred`, `tokens_predicted_total`,
+  `spec_decode_num_draft_tokens_total`,
+  `spec_decode_num_accepted_tokens_total`. Optional: the five growing
+  families of the pinned 15-family registry (`prompt_seconds_total`,
+  `tokens_predicted_seconds_total`, `n_decode_total`,
+  `spec_decode_num_drafts_total`, `n_busy_slots_per_decode`) and
+  `kv_preemptions_total` (newer builds only, #86).
+- **Basalt / Ollama — no guard**: Basalt is owned and parity-pinned (a
+  missing column fails the parity gate, not a runtime warn); Ollama
+  ships no `/metrics` at all (the PR is unmerged, §2) — its liveness
+  entry and the `metrics_disabled` hint carry the state.
+
 ---
 
 ## 7. Collector-fit assessment (Engine trait + BasaltCollector pattern)

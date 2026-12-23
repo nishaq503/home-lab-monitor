@@ -188,6 +188,9 @@ struct PollerState {
     last_ok_at: Option<f64>,
     last_error: Option<String>,
     status: Option<Value>,
+    /// Last detected engine-version change (#94): sticky [from, to]
+    /// until the next one — rides the snapshot's liveness entry.
+    version_change: Option<(String, String)>,
 }
 
 /// One Engine's poll loop: its collector, the store to persist through,
@@ -209,6 +212,10 @@ impl EnginePoller {
     /// degrades this Engine's liveness signal instead of killing the
     /// loop — and never another Engine's).
     fn poll_once(&self) {
+        // Churn guard (spec #57, #94): the recorded version is the
+        // comparison base — a change warns here once and rides the
+        // snapshot's additive `version_change` field.
+        let mut version_change: Option<(String, String)> = None;
         let result = self
             .collector
             .harvest()
@@ -221,6 +228,15 @@ impl EnginePoller {
                     .upsert_turns(&h.turns)
                     .map_err(|e| e.to_string())?;
                 for (key, value) in &h.meta {
+                    if let Ok(Some(previous)) = self.store.meta_value(key) {
+                        if previous != *value {
+                            tracing::warn!(
+                                engine = self.collector.name(),
+                                "engine version changed: {previous} → {value}"
+                            );
+                            version_change = Some((previous, value.clone()));
+                        }
+                    }
                     self.store.set_meta(key, value).map_err(|e| e.to_string())?;
                 }
                 Ok(h)
@@ -242,6 +258,9 @@ impl EnginePoller {
                 g.last_ok_at = Some(now_secs());
                 g.last_error = None;
                 g.status = Some(h.status);
+                if let Some(change) = version_change {
+                    g.version_change = Some(change);
+                }
             }
             Err(error) => {
                 g.up = false;
@@ -304,6 +323,13 @@ impl EnginePoller {
             "last_ok_at": g.last_ok_at,
             "age_s": age_s,
             "error": g.last_error,
+            // Additive (spec #57 churn guard, #94): the last detected
+            // engine-version change [from, to], sticky until the next
+            // one — fleet-visible through the snapshot.
+            "version_change": g
+                .version_change
+                .as_ref()
+                .map(|(from, to)| json!([from, to])),
         })
     }
 
@@ -514,11 +540,14 @@ impl EngineCollector for BasaltCollector {
                     .collect()
             });
 
+        // Version meta (spec #57 churn guard, #94): /v1/status's
+        // `engine` field carries the version (ADR-0002 convention).
+        let meta = version_meta(self.name(), str_field(Some(&status), "engine"));
         Ok(Harvest {
             tick,
             turns,
             status,
-            meta: Vec::new(),
+            meta,
         })
     }
 }
@@ -947,6 +976,9 @@ pub struct LlamaCollector {
     /// transition (a 1 Hz warn would be log spam — the additive
     /// snapshot field carries the steady state).
     metrics_off: Mutex<Option<bool>>,
+    /// Family churn guard (#94): required-family absence counting.
+    /// llama.cpp exposes no histograms (#49), so no reset guard.
+    churn: Mutex<ChurnGuard>,
 }
 
 /// The llama-server flag that enables the metrics endpoint — the hint
@@ -985,6 +1017,7 @@ impl LlamaCollector {
             line_re: Regex::new(PROM_LINE_PATTERN)?,
             label_re: Regex::new(PROM_LABEL_PATTERN)?,
             metrics_off: Mutex::new(None),
+            churn: Mutex::new(ChurnGuard::default()),
         })
     }
 
@@ -1081,6 +1114,10 @@ impl LlamaCollector {
             }
         };
         self.log_metrics_hint(metrics_disabled);
+        // Churn guard (#94): required-family absence over the scraped
+        // exposition; metrics off (no scrape) stays silent — the hint
+        // carries that state.
+        churn_pass(self.name(), &self.churn, &LLAMA_REQUIRED_FAMILIES, &models);
 
         let state = if total_sum(&models, "requests_processing").is_some_and(|v| v > 0.0) {
             "busy"
@@ -1184,6 +1221,9 @@ impl LlamaCollector {
             Some(false)
         };
         self.log_metrics_hint(metrics_disabled);
+        // Churn guard (#94): required-family absence over the scraped
+        // models; nothing loaded/off stays silent — the hint carries it.
+        churn_pass(self.name(), &self.churn, &LLAMA_REQUIRED_FAMILIES, &scraped);
 
         let state = if any_loaded {
             if total_sum(&scraped, "requests_processing").is_some_and(|v| v > 0.0) {
@@ -1320,6 +1360,277 @@ fn version_meta(engine: &str, version: Option<String>) -> Vec<(String, String)> 
         .unwrap_or_default()
 }
 
+/// The nine quantile columns' histogram inputs per Engine (spec #57
+/// Foundation): the #50/#51-exact latency-histogram families in
+/// TTFT/TPOT/e2e order. Phase families + true windowed quantiles are
+/// deferred (histogram wave 2).
+const VLLM_QUANTILE_FAMILIES: [&'static str; 3] = [
+    "vllm:time_to_first_token_seconds",
+    "vllm:request_time_per_output_token_seconds",
+    "vllm:e2e_request_latency_seconds",
+];
+const SGLANG_QUANTILE_FAMILIES: [&'static str; 3] = [
+    "time_to_first_token_seconds",
+    "request_time_per_output_token_seconds",
+    "e2e_request_latency_seconds",
+];
+
+/// One cumulative histogram family's buckets + sample total: `_bucket`
+/// rows aggregated by `le` across label sets (the `Metrics::total`
+/// convention — counts add, boundaries are shared), sorted ascending;
+/// the total from `_count`, falling back to the widest bucket. None
+/// when the family is absent.
+fn family_histogram(metrics: &Metrics, family: &str) -> Option<(Vec<(f64, f64)>, f64)> {
+    // Bucket counts per family are small; a linear scan beats the
+    // f64-keyed maps (f64 is neither Ord nor Hash + Eq).
+    let mut buckets: Vec<(f64, f64)> = Vec::new();
+    for (labels, v) in metrics.series.get(&format!("{family}_bucket"))?.iter() {
+        let Some(le) = labels.get("le").and_then(|le| le.parse::<f64>().ok()) else {
+            continue;
+        };
+        match buckets.iter_mut().find(|(boundary, _)| *boundary == le) {
+            Some((_, cum)) => *cum += v,
+            None => buckets.push((le, *v)),
+        }
+    }
+    let total = metrics
+        .series
+        .get(&format!("{family}_count"))
+        .map(|rows| rows.iter().map(|(_, v)| *v).sum())
+        .or_else(|| buckets.iter().map(|(_, cum)| *cum).max_by(f64::total_cmp))?;
+    buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some((buckets, total))
+}
+
+/// Prometheus `histogram_quantile` semantics: linear interpolation
+/// inside the bucket holding the φ quantile of the cumulative counts
+/// (the first bucket's lower bound is 0); estimates round to 3 dp like
+/// the other derived columns.
+///
+/// shortcut: a quantile landing in the `+Inf` bucket clamps to the
+/// widest finite boundary — SQLite REAL cannot carry infinity;
+/// Prometheus itself returns +Inf there.
+fn histogram_quantile(phi: f64, buckets: &[(f64, f64)], total: f64) -> Option<f64> {
+    if total <= 0.0 {
+        return None;
+    }
+    let target = phi * total;
+    let mut prev_le = 0.0;
+    let mut prev_count = 0.0;
+    for &(le, cum) in buckets {
+        if le.is_infinite() {
+            return Some(round3(prev_le));
+        }
+        if cum >= target {
+            let in_bucket = cum - prev_count;
+            let frac = if in_bucket > 0.0 {
+                (target - prev_count) / in_bucket
+            } else {
+                1.0
+            };
+            return Some(round3(prev_le + (le - prev_le) * frac));
+        }
+        prev_le = le;
+        prev_count = cum;
+    }
+    None
+}
+
+/// Cumulative-histogram reset guard (spec #57: the nine quantile
+/// columns are cumulative-since-start; #47/#75's mechanism applies —
+/// a family whose sample total drops below its previous observation
+/// estimates nothing on that pass (the straddling window never counts
+/// from zero) and re-baselines. Absence ends the series: a
+/// reappearance is a first observation again, never a reset.
+#[derive(Default)]
+struct HistogramGuard {
+    prev: HashMap<String, f64>,
+}
+
+impl HistogramGuard {
+    /// The family's cumulative-since-start p50/p90/p99 this pass,
+    /// applying the reset guard.
+    fn quantiles(&mut self, metrics: Option<&Metrics>, family: &str) -> [Option<f64>; 3] {
+        let Some((buckets, total)) = metrics.and_then(|m| family_histogram(m, family)) else {
+            self.prev.remove(family);
+            return [None, None, None];
+        };
+        let reset = self.prev.get(family).is_some_and(|prev| total < *prev);
+        self.prev.insert(family.to_owned(), total);
+        if reset {
+            return [None, None, None];
+        }
+        [
+            histogram_quantile(0.5, &buckets, total),
+            histogram_quantile(0.9, &buckets, total),
+            histogram_quantile(0.99, &buckets, total),
+        ]
+    }
+}
+
+/// The nine cumulative-since-start quantile estimates (spec #57
+/// Foundation): TTFT/TPOT/e2e × p50/p90/p99, one latency-histogram
+/// family each; per family NULL when absent, sample-less, or the
+/// reset guard flagged a reset this pass.
+#[derive(Clone, Copy, Default)]
+struct Quantiles {
+    ttft_p50: Option<f64>,
+    ttft_p90: Option<f64>,
+    ttft_p99: Option<f64>,
+    tpot_p50: Option<f64>,
+    tpot_p90: Option<f64>,
+    tpot_p99: Option<f64>,
+    e2e_p50: Option<f64>,
+    e2e_p90: Option<f64>,
+    e2e_p99: Option<f64>,
+}
+
+impl Quantiles {
+    /// One pass's estimates for an Engine's quantile families, under
+    /// the reset guard.
+    fn harvest(
+        metrics: Option<&Metrics>,
+        guard: &mut HistogramGuard,
+        families: [&'static str; 3],
+    ) -> Self {
+        let [ttft_p50, ttft_p90, ttft_p99] = guard.quantiles(metrics, families[0]);
+        let [tpot_p50, tpot_p90, tpot_p99] = guard.quantiles(metrics, families[1]);
+        let [e2e_p50, e2e_p90, e2e_p99] = guard.quantiles(metrics, families[2]);
+        Self {
+            ttft_p50,
+            ttft_p90,
+            ttft_p99,
+            tpot_p50,
+            tpot_p90,
+            tpot_p99,
+            e2e_p50,
+            e2e_p90,
+            e2e_p99,
+        }
+    }
+}
+
+/// Churn guard (spec #57 Foundation): a REQUIRED family absent N
+/// consecutive ticks → one rate-limited warn per absence episode —
+/// the crossing tick warns, further absent ticks stay silent, and a
+/// reappearance re-arms. No new alert tier: #33's rule engine stays
+/// 11 signals. Required/optional marks per
+/// `docs/research/engine-metric-surfaces.md` §churn-guard family
+/// marks; optional families (SGLang's lazy trio, build-conditional
+/// families) are silent by design.
+const CHURN_ABSENT_TICKS: usize = 3;
+
+/// Required families per Engine (#94): the consumed families the live
+/// explorations verified unconditionally present (#50's idle vLLM
+/// exposition, #51's non-lazy SGLang families, #49/#86's 15-family
+/// llama.cpp build).
+const VLLM_REQUIRED_FAMILIES: [&'static str; 9] = [
+    "vllm:time_to_first_token_seconds",
+    "vllm:request_time_per_output_token_seconds",
+    "vllm:e2e_request_latency_seconds",
+    "vllm:num_requests_running",
+    "vllm:num_requests_waiting",
+    "vllm:prompt_tokens_total",
+    "vllm:generation_tokens_total",
+    "vllm:prompt_tokens_cached_total",
+    "vllm:engine_sleep_state",
+];
+const SGLANG_REQUIRED_FAMILIES: [&'static str; 11] = [
+    "time_to_first_token_seconds",
+    "request_time_per_output_token_seconds",
+    "e2e_request_latency_seconds",
+    "num_running_reqs",
+    "num_queue_reqs",
+    "prompt_tokens_total",
+    "generation_tokens_total",
+    "num_requests_total",
+    "kv_used_tokens",
+    "max_total_num_tokens",
+    "gen_throughput",
+];
+const LLAMA_REQUIRED_FAMILIES: [&'static str; 10] = [
+    "prompt_tokens_total",
+    "prompt_tokens_cached_total",
+    "prompt_tokens_seconds",
+    "predicted_tokens_seconds",
+    "n_tokens_max",
+    "requests_processing",
+    "requests_deferred",
+    "tokens_predicted_total",
+    "spec_decode_num_draft_tokens_total",
+    "spec_decode_num_accepted_tokens_total",
+];
+
+#[derive(Default)]
+struct ChurnGuard {
+    absent: HashMap<&'static str, usize>,
+}
+
+impl ChurnGuard {
+    /// Record one tick's family presence against `required`; returns
+    /// the families that just crossed the N-consecutive absence
+    /// threshold (the count keeps climbing while absent, so each
+    /// episode warns exactly once).
+    fn evaluate(
+        &mut self,
+        required: &[&'static str],
+        present: impl Fn(&str) -> bool,
+    ) -> Vec<&'static str> {
+        let mut crossed = Vec::new();
+        for &family in required {
+            if present(family) {
+                self.absent.remove(family);
+                continue;
+            }
+            let count = {
+                let entry = self.absent.entry(family).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if count == CHURN_ABSENT_TICKS {
+                crossed.push(family);
+            }
+        }
+        crossed
+    }
+}
+
+/// A family's presence in an exposition: counters/gauges under the
+/// bare name, histogram families under their `_bucket`/`_sum`/`_count`
+/// children (the base name never appears for a histogram).
+fn family_present(metrics: &Metrics, family: &str) -> bool {
+    ["", "_bucket", "_sum", "_count"]
+        .iter()
+        .any(|suffix| metrics.series.contains_key(&format!("{family}{suffix}")))
+}
+
+/// One Engine's churn-guard pass over its scraped expositions: no
+/// exposition (metrics off/degraded) → the degradation hint carries
+/// that state, stay silent.
+fn churn_pass(
+    engine: &str,
+    churn: &Mutex<ChurnGuard>,
+    required: &[&'static str],
+    metrics: &[Metrics],
+) {
+    if metrics.is_empty() {
+        return;
+    }
+    let crossed = churn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .evaluate(required, |family| {
+            metrics.iter().any(|m| family_present(m, family))
+        });
+    for family in crossed {
+        tracing::warn!(
+            engine,
+            family,
+            "required metric family absent {CHURN_ABSENT_TICKS} consecutive ticks — engine exposition churn?"
+        );
+    }
+}
+
 /// vLLM's collector: `/metrics` (the default-on Prometheus exposition)
 /// + `/health` liveness + `/version` (spec #57 poll plan, source #50).
 ///
@@ -1348,6 +1659,9 @@ pub struct VllmCollector {
     /// transition (a 1 Hz warn would be log spam — the additive
     /// snapshot field carries the steady state).
     metrics_off: Mutex<Option<bool>>,
+    /// Cumulative-histogram reset guard + family churn guard (#94).
+    hist: Mutex<HistogramGuard>,
+    churn: Mutex<ChurnGuard>,
 }
 
 /// `/version` payload: the server's version string (#50:
@@ -1378,6 +1692,8 @@ impl VllmCollector {
             line_re: Regex::new(PROM_LINE_PATTERN)?,
             label_re: Regex::new(PROM_LABEL_PATTERN)?,
             metrics_off: Mutex::new(None),
+            hist: Mutex::new(HistogramGuard::default()),
+            churn: Mutex::new(ChurnGuard::default()),
         })
     }
 
@@ -1454,6 +1770,23 @@ impl EngineCollector for VllmCollector {
             Fetch::Status(_) => (None, true),
         };
         self.log_metrics_hint(metrics_disabled);
+        // Quantiles (#94): cumulative-since-start estimates from the
+        // #50-exact latency histograms under the reset guard; phase
+        // families + windowed quantiles are deferred (wave 2).
+        let quantiles = {
+            let mut guard = self
+                .hist
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Quantiles::harvest(metrics.as_ref(), &mut guard, VLLM_QUANTILE_FAMILIES)
+        };
+        // Churn guard (#94): required-family absence, silent while
+        // metrics are degraded — the hint carries that state.
+        let scraped: &[Metrics] = match metrics.as_ref() {
+            Some(m) => std::slice::from_ref(m),
+            None => &[],
+        };
+        churn_pass(self.name(), &self.churn, &VLLM_REQUIRED_FAMILIES, scraped);
 
         // Sleep: one-hot gauge (awake | weights_offloaded |
         // discard_all), registered even without the sleep flag (#50).
@@ -1474,7 +1807,7 @@ impl EngineCollector for VllmCollector {
             // idle, the Ollama convention.
             "idle"
         };
-        let tick = build_vllm_tick(metrics.as_ref(), model_state);
+        let tick = build_vllm_tick(metrics.as_ref(), model_state, &quantiles);
 
         // The model name rides the families' model_name label (#50);
         // absent while idle (no samples yet) — null then.
@@ -1512,10 +1845,10 @@ impl EngineCollector for VllmCollector {
 /// live-verified names and `docs/research/engine-metric-surfaces.md`
 /// §4: queue gauges, token totals, cache share (cached ⊆ prompt
 /// total — vllm/v1/metrics/stats.py asserts it), preemptions,
-/// spec-decode drafts. The #50-exact latency histograms (TTFT/ITL/
-/// TPOT/e2e/queue/prefill/decode/inference/render) are the quantile
-/// inputs #94 populates the nine additive columns from — the Tick
-/// carries no quantile fields yet, so they stay NULL here.
+/// spec-decode drafts. The #50-exact latency histograms feed the nine
+/// additive quantile columns (#94): TTFT/TPOT/e2e populate
+/// cumulative-since-start under the reset guard; the phase families
+/// (queue/prefill/decode/inference/render) stay deferred (wave 2).
 /// Everything vLLM does not expose — hardware, KV token counts (only
 /// the % gauge), request slots, throughput gauges (absent in 0.34.0's
 /// exposition), the outcome counter `request_success_total` (GAP per
@@ -1524,7 +1857,7 @@ impl EngineCollector for VllmCollector {
 /// max_num_queued_tokens) do not map 1:1 onto Basalt's four refused
 /// columns, so they stay NULL rather than guessed. `ts` stamped at
 /// harvest time.
-fn build_vllm_tick(metrics: Option<&Metrics>, model_state: &str) -> Tick {
+fn build_vllm_tick(metrics: Option<&Metrics>, model_state: &str, quantiles: &Quantiles) -> Tick {
     let family = |name: &str| metrics.and_then(|m| m.total(name));
     let cached = family("vllm:prompt_tokens_cached_total");
     let prompt_total = family("vllm:prompt_tokens_total");
@@ -1543,6 +1876,16 @@ fn build_vllm_tick(metrics: Option<&Metrics>, model_state: &str) -> Tick {
         draft_acc_pct: pct(draft_accepted, draft_total),
         prompt_tokens_total: prompt_total,
         generation_tokens_total: family("vllm:generation_tokens_total"),
+        // Quantiles (#94): cumulative-since-start, reset-guarded.
+        ttft_p50: quantiles.ttft_p50,
+        ttft_p90: quantiles.ttft_p90,
+        ttft_p99: quantiles.ttft_p99,
+        tpot_p50: quantiles.tpot_p50,
+        tpot_p90: quantiles.tpot_p90,
+        tpot_p99: quantiles.tpot_p99,
+        e2e_p50: quantiles.e2e_p50,
+        e2e_p90: quantiles.e2e_p90,
+        e2e_p99: quantiles.e2e_p99,
         model_state: Some(model_state.to_owned()),
         ..Tick::default()
     }
@@ -1581,6 +1924,9 @@ pub struct SglangCollector {
     /// transition (a 1 Hz warn would be log spam — the additive
     /// snapshot field carries the steady state).
     metrics_off: Mutex<Option<bool>>,
+    /// Cumulative-histogram reset guard + family churn guard (#94).
+    hist: Mutex<HistogramGuard>,
+    churn: Mutex<ChurnGuard>,
 }
 
 /// The launch flag that enables the metrics endpoint — the hint's
@@ -1613,6 +1959,8 @@ impl SglangCollector {
             line_re: Regex::new(PROM_LINE_PATTERN)?,
             label_re: Regex::new(PROM_LABEL_PATTERN)?,
             metrics_off: Mutex::new(None),
+            hist: Mutex::new(HistogramGuard::default()),
+            churn: Mutex::new(ChurnGuard::default()),
         })
     }
 
@@ -1722,6 +2070,24 @@ impl EngineCollector for SglangCollector {
             Fetch::Status(_) => (None, true),
         };
         self.log_metrics_hint(metrics_disabled);
+        // Quantiles (#94): cumulative-since-start estimates from the
+        // #51-exact latency histograms under the reset guard; phase
+        // families + windowed quantiles are deferred (wave 2).
+        let quantiles = {
+            let mut guard = self
+                .hist
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Quantiles::harvest(metrics.as_ref(), &mut guard, SGLANG_QUANTILE_FAMILIES)
+        };
+        // Churn guard (#94): required-family absence, silent while
+        // metrics are degraded — the hint carries that state; SGLang's
+        // lazy trio is optional by mark.
+        let scraped: &[Metrics] = match metrics.as_ref() {
+            Some(m) => std::slice::from_ref(m),
+            None => &[],
+        };
+        churn_pass(self.name(), &self.churn, &SGLANG_REQUIRED_FAMILIES, scraped);
 
         // State gauges: the metrics exposition first; the always-on
         // /v1/loads ranks are the fallback that keeps them alive when
@@ -1742,7 +2108,7 @@ impl EngineCollector for SglangCollector {
             // idle, the Ollama convention.
             "idle"
         };
-        let tick = build_sglang_tick(metrics.as_ref(), running, waiting, model_state);
+        let tick = build_sglang_tick(metrics.as_ref(), running, waiting, model_state, &quantiles);
 
         let mut status = json!({
             // Frozen monitor keys: what the dashboard reads. `engine`
@@ -1806,9 +2172,9 @@ fn stage_queues(metrics: Option<&Metrics>) -> Option<Value> {
 /// live-verified names and `docs/research/engine-metric-surfaces.md`
 /// §5: queue gauges, token totals, KV used/capacity, generation
 /// throughput, the request counter; cache share via cached ⊆ prompt.
-/// The latency histograms (TTFT/TPOT/e2e/per-stage) are the quantile
-/// inputs #94 populates the nine additive columns from — the Tick
-/// carries no quantile fields yet, so they stay NULL here. Lazily-
+/// The latency histograms feed the nine additive quantile columns
+/// (#94): TTFT/TPOT/e2e populate cumulative-since-start under the
+/// reset guard; per-stage latency stays deferred (wave 2). Lazily-
 /// created families (`cached_tokens_total`, …) absent from an idle
 /// scrape stay NULL — never fabricated. What SGLang does not expose
 /// — GPU memory/temp/power/util, RAM, slots, a prefill-rate gauge,
@@ -1819,6 +2185,7 @@ fn build_sglang_tick(
     running: Option<f64>,
     waiting: Option<f64>,
     model_state: &str,
+    quantiles: &Quantiles,
 ) -> Tick {
     let family = |name: &str| metrics.and_then(|m| m.total(name));
     let cached = family("cached_tokens_total");
@@ -1837,6 +2204,16 @@ fn build_sglang_tick(
         requests_total: family("num_requests_total"),
         prompt_tokens_total: prompt_total,
         generation_tokens_total: family("generation_tokens_total"),
+        // Quantiles (#94): cumulative-since-start, reset-guarded.
+        ttft_p50: quantiles.ttft_p50,
+        ttft_p90: quantiles.ttft_p90,
+        ttft_p99: quantiles.ttft_p99,
+        tpot_p50: quantiles.tpot_p50,
+        tpot_p90: quantiles.tpot_p90,
+        tpot_p99: quantiles.tpot_p99,
+        e2e_p50: quantiles.e2e_p50,
+        e2e_p90: quantiles.e2e_p90,
+        e2e_p99: quantiles.e2e_p99,
         model_state: Some(model_state.to_owned()),
         ..Tick::default()
     }
@@ -3041,6 +3418,22 @@ basalt_quoted \"5\"\n";
         assert_eq!(t.draft_accepted, Some(15.0));
         assert_eq!(t.draft_acc_pct, Some(75.0));
         assert_eq!(t.model_state.as_deref(), Some("busy"));
+        // Quantiles (#94): cumulative-since-start estimates from the
+        // #50-exact histograms — TTFT/TPOT bucket le=0.05 (counts
+        // 4/40) → 0.025/0.045/0.05; e2e bucket le=1.0 (count 3) →
+        // 0.5/0.9/0.99.
+        assert_eq!(
+            (t.ttft_p50, t.ttft_p90, t.ttft_p99),
+            (Some(0.025), Some(0.045), Some(0.05))
+        );
+        assert_eq!(
+            (t.tpot_p50, t.tpot_p90, t.tpot_p99),
+            (Some(0.025), Some(0.045), Some(0.05))
+        );
+        assert_eq!(
+            (t.e2e_p50, t.e2e_p90, t.e2e_p99),
+            (Some(0.5), Some(0.9), Some(0.99))
+        );
         // Gaps: no KV token counts (only the % gauge), no hardware,
         // no slots, no mapped outcome counter, no uptime, no
         // throughput gauges (absent in 0.34.0's exposition, #50).
@@ -3280,8 +3673,8 @@ basalt_quoted \"5\"\n";
 
     /// The `/metrics` exposition spelled with #51's live-verified
     /// names (`sglang:` prefix): the mapped gauges/counters, the
-    /// `num_*_queue_reqs` stage gauges, and one latency-histogram row
-    /// (#94's quantile input, unparsed here). `lazy` drops the
+    /// `num_*_queue_reqs` stage gauges, and the three latency-histogram
+    /// families (#94's quantile inputs; non-lazy, #51). `lazy` drops the
     /// lazily-created families (`cached_tokens_total`,
     /// `num_aborted_requests_total`, `get_loads_duration_seconds`) —
     /// the idle-scrape shape. Values chosen so every mapped column
@@ -3306,7 +3699,9 @@ basalt_quoted \"5\"\n";
              sglang:kv_used_tokens 400\n\
              sglang:max_total_num_tokens 1000\n\
              sglang:gen_throughput 100.5\n\
-             sglang:e2e_request_latency_seconds_bucket{{le=\"1.0\",engine_type=\"unified\",is_streaming=\"false\",model_name=\"Qwen3-0.6B\"}} 3\n"
+             sglang:e2e_request_latency_seconds_bucket{{le=\"1.0\",engine_type=\"unified\",is_streaming=\"false\",model_name=\"Qwen3-0.6B\"}} 3\n\
+             sglang:time_to_first_token_seconds_bucket{{le=\"0.05\",engine_type=\"unified\",is_streaming=\"false\",model_name=\"Qwen3-0.6B\"}} 4\n\
+             sglang:request_time_per_output_token_seconds_bucket{{le=\"0.05\",engine_type=\"unified\",is_streaming=\"false\",model_name=\"Qwen3-0.6B\"}} 40\n"
         )
     }
 
@@ -3347,6 +3742,22 @@ basalt_quoted \"5\"\n";
         assert_eq!(t.decode_tok_s, Some(100.5));
         assert_eq!(t.requests_total, Some(9.0));
         assert_eq!(t.model_state.as_deref(), Some("busy"));
+        // Quantiles (#94): cumulative-since-start estimates from the
+        // #51-exact histograms — TTFT/TPOT bucket le=0.05 → 0.025/
+        // 0.045/0.05; e2e bucket le=1.0 (no `_count`: widest-bucket
+        // fallback) → 0.5/0.9/0.99.
+        assert_eq!(
+            (t.ttft_p50, t.ttft_p90, t.ttft_p99),
+            (Some(0.025), Some(0.045), Some(0.05))
+        );
+        assert_eq!(
+            (t.tpot_p50, t.tpot_p90, t.tpot_p99),
+            (Some(0.025), Some(0.045), Some(0.05))
+        );
+        assert_eq!(
+            (t.e2e_p50, t.e2e_p90, t.e2e_p99),
+            (Some(0.5), Some(0.9), Some(0.99))
+        );
         // Gaps: no prefill-rate gauge, no slots, no GPU/RAM fields,
         // no uptime, no cumulative draft counters (#51).
         assert_eq!(t.prefill_tok_s, None);
@@ -3553,5 +3964,222 @@ basalt_quoted \"5\"\n";
         assert_eq!(s["up"], json!(false));
         assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
         assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+
+    /// Log sink capturing everything the fmt subscriber emits (the
+    /// secrets.rs pattern: tracing's dispatch caches race under
+    /// parallel load, so capture windows retry).
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buf").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+        type Writer = BufWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufWriter(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn histogram_quantile_interpolates_like_prometheus() {
+        // Hand-computed from the cumulative buckets: total 10, p50
+        // target 5 lands in (0.1, 0.2] at fraction 2/4 → 0.15; p90
+        // target 9 in (0.2, 0.5] at 2/3 → 0.4; p99 target 9.9 → 0.49.
+        let buckets = vec![(0.1, 3.0), (0.2, 7.0), (0.5, 10.0), (f64::INFINITY, 10.0)];
+        assert_eq!(histogram_quantile(0.5, &buckets, 10.0), Some(0.15));
+        assert_eq!(histogram_quantile(0.9, &buckets, 10.0), Some(0.4));
+        assert_eq!(histogram_quantile(0.99, &buckets, 10.0), Some(0.49));
+    }
+
+    #[test]
+    fn histogram_quantile_clamps_the_infinite_tail_and_nulls_the_empty() {
+        // Prometheus returns +Inf when the quantile falls in the +Inf
+        // bucket; SQLite REAL cannot carry it — the estimate clamps to
+        // the widest finite boundary (#94's shortcut).
+        let buckets = vec![(1.0, 6.0), (f64::INFINITY, 10.0)];
+        assert_eq!(histogram_quantile(0.99, &buckets, 10.0), Some(1.0));
+        // No samples → no estimate.
+        assert_eq!(histogram_quantile(0.5, &buckets, 0.0), None);
+        assert_eq!(histogram_quantile(0.5, &[], 0.0), None);
+    }
+
+    #[test]
+    fn family_histogram_aggregates_label_sets_and_reads_the_count() {
+        let text = "ttft_bucket{le=\"0.1\",model_name=\"a\"} 2\n\
+                    ttft_bucket{le=\"0.1\",model_name=\"b\"} 1\n\
+                    ttft_bucket{le=\"0.5\"} 4\n\
+                    ttft_bucket{le=\"+Inf\"} 4\n\
+                    ttft_count 4\n\
+                    ttft_sum 1.2\n";
+        let line_re = Regex::new(PROM_LINE_PATTERN).expect("line pattern");
+        let label_re = Regex::new(PROM_LABEL_PATTERN).expect("label pattern");
+        let m = parse_prometheus(text, &line_re, &label_re);
+        let (buckets, total) = family_histogram(&m, "ttft").expect("histogram");
+        assert_eq!(buckets, vec![(0.1, 3.0), (0.5, 4.0), (f64::INFINITY, 4.0)]);
+        assert_eq!(total, 4.0);
+        assert!(family_histogram(&m, "missing").is_none());
+    }
+
+    /// The reset guard (#75's mechanism applied to the cumulative
+    /// histograms, #94): a dropped sample total estimates nothing on
+    /// the straddling pass and re-baselines; absence ends the series;
+    /// re-accumulation estimates again.
+    #[test]
+    fn histogram_reset_nulls_the_straddling_pass_then_re_accumulates() {
+        let exposition = |count: f64| {
+            format!(
+                "ttft_bucket{{le=\"0.1\"}} {count}\n\
+                 ttft_bucket{{le=\"+Inf\"}} {count}\n\
+                 ttft_count {count}\n"
+            )
+        };
+        let line_re = Regex::new(PROM_LINE_PATTERN).expect("line pattern");
+        let label_re = Regex::new(PROM_LABEL_PATTERN).expect("label pattern");
+        let metrics = |count: f64| parse_prometheus(&exposition(count), &line_re, &label_re);
+        let mut guard = HistogramGuard::default();
+        // Single finite bucket le=0.1: every quantile is 0.1 × φ.
+        assert_eq!(
+            guard.quantiles(Some(&metrics(4.0)), "ttft"),
+            [Some(0.05), Some(0.09), Some(0.099)]
+        );
+        // Engine restart between passes: the total dropped — the
+        // straddling pass estimates nothing and the guard re-baselines.
+        assert_eq!(
+            guard.quantiles(Some(&metrics(1.0)), "ttft"),
+            [None, None, None]
+        );
+        // Re-accumulation: the fresh cumulative estimates again.
+        assert_eq!(
+            guard.quantiles(Some(&metrics(2.0)), "ttft"),
+            [Some(0.05), Some(0.09), Some(0.099)]
+        );
+        // Absence ends the series: a reappearance is a first observation.
+        assert_eq!(guard.quantiles(None, "ttft"), [None, None, None]);
+        assert_eq!(
+            guard.quantiles(Some(&metrics(3.0)), "ttft"),
+            [Some(0.05), Some(0.09), Some(0.099)]
+        );
+    }
+
+    /// The churn guard's crossing logic: N consecutive absences warn
+    /// once per episode, presence re-arms, further absences stay
+    /// silent (#94).
+    #[test]
+    fn churn_guard_warns_once_per_absence_episode() {
+        let mut guard = ChurnGuard::default();
+        let required = ["a", "b"];
+        let only_a = |family: &str| family == "a";
+        assert!(guard.evaluate(&required, |_| true).is_empty());
+        assert!(guard.evaluate(&required, only_a).is_empty());
+        assert!(guard.evaluate(&required, only_a).is_empty());
+        assert_eq!(guard.evaluate(&required, only_a), vec!["b"]);
+        assert!(guard.evaluate(&required, only_a).is_empty());
+        assert!(guard.evaluate(&required, only_a).is_empty());
+        assert!(guard.evaluate(&required, |_| true).is_empty());
+        assert!(guard.evaluate(&required, only_a).is_empty());
+        assert!(guard.evaluate(&required, only_a).is_empty());
+        assert_eq!(guard.evaluate(&required, only_a), vec!["b"]);
+    }
+
+    /// A required family absent CHURN_ABSENT_TICKS consecutive ticks
+    /// warns once — rate-limited per episode, never an alert tier
+    /// (#94; the rule engine stays 11 signals).
+    #[test]
+    fn vllm_churn_guard_warns_once_when_a_required_family_goes_missing() {
+        // The exposition drops `num_requests_running` (required): the
+        // pass still succeeds — the guard logs, never fails, never
+        // alerts.
+        let fixture: String = vllm_metrics_fixture(false)
+            .lines()
+            .filter(|line| !line.contains("vllm:num_requests_running"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 200, &fixture),
+        ]);
+        for _ in 0..3 {
+            let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(BufWriter(buf.clone()))
+                .finish();
+            let collector = VllmCollector::new(&fake.url, 3.0, None).expect("collector");
+            tracing::subscriber::with_default(subscriber, || {
+                for _ in 0..(CHURN_ABSENT_TICKS + 2) {
+                    collector.harvest().expect("harvest");
+                }
+            });
+            let logged = String::from_utf8_lossy(&buf.lock().expect("buf")).into_owned();
+            if logged.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                logged.matches("required metric family").count(),
+                1,
+                "warn fired once per episode: {logged}"
+            );
+            assert!(logged.contains("num_requests_running"), "{logged}");
+            return;
+        }
+        panic!("churn warn never captured");
+    }
+
+    /// The version meta record is the comparison base: a pre-recorded
+    /// older version + a harvest reporting a new one → the change
+    /// updates meta and surfaces in the snapshot's per-engine
+    /// liveness entry (additive `version_change`, sticky until the
+    /// next change; #94).
+    #[test]
+    fn version_change_is_detected_and_rides_the_snapshot() {
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 200, &vllm_metrics_fixture(false)),
+        ]);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["vllm"]).expect("open"),
+        );
+        store
+            .set_meta("engine_version:vllm", "0.33.0")
+            .expect("meta");
+        let poller = Poller::new(
+            vec![Box::new(
+                VllmCollector::new(&fake.url, 3.0, None).expect("collector"),
+            )],
+            Arc::clone(&store),
+            1.0,
+            AlertsConfig::with_defaults(),
+        );
+        poller.poll_once();
+        assert_eq!(
+            poller.snapshot()["engines"]["vllm"]["version_change"],
+            json!(["0.33.0", "0.34.0"])
+        );
+        assert_eq!(
+            store
+                .meta_value("engine_version:vllm")
+                .expect("meta")
+                .as_deref(),
+            Some("0.34.0")
+        );
+        // A second pass at the same version: no new change — the field
+        // keeps the last detected one.
+        poller.poll_once();
+        assert_eq!(
+            poller.snapshot()["engines"]["vllm"]["version_change"],
+            json!(["0.33.0", "0.34.0"])
+        );
     }
 }

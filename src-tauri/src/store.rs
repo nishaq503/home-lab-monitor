@@ -323,6 +323,28 @@ pub struct Tick {
     pub requests_total: Option<f64>,
     /// Status `activity.in_flight`.
     pub in_flight: Option<f64>,
+    // Nine additive quantile columns (`QUANTILE_COLUMNS`, spec #57):
+    // TTFT/TPOT/e2e × p50/p90/p99, cumulative-since-start seconds from
+    // the vLLM/SGLang latency histograms (#94). NULL for Engines without
+    // the family — Basalt's percentiles ride per-turn Turns (unchanged).
+    /// TTFT p50, seconds.
+    pub ttft_p50: Option<f64>,
+    /// TTFT p90, seconds.
+    pub ttft_p90: Option<f64>,
+    /// TTFT p99, seconds.
+    pub ttft_p99: Option<f64>,
+    /// TPOT p50, seconds.
+    pub tpot_p50: Option<f64>,
+    /// TPOT p90, seconds.
+    pub tpot_p90: Option<f64>,
+    /// TPOT p99, seconds.
+    pub tpot_p99: Option<f64>,
+    /// End-to-end latency p50, seconds.
+    pub e2e_p50: Option<f64>,
+    /// End-to-end latency p90, seconds.
+    pub e2e_p90: Option<f64>,
+    /// End-to-end latency p99, seconds.
+    pub e2e_p99: Option<f64>,
 }
 
 /// Cumulative event-counter columns: their per-Tick deltas sum into
@@ -749,11 +771,7 @@ impl Store {
     /// first — the Hub pusher's unpushed-backlog read (#83).
     pub fn ticks_after(&self, engine: &str, ts: f64) -> Result<Vec<Tick>, StoreError> {
         let conn = self.lock()?;
-        let cols = TICK_COLUMNS
-            .iter()
-            .map(|(c, _)| *c)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let cols = tick_read_cols();
         let mut stmt = conn.prepare(&format!(
             "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? AND ts > ? ORDER BY ts"
         ))?;
@@ -769,11 +787,7 @@ impl Store {
     /// dimension — never mixed across Engines).
     pub fn latest_tick(&self, engine: &str) -> Result<Option<Tick>, StoreError> {
         let conn = self.lock()?;
-        let cols = TICK_COLUMNS
-            .iter()
-            .map(|(c, _)| *c)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let cols = tick_read_cols();
         let mut stmt = conn.prepare(&format!(
             "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? ORDER BY ts DESC LIMIT 1"
         ))?;
@@ -834,6 +848,17 @@ impl Store {
             rusqlite::params![key, value],
         )?;
         Ok(())
+    }
+
+    /// One meta-table value, if recorded — the churn guard's version
+    /// comparison base (spec #57, #94). `None` while the key is absent.
+    pub fn meta_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        match conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)) {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Record one management audit row (#82). Append-only: the store
@@ -1165,6 +1190,17 @@ fn ticks_ddl(table: &str) -> String {
     sql
 }
 
+/// SELECT column list for Tick reads: the 52 gauge columns plus the
+/// nine additive quantile columns, schema order (`row_to_tick`'s indices).
+fn tick_read_cols() -> String {
+    TICK_COLUMNS
+        .iter()
+        .chain(QUANTILE_COLUMNS.iter())
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn turns_ddl(table: &str) -> String {
     let mut sql = format!("CREATE TABLE IF NOT EXISTS {table} (\n    node TEXT NOT NULL,\n");
     sql.push_str(&column_defs(&TURN_COLUMNS));
@@ -1186,10 +1222,16 @@ fn column_defs(cols: &[(&str, &str)]) -> String {
 /// the Engine dimension (spec #59).
 fn tick_upsert_sql() -> String {
     let mut cols = vec!["node", "engine", "ts"];
-    cols.extend(TICK_COLUMNS.iter().map(|(c, _)| *c));
+    cols.extend(
+        TICK_COLUMNS
+            .iter()
+            .chain(QUANTILE_COLUMNS.iter())
+            .map(|(c, _)| *c),
+    );
     let placeholders = "?,".repeat(cols.len()).trim_end_matches(',').to_owned();
     let updates = TICK_COLUMNS
         .iter()
+        .chain(QUANTILE_COLUMNS.iter())
         .map(|(c, _)| format!("{c} = excluded.{c}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -1263,6 +1305,15 @@ fn tick_values<'a>(
         &tick.uptime_s,
         &tick.requests_total,
         &tick.in_flight,
+        &tick.ttft_p50,
+        &tick.ttft_p90,
+        &tick.ttft_p99,
+        &tick.tpot_p50,
+        &tick.tpot_p90,
+        &tick.tpot_p99,
+        &tick.e2e_p50,
+        &tick.e2e_p90,
+        &tick.e2e_p99,
     ]
 }
 
@@ -1323,6 +1374,15 @@ fn row_to_tick(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tick> {
         uptime_s: row.get(50)?,
         requests_total: row.get(51)?,
         in_flight: row.get(52)?,
+        ttft_p50: row.get(53)?,
+        ttft_p90: row.get(54)?,
+        ttft_p99: row.get(55)?,
+        tpot_p50: row.get(56)?,
+        tpot_p90: row.get(57)?,
+        tpot_p99: row.get(58)?,
+        e2e_p50: row.get(59)?,
+        e2e_p90: row.get(60)?,
+        e2e_p99: row.get(61)?,
     })
 }
 
@@ -1480,11 +1540,7 @@ fn event_counts(
         sum: f64,
         seen: bool,
     }
-    let cols = TICK_COLUMNS
-        .iter()
-        .map(|(c, _)| *c)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let cols = tick_read_cols();
     let mut stmt = conn.prepare(&format!(
         "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? AND ts >= ? ORDER BY ts"
     ))?;
@@ -2409,7 +2465,8 @@ mod tests {
                 ("v1-node".to_owned(), "basalt".to_owned(), 300.0, Some(7.5)),
             ]
         );
-        // Quantile columns exist and stayed NULL (additive, unpopulated).
+        // Quantile columns exist and stayed NULL (additive; #94 populates
+        // them from vLLM/SGLang histograms — Basalt's ride per-turn).
         let quantiles_set: i64 = conn
             .query_row(
                 &format!(
@@ -2468,7 +2525,8 @@ mod tests {
             )
             .expect("row");
         assert_eq!(row.0, "sglang");
-        // Quantiles stay NULL until populated (#94).
+        // Quantiles stay NULL for a Tick that carries none (#94: the
+        // vLLM/SGLang histogram passes populate them).
         assert_eq!((row.1, row.2, row.3), (None, None, None));
         drop(conn);
 
@@ -2489,6 +2547,55 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0))
             .expect("count");
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn quantile_columns_round_trip_through_the_tick() {
+        // The nine additive columns ride the upsert like any other
+        // (#94): recorded values come back on every read path, and an
+        // upsert at the same PK replaces them.
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["vllm"]).expect("open");
+        store
+            .record_tick(
+                "vllm",
+                &Tick {
+                    ts: 100.0,
+                    ttft_p50: Some(0.025),
+                    ttft_p99: Some(0.05),
+                    e2e_p99: Some(0.99),
+                    ..Tick::default()
+                },
+            )
+            .expect("record");
+        let latest = store.latest_tick("vllm").expect("latest").expect("row");
+        assert_eq!(
+            (latest.ttft_p50, latest.tpot_p90, latest.e2e_p99),
+            (Some(0.025), None, Some(0.99))
+        );
+        let after = store.ticks_after("vllm", 0.0).expect("ticks");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].ttft_p99, Some(0.05));
+        // Same-PK upsert replaces: a reset-NUL pass (#94's reset guard)
+        // overwrites the previous estimates.
+        store
+            .record_tick(
+                "vllm",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("re-record");
+        assert_eq!(
+            store
+                .latest_tick("vllm")
+                .expect("latest")
+                .expect("row")
+                .ttft_p50,
+            None
+        );
     }
 
     #[test]
