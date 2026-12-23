@@ -8,6 +8,7 @@
 //! point (`src/main.rs`) wires them: bare invocation runs the desktop
 //! shell, `--headless` runs the CLI.
 
+pub mod bridge;
 pub mod collector;
 pub mod config;
 pub mod footprint;

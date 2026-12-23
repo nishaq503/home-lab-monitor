@@ -7,7 +7,7 @@
 
 mod gui;
 
-use home_lab_monitor::{collector, config, server, store};
+use home_lab_monitor::{bridge, collector, config, server, store};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -84,6 +84,48 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         cfg.db_path.display()
     );
 
+    // The Bridge (ticket #65): flag-gated agent control, headless-only.
+    // Its children ride the process — exit closes the pipes and each omp
+    // takes the EOF shutdown (<0.5 s, session flushed; #52).
+    let bridge = if cfg.agent.enabled {
+        match headless_bridge(cfg) {
+            Ok(bridge) => {
+                bridge.start();
+                Some(bridge)
+            }
+            Err(e) => {
+                tracing::error!("agent enabled but the bridge is unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     server.serve()?;
+    if let Some(bridge) = &bridge {
+        bridge.stop();
+    }
     Ok(())
+}
+
+/// Build the Bridge from the resolved Node config: state file under the
+/// config dir (0600, ticket #63's convention), sessions under the data
+/// dir.
+fn headless_bridge(cfg: &config::Config) -> Result<bridge::Bridge, Box<dyn std::error::Error>> {
+    let config_dir =
+        config::config_dir().ok_or("no platform config dir for the bridge state file")?;
+    let data_dir = config::data_dir().ok_or("no platform data dir for bridge sessions")?;
+    Ok(bridge::Bridge::new(
+        bridge::BridgeConfig {
+            omp_bin: cfg.agent.omp_bin.clone(),
+            repos: cfg.repos.clone(),
+            state_path: config_dir.join("bridge").join("state.json"),
+            session_dir: data_dir.join("omp-sessions"),
+            backoff_base: bridge::BridgeConfig::DEFAULT_BACKOFF_BASE,
+            backoff_cap: bridge::BridgeConfig::DEFAULT_BACKOFF_CAP,
+            healthy_after: bridge::BridgeConfig::DEFAULT_HEALTHY_AFTER,
+        },
+        Arc::new(bridge::LogSink),
+    ))
 }

@@ -268,3 +268,19 @@
   fingerprint cross-check) but no test stands up an sshd; the full loop
   (restrict line honored, forced command) lands with #72's Dispatcher.
   Trigger: #72.
+- **Bridge question re-post covers child crashes only** — #65 re-posts
+  questions pending at an omp child crash (the supervisor is alive to
+  see them); an app-level crash between a question and its recovery
+  drops the in-memory pending set, so nothing re-posts. Trigger: a
+  missed re-post reported after an app (not child) crash → persist
+  pending questions to the Bridge state file.
+- **omp frame knowledge is version-pinned, not schema-pinned** — the
+  published wire-schema URL 404s (#52); #65's frame handling (ready →
+  get_state → `data.sessionId`/`data.sessionFile`, inform-only
+  `setStatus` et al., settle-clears-pending) was verified live on
+  v19.8.6 and smoke-checked on v19.8.10. Trigger: an omp version change
+  on any Node → re-run the #52 probe suite before upgrading.
+- **Ask-tool form HTML reaches the sink raw** — #65's RecoverySink
+  passes the `extension_ui_request` frame (form HTML included) through
+  unrendered; HTML → chat rendering is #73's Slack transport. Trigger:
+  #73 implementation.

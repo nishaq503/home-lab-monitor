@@ -58,6 +58,9 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_HTTP_TIMEOUT_S: f64 = 3.0;
 /// Default engine id when no Engine is declared.
 pub const DEFAULT_ENGINE: &str = "basalt";
+/// Default harness binary for the Bridge: `omp` on PATH (pin per Node
+/// with `agent.omp_bin`, #52 §6).
+pub const DEFAULT_OMP_BIN: &str = "omp";
 
 /// One declared Engine: registry-validated id plus its base URL.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +69,30 @@ pub struct EngineEntry {
     pub id: String,
     /// Engine base URL, no trailing slash.
     pub url: String,
+}
+
+/// Agent-control gate + harness pin (`[agent]`, ADR-0009). Inert by
+/// default: a Node runs the Bridge only with `enabled = true`, and only
+/// headless — the Bridge rides `--headless`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentConfig {
+    /// `agent.enabled` — run the Node-side Bridge.
+    pub enabled: bool,
+    /// `agent.omp_bin` — harness binary, pinned per Node (#52 §6).
+    pub omp_bin: String,
+}
+
+/// One declared Repo (`[[repos]]`): the Bridge spawns or resumes its
+/// Orchestrator session from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoDecl {
+    /// Repo name — unique, a safe single path component (it suffixes the
+    /// repo's chat channel, #73).
+    pub name: String,
+    /// Submodule path under the umbrella home-repo; the session's cwd.
+    pub path: PathBuf,
+    /// Spawn fresh at app start when no session id is persisted yet.
+    pub auto_start: bool,
 }
 
 /// Resolved runtime configuration: every schema key with valid value.
@@ -89,6 +116,10 @@ pub struct Config {
     pub cors_origin: Option<String>,
     /// Per-request HTTP timeout toward an Engine, in seconds.
     pub http_timeout_s: f64,
+    /// Agent-control gate (`[agent]`); inert by default.
+    pub agent: AgentConfig,
+    /// Declared repos (`[[repos]]`), in file order; may be empty.
+    pub repos: Vec<RepoDecl>,
 }
 
 /// CLI flags overriding config file; every field mirrors [`Config`] key
@@ -147,8 +178,10 @@ pub struct Resolution {
 /// # Errors
 ///
 /// A human-readable reason for refusing the config: an `[[engines]]` entry
-/// with an unknown id, duplicate id, or empty url, or an empty engines
-/// array. Degrading values never error — they warn (ADR-0003).
+/// with an unknown id, duplicate id, or empty url, an empty engines
+/// array, or a `[[repos]]` entry with an unsafe/duplicate name or an
+/// empty/missing path. Degrading values never error — they warn
+/// (ADR-0003).
 ///
 /// # Examples
 ///
@@ -259,6 +292,26 @@ pub fn resolve(
     }) {
         return Err(format!("engines: duplicate entry \"{dup}\""));
     }
+    let agent = match file.agent.as_ref() {
+        Some(section) => AgentConfig {
+            enabled: section.enabled.unwrap_or(false),
+            omp_bin: str_key(
+                None,
+                section.omp_bin.as_deref(),
+                DEFAULT_OMP_BIN,
+                "omp_bin",
+                &mut warnings,
+            ),
+        },
+        None => AgentConfig {
+            enabled: false,
+            omp_bin: DEFAULT_OMP_BIN.to_owned(),
+        },
+    };
+    let repos = match file.repos.as_deref() {
+        Some(entries) => validate_repo_entries(entries)?,
+        None => Vec::new(),
+    };
     let tick_s = float_key(
         flags.tick_s,
         file.tick_s,
@@ -334,6 +387,8 @@ pub fn resolve(
                 },
                 &mut warnings,
             ),
+            agent,
+            repos,
         },
         warnings,
         non_loopback_host,
@@ -780,6 +835,8 @@ struct FileConfig {
     http_timeout_s: Option<f64>,
     engine: Option<String>,
     engines: Option<Vec<EngineFileEntry>>,
+    agent: Option<AgentFileSection>,
+    repos: Option<Vec<RepoFileEntry>>,
 }
 
 /// One `[[engines]]` table: `id` and `url` both required, unknown keys
@@ -790,6 +847,65 @@ struct FileConfig {
 struct EngineFileEntry {
     id: String,
     url: String,
+}
+
+/// One `[agent]` table: both keys optional, unknown keys rejected (the
+/// whole file degrades like any malformed one).
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentFileSection {
+    enabled: Option<bool>,
+    omp_bin: Option<String>,
+}
+
+/// One `[[repos]]` table: `name`/`path` required (validated with a
+/// precise error, engines-style), `auto_start` defaults false.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoFileEntry {
+    name: Option<String>,
+    path: Option<String>,
+    auto_start: Option<bool>,
+}
+
+/// Validate `[[repos]]` file entries: unique safe names, non-empty
+/// tilde-expanded paths. A declared repo the Bridge cannot spawn must
+/// not be silently dropped (ticket #60's engines rule) — hard errors.
+fn validate_repo_entries(entries: &[RepoFileEntry]) -> Result<Vec<RepoDecl>, String> {
+    let mut repos = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(name) = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!("repos[{i}]: name is empty or missing"));
+        };
+        crate::secrets::validate_name(name, "repo name").map_err(|e| e.to_string())?;
+        if repos.iter().any(|r: &RepoDecl| r.name == name) {
+            return Err(format!("repos: duplicate entry \"{name}\""));
+        }
+        let Some(path) = entry
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!("repos[{i}] (\"{name}\"): path is empty or missing"));
+        };
+        let Some(path) = expand_tilde(path) else {
+            return Err(format!(
+                "repos[{i}] (\"{name}\"): path starts with ~ but the home directory is unknown"
+            ));
+        };
+        repos.push(RepoDecl {
+            name: name.to_owned(),
+            path,
+            auto_start: entry.auto_start.unwrap_or(false),
+        });
+    }
+    Ok(repos)
 }
 
 #[cfg(test)]
@@ -820,10 +936,75 @@ mod tests {
                 host: "127.0.0.1".into(),
                 cors_origin: None,
                 http_timeout_s: 3.0,
+                agent: AgentConfig {
+                    enabled: false,
+                    omp_bin: "omp".into(),
+                },
+                repos: vec![],
             }
         );
         assert!(r.warnings.is_empty());
         assert!(!r.non_loopback_host);
+    }
+
+    #[test]
+    fn agent_section_is_inert_by_default() {
+        let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
+        assert!(!r.config.agent.enabled);
+        assert_eq!(r.config.agent.omp_bin, "omp");
+        assert!(r.config.repos.is_empty());
+    }
+
+    #[test]
+    fn agent_and_repos_sections_parse() {
+        let toml = r#"
+            [agent]
+            enabled = true
+            omp_bin = "/opt/omp-19.8.6"
+
+            [[repos]]
+            name = "home"
+            path = "/srv/home"
+            auto_start = true
+
+            [[repos]]
+            name = "lab"
+            path = "~/Projects/lab"
+        "#;
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert!(r.config.agent.enabled);
+        assert_eq!(r.config.agent.omp_bin, "/opt/omp-19.8.6");
+        assert_eq!(r.config.repos.len(), 2);
+        assert!(r.config.repos[0].auto_start);
+        assert!(!r.config.repos[1].auto_start);
+        assert_eq!(
+            r.config.repos[1].path,
+            std::env::home_dir().expect("home").join("Projects/lab")
+        );
+    }
+
+    #[test]
+    fn repo_entries_refuse_unsafe_duplicate_and_missing_values() {
+        for toml in [
+            "[[repos]]\nname = \"a\"\npath = \"/x\"\n\n[[repos]]\nname = \"a\"\npath = \"/y\"\n",
+            "[[repos]]\nname = \"\"\npath = \"/x\"\n",
+            "[[repos]]\nname = \"a/b\"\npath = \"/x\"\n",
+            "[[repos]]\nname = \"a\"\n",
+            "[[repos]]\nname = \"a\"\npath = \"  \"\n",
+        ] {
+            assert!(
+                resolve(Some(toml), &Flags::default(), &defaults()).is_err(),
+                "refused: {toml:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_agent_key_degrades_the_whole_file() {
+        let toml = "[agent]\nenabled = true\nbogus = 1\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert!(!r.config.agent.enabled);
+        assert!(!r.warnings.is_empty());
     }
 
     #[test]
