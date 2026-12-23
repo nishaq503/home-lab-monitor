@@ -129,7 +129,7 @@ history outlives it.
 
 Low-medium and _owned_: Basalt is the user's own stack (same author family as the
 model packs), the monitor pins its output through the parity harness
-(`tests/parity/baseline/`), and column names are Basalt-shaped by design. Upstream
+(`src-tauri/tests/parity/baseline/`), and column names are Basalt-shaped by design. Upstream
 release notes (jesdga95/basalt) are the only churn source.
 
 ### Collector-fit

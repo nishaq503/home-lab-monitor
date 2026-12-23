@@ -12,8 +12,9 @@ Performance dashboard for the local **Basalt** server running
 One Rust binary: a resident Tauri tray app on the desktop, `--headless` on
 servers. It polls Basalt once a second, persists every sample to SQLite, and
 serves a live dashboard on **http://127.0.0.1:8090**. The Python-era CLI is
-retired; `tests/parity` keeps the Rust port honest against the committed
-Python-era baseline. Domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md).
+retired; the Rust parity harness (`src-tauri/tests/parity/`) keeps the port
+honest against the committed Python-era baseline. Domain vocabulary lives in
+[GLOSSARY.md](GLOSSARY.md).
 
 ## Run
 
@@ -167,10 +168,9 @@ home-lab-monitor/
 ├── docs/                     # ADRs, runbooks, future-work
 ├── frontend/                 # Tauri shell UI: wizard, settings (vanilla JS)
 ├── packaging/                # icons, release-notes template
-├── scripts/footprint.py      # nightly RSS-trend sampler
-├── src-tauri/                # Rust core: collector, store, server, config + Tauri shell
-│   └── web/                  # frozen dashboard: index.html, app.js, style.css
-└── tests/                    # parity harness (stub Basalt, capture, diff) + footprint tests
+└── src-tauri/                # Rust core: collector, store, server, config + Tauri shell
+    ├── tests/                # parity harness (fixtures, baseline) + footprint tests
+    └── web/                  # frozen dashboard: index.html, app.js, style.css
 ```
 
 ## Development
@@ -187,9 +187,8 @@ Every `git commit` then runs them: formatters (`cargo fmt`, Biome, Prettier,
 `shfmt`) auto-fix and re-stage; checkers (`cargo clippy`, Biome lint,
 shellcheck) fail the commit; `cargo test` (unit + parity harness) gates Rust
 changes. Biome/Prettier line width is **160** repo-wide; Rust follows rustfmt
-defaults. CI runs the same hooks (`prek run --all-files`) plus the Python
-harness self-tests on every push and pull request; a manual full check is the
-same command.
+defaults. CI runs the same hooks (`prek run --all-files`) on every push and
+pull request; a manual full check is the same command.
 
 ## Agent skills
 

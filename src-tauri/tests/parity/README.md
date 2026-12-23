@@ -7,20 +7,35 @@ only observable outputs. Every port slice gated on this; since the Python retire
 
 ## Usage
 
+The harness is a Rust test suite — issue #54 ported it off Python (zero
+Python in the test/CI path); run it from the repo root:
+
 ```sh
-python3 -m tests.parity capture --out DIR --monitor BIN [--monitor-arg=--headless]  # capture one bundle from a monitor run
-python3 -m tests.parity diff BASE CANDIDATE   # compare bundles; exit 0 green, 1 red (add --db-only for store-only candidates: rows+schema, no meta/api)
-python3 -m tests.parity baseline --monitor BIN --out DIR  # capture a monitor's baseline twice, diff → green = reproducible
-python3 -m tests.parity stub                   # serve fixtures standalone (prints URL until killed); store-only parity runs harvest against it
-python3 -m unittest discover -s tests -t .    # harness tests (drive the Rust binary; build it first: cargo build in src-tauri)
+cargo test --manifest-path src-tauri/Cargo.toml   # parity + diff + stub + footprint tests
 ```
 
-The harness appends `--basalt-url/--db/--port/--tick` to the monitor command;
-`--monitor` is required and names the monitor to drive (today: the Rust binary —
-same flag names assumed, see docs/future-work.md if they drift). Mode flags go
-through repeatable `--monitor-arg` (e.g. `--monitor-arg=--headless` — since
-ticket #18 bare invocation launches the desktop shell, so headless parity must
-ask for it).
+- `tests/parity.rs` — harvests one pass from the stub through the collector
+  and store and diffs `db/` against the committed baseline; then drives the
+  app binary (`--headless`) through the capture runner and diffs the full
+  bundle.
+- `tests/parity_diff.rs` — the diff runner's own tests: two real captures
+  are green; mutations (values, schema, API fields, fixtures) are red;
+  ADR-0002 seams stay whitelisted.
+- `tests/stub_basalt.rs` — fixture fidelity: the stub serves the recorded
+  bytes; the fixtures cover every family and label slice the collector
+  consumes.
+- `tests/footprint.rs` — the footprint sampler (`sample`/`measure` binary
+  subcommands) against a fake procfs tree.
+
+The capture runner (`tests/common/capture.rs`) appends
+`--basalt-url/--db/--port/--tick` to the monitor command; the monitor list
+names the binary to drive (today: the app binary with `--headless` — since
+ticket #18 bare invocation launches the desktop shell, so headless parity
+must ask for it; flag-drift risk lives in docs/future-work.md). The API
+parity run isolates `XDG_CONFIG_HOME` so a system `config.toml` cannot leak
+in. The stub also runs standalone —
+`home-lab-monitor stub --fixtures fixtures/` prints its URL until killed
+(the nightly footprint workflow drives the app against it).
 
 ## Bundle layout
 
@@ -50,4 +65,4 @@ spelling (`1` vs `1.0`) do not fail the diff; values do.
 `metrics.prom` carries one documented enrichment — `basalt_queue_refused_total`,
 which Basalt emits only when queue limits are configured (see the NOTE line in the
 file) — so all 35 consumed families and the five label slices are covered, enforced
-by `test_stub_basalt.py`.
+by `tests/stub_basalt.rs`.

@@ -47,6 +47,3 @@ jobs:
       # shellcheck/shfmt formatters and linters.
       - name: Run hooks
         run: prek run --all-files
-      # The cargo-test hook built the debug binary the harness tests drive.
-      - name: Harness self-tests
-        run: python3 -m unittest discover -s tests -t .
