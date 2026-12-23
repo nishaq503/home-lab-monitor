@@ -38,8 +38,27 @@
 - **PCIe share** — Basalt's `/metrics` JSON carries `requests[].pcie_share`
   and per-GPU `pcie_rx_mb`/`pcie_tx_mb` history; not collected yet. The
   server-console `done` line's `pcie=` share is the same number per request.
-- **Conversation grouping** — `/api/monitor` records carry no session id.
-  If Basalt adds one, group turns by conversation instead of flat order.
+- **Conversation grouping — frontend seam shipped (#78), backend half waits
+  on Engine ask A2** — `/api/monitor` records carry no session id, so the
+  Turns surface renders flat turn order with a blocked note. The dashboard
+  already groups by `session_id` when a turn carries one (app.js
+  `turnsTableHtml`; nulls stay flat after the groups) — inert until the API
+  carries the field. The backend half was deliberately not built speculatively
+  (A2 is external, its wire field names are unpinned, and the migration +
+  parity re-capture below would land all-NULL columns this wave). When Basalt
+  ships A2 (client session id + OpenAI response id per turn, null when
+  absent), complete it: (1) `collector.rs` `turn_row` reads `session_id` /
+  `response_id` from the monitor turn object — field names per Basalt's A2
+  implementation; (2) `store.rs`: `Turn` + `TURN_COLUMNS` gain the two
+  nullable columns, bump `MIGRATION_VERSION`, add an additive
+  `ALTER TABLE turns ADD COLUMN` step for existing DBs (turns PK stays
+  `(node, id)`); (3) `/api/turns` is additive automatically (serde);
+  (4) re-capture the parity baseline (schema dump, turns rows, `api/turns`)
+  per `tests/parity/README.md`. Grouping then activates with no frontend
+  change. The response id also preserves the exact join to harness JSONL for
+  Family 7 (#108). Trigger: Basalt ships A2 → implement the path above;
+  grouping requested before A2 → omp JSONL stays rejected (spec #57 Family 3:
+  no join key, harness coupling, coverage).
 - **Histograms** — Basalt exposes TTFT / queue-time / request-duration
   histograms; only per-turn TTFT and wall clock are stored today. Quantile
   panels would need histogram parsing.

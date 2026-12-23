@@ -911,20 +911,50 @@ const TURN_COLS = [
 	["err", (t) => (t.error ? `<span class="st error">${String(t.error).slice(0, 60)}</span>` : t.http_status >= 400 ? String(t.http_status) : "")],
 ];
 
-function turnsHtml(turns) {
+const turnRowHtml = (t) =>
+	`<tr data-id="${t.id}" tabindex="0">` + TURN_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(t)}</td>`).join("") + `</tr>`;
+
+/** Turns table, flat or conversation-grouped. Grouping (glossary
+ * Conversation; spec #57 #78, Engine ask A2) clusters turns by the client
+ * session id — newest conversation first, turns newest first inside, turns
+ * without a session id flat after the groups. INERT until A2 lands:
+ * /api/turns carries no session id yet, so the table renders flat and
+ * turnsBlock shows the blocked note; when session ids arrive the grouping
+ * activates with no frontend change. Backend completion path:
+ * docs/future-work.md "Conversation grouping". */
+function turnsTableHtml(rows, grouped) {
 	const head = "<thead><tr>" + TURN_COLS.map(([h, , left]) => `<th${left ? ' class="l"' : ""}>${h}</th>`).join("") + "</tr></thead>";
-	const body =
-		"<tbody>" +
-		turns
-			.map((t) => `<tr data-id="${t.id}" tabindex="0">` + TURN_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(t)}</td>`).join("") + "</tr>")
-			.join("") +
-		"</tbody>";
-	return head + body;
+	let body;
+	if (!grouped) {
+		body = rows.map(turnRowHtml).join("");
+	} else {
+		// Map insertion order = order of newest turn per conversation.
+		const groups = new Map();
+		const flat = [];
+		for (const t of rows) {
+			if (t.session_id) {
+				const g = groups.get(t.session_id);
+				if (g) g.push(t);
+				else groups.set(t.session_id, [t]);
+			} else flat.push(t);
+		}
+		body =
+			[...groups]
+				.map(
+					([id, g]) =>
+						`<tr class="conv-grp"><td colspan="${TURN_COLS.length}">conversation <code>${id}</code> · ${g.length} turn${g.length === 1 ? "" : "s"}</td></tr>` +
+						g.map(turnRowHtml).join(""),
+				)
+				.join("") + flat.map(turnRowHtml).join("");
+	}
+	return head + "<tbody>" + body + "</tbody>";
 }
 
 /** Heartbeat strip + state filter pills + turns table. Turns are Basalt-only
  * (glossary); when no Basalt Engine is configured the surface is marked, not
- * hidden — full engine-scope marking is #101. */
+ * hidden — full engine-scope marking is #101. Conversation grouping is inert
+ * until Engine ask A2 lands (turnsTableHtml); until then flat turn order
+ * ships with the blocked note (spec #57 #78). */
 function turnsBlock(c, filter) {
 	if (c.snap?.ticks && !("basalt" in c.snap.ticks))
 		return `<div class="empty">Basalt-only — no Basalt Engine configured; external Engines record no turns</div>`;
@@ -935,12 +965,20 @@ function turnsBlock(c, filter) {
 		slow: (t) => t.first_token_s != null && t.first_token_s > THRESH.ttft[0],
 	}[filter];
 	const rows = c.turns.filter(keep);
+	// Grouping state reads the loaded turns, not the filtered rows: A2's
+	// arrival flips the note off even if the current filter hides every
+	// session-bearing turn.
+	const grouped = c.turns.some((t) => t.session_id);
+	const note = grouped
+		? ""
+		: `<div class="empty">blocked on Engine — ask A2: per-turn client session id + OpenAI response id are not emitted in /api/monitor yet — flat turn order</div>`;
 	return (
 		`<div class="beats">${beatStrip(c.turns)}</div>` +
 		`<div class="pills" id="turn-pills">${FILTERS.map((k) => `<button class="pill ${k === filter ? "active" : ""}" data-f="${k}">${k}</button>`).join(
 			"",
 		)}</div>` +
-		`<div class="tablewrap"><table id="turn-table">${turnsHtml(rows)}</table></div>`
+		note +
+		`<div class="tablewrap"><table id="turn-table">${turnsTableHtml(rows, grouped)}</table></div>`
 	);
 }
 

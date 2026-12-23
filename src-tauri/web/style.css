@@ -586,6 +586,19 @@ tbody tr:hover td {
   outline-offset: -2px;
 }
 
+/* conversation group headers (spec #57 #78): session id + turn count */
+#turn-table tr.conv-grp td,
+#turn-table tr.conv-grp:hover td {
+  background: #12151c;
+  color: var(--muted);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#turn-table tr.conv-grp code {
+  color: var(--fg);
+}
+
 .st {
   padding: 0.05rem 0.4rem;
   border-radius: 4px;
