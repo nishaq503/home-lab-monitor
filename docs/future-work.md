@@ -228,11 +228,11 @@
 - **Remaining non-Basalt engines validate but cannot collect yet** —
   #60 extended the registry to all six spec engines, and #74's fan-out
   constructs a collector for every declared Engine at startup, so a
-  collector-less Engine (`llama.cpp`, `vllm`, `sglang` etc.) refuses
-  the whole run — `create` answers `CollectorError::NotImplemented`,
-  naming the Engine honestly (a declared Engine is never silently
-  dropped, ticket #60's rule). Ollama landed in #85. Trigger: #86–88 —
-  land the remaining collectors.
+  collector-less Engine refuses the whole run — `create` answers
+  `CollectorError::NotImplemented`, naming the Engine honestly (a
+  declared Engine is never silently dropped, ticket #60's rule).
+  Ollama landed in #85, llama.cpp in #86, vLLM in #87. Trigger: #88 —
+  land the last collector (sglang).
 - **Ollama throughput/latency are a documented gap; GPU state is
   startup-static** — #85's collector polls the shipping surface only
   (`/api/ps`, `/api/tags`, `/api/version`); Ollama has no `/metrics`
@@ -601,3 +601,24 @@
   known value. Trigger: churn detection needs the version from an idle
   router → add the bare `/props` (always answers, live-verified) to the
   router plan.
+- **vLLM engine read token is construction-time (#87)** — the 0600
+  store's Bearer token is read once when the collector is constructed;
+  rotating it (ADR-0007 playbook: `put_engine_token` again) needs a
+  monitor restart to take effect. vLLM's poll endpoints are
+  auth-exempt even with `--api-key` (#50), so a stale token only
+  breaks auth-covered surfaces the collector never polls. Trigger:
+  token rotation on a live Node becomes routine → re-read per pass or
+  add a reload path.
+- **vLLM admission rejections unmapped (#87)** —
+  `vllm:admission_rejections_total{reason=max_num_queued_reqs|max_num_queued_tokens}`
+  (#50) has no 1:1 correspondence to Basalt's four refused columns
+  (`kv_refused_admit/grow`, `queue_refused_full/timeout`), so the tick
+  leaves them NULL rather than guessed. Trigger: a rule (#89) wants
+  vLLM admission-rejection signal → map the reasons or add an additive
+  column.
+- **vLLM model name is null while idle (#87)** — the only poll surface
+  carrying the model name is the `vllm:` families' `model_name` label
+  (#50), and no sample exists until the first request; the status
+  `model` stays null on an idle vLLM. Trigger: the dashboard needs the
+  model name before the first request → probe `/v1/models`
+  (auth-covered when `--api-key`) or accept a config-declared name.

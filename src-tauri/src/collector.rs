@@ -5,7 +5,8 @@
 //! `/api/tags`, `/api/version` — lives here; store and future server
 //! stay engine-agnostic. [`EngineCollector`] is the trait runtime
 //! registry ([`create`]) selects from; registered impls:
-//! [`BasaltCollector`], [`OllamaCollector`], [`LlamaCollector`].
+//! [`BasaltCollector`], [`OllamaCollector`], [`LlamaCollector`],
+//! [`VllmCollector`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::DEFAULT_HTTP_TIMEOUT_S;
+use crate::secrets::Secret;
 use crate::store::{Store, Tick, Turn, now_secs, round3};
 
 /// One poll pass's output: gauge Tick, turn records harvested same pass
@@ -77,17 +79,17 @@ pub enum CollectorError {
     /// Engine id outside registry vocabulary.
     #[error("unknown engine \"{0}\"")]
     UnknownEngine(String),
-    /// Known engine id whose collector has not landed yet (#87-88):
+    /// Known engine id whose collector has not landed yet (#88):
     /// the run refuses at startup naming the Engine — a declared
     /// Engine is never silently dropped (ticket #60's rule).
-    #[error("collector for engine \"{0}\" has not landed yet (#87-88)")]
+    #[error("collector for engine \"{0}\" has not landed yet (#88)")]
     NotImplemented(String),
 }
 
 /// Known engine ids (spec #57 registry): the `--engine` and `[[engines]]`
 /// vocabulary. The config layer validates against this list; collectors
-/// exist for `basalt`, `ollama` and `llama.cpp` (both modes); #87–88
-/// land the rest.
+/// exist for `basalt`, `ollama`, `llama.cpp` (both modes) and `vllm`;
+/// #88 lands the rest.
 pub const ENGINES: &[&str] = &[
     "basalt",
     "ollama",
@@ -114,14 +116,14 @@ pub fn liveness_path(engine: &str) -> Option<&'static str> {
 }
 
 /// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
-/// registry; [`BasaltCollector`], [`OllamaCollector`] and
-/// [`LlamaCollector`] registered).
+/// registry; [`BasaltCollector`], [`OllamaCollector`],
+/// [`LlamaCollector`] and [`VllmCollector`] registered).
 ///
 /// # Errors
 ///
 /// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`],
 /// [`CollectorError::NotImplemented`] for known ids whose collector has
-/// not landed yet (#87–88), or pattern compilation failure (const
+/// not landed yet (#88), or pattern compilation failure (const
 /// patterns — unreachable in practice).
 pub fn create(
     engine: &str,
@@ -133,8 +135,40 @@ pub fn create(
         "ollama" => Ok(Box::new(OllamaCollector::new(url, http_timeout_s))),
         "llama.cpp" => Ok(Box::new(LlamaCollector::new(url, http_timeout_s, false)?)),
         "llama.cpp-router" => Ok(Box::new(LlamaCollector::new(url, http_timeout_s, true)?)),
+        "vllm" => Ok(Box::new(VllmCollector::new(
+            url,
+            http_timeout_s,
+            engine_read_token("vllm"),
+        )?)),
         other if ENGINES.contains(&other) => Err(CollectorError::NotImplemented(other.to_owned())),
         other => Err(CollectorError::UnknownEngine(other.to_owned())),
+    }
+}
+
+/// The Node-local 0600 store's read token for `engine` (ADR-0007):
+/// present = the Engine runs with `--api-key`. An absent store or
+/// token — or a read failure — degrades to no Bearer header (vLLM's
+/// poll endpoints are auth-exempt even with the flag, #50), with a
+/// warn so a misprovisioned store is visible, never silent.
+fn engine_read_token(engine: &str) -> Option<Secret> {
+    match crate::secrets::NodeSecrets::open_default() {
+        Ok(store) => match store.engine_token(engine) {
+            Ok(token) => token,
+            Err(e) => {
+                tracing::warn!(
+                    engine,
+                    "engine read token store: {e}; polling without Bearer"
+                );
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                engine,
+                "secrets store unavailable: {e}; polling without Bearer"
+            );
+            None
+        }
     }
 }
 
@@ -882,8 +916,8 @@ const LLAMA_NAMESPACE: &str = "llamacpp:";
 
 /// GET outcome: the 2xx body, or the response's status code — ureq
 /// surfaces 4xx/5xx as `Error::StatusCode` and drops the body, and the
-/// code is the whole signal here (400 = model not loaded, 501 =
-/// metrics off).
+/// code is the whole signal here (llama.cpp: 400 = model not loaded,
+/// 501 = metrics off; vLLM: 5xx on /metrics = degraded).
 enum Fetch {
     Body(String),
     Status(u16),
@@ -1241,6 +1275,234 @@ fn version_meta(engine: &str, version: Option<String>) -> Vec<(String, String)> 
         .unwrap_or_default()
 }
 
+/// vLLM's collector: `/metrics` (the default-on Prometheus exposition)
+/// + `/health` liveness + `/version` (spec #57 poll plan, source #50).
+///
+/// Live-verified facts baked in (0.34.0, #50): every family carries
+/// the `vllm:` prefix; `--api-key` covers only the `/v1`, `/v2`,
+/// `/inference` and `/cohere` prefixes — the poll endpoints stay
+/// auth-exempt even with the flag, but a stored token rides every
+/// request uniformly (ADR-0007: the Node-local 0600 store holds it,
+/// never config). The model name rides the families' `model_name`
+/// label; while idle no sample exists yet, so `model` stays null —
+/// never fabricated. Sleep is the one-hot `engine_sleep_state`
+/// gauge; `/health` + `/metrics` stay 200 while asleep, and polling
+/// never wakes (passive — #79's sleep/wake verbs are the management
+/// plane's, dev-mode-gated).
+pub struct VllmCollector {
+    agent: ureq::Agent,
+    base_url: String,
+    /// The Bearer credential from the Node-local 0600 store
+    /// (ADR-0007), present when the Engine runs with `--api-key`.
+    /// Read once at construction; `Secret`'s redacted Debug keeps it
+    /// out of logs, and it never rides a tick.
+    api_token: Option<Secret>,
+    line_re: Regex,
+    label_re: Regex,
+    /// Last observed metrics-disabled state; the hint logs only on
+    /// transition (a 1 Hz warn would be log spam — the additive
+    /// snapshot field carries the steady state).
+    metrics_off: Mutex<Option<bool>>,
+}
+
+/// `/version` payload: the server's version string (#50:
+/// `{"version":"0.34.0"}`).
+#[derive(Deserialize)]
+struct VllmVersion {
+    version: String,
+}
+
+impl VllmCollector {
+    /// Construct collector for vLLM at `base_url` (no trailing
+    /// slash), with per-request HTTP timeout and the store-held
+    /// Bearer token (`None` when no token is stored).
+    ///
+    /// # Errors
+    ///
+    /// Pattern compilation failure — const patterns, unreachable in
+    /// practice.
+    pub fn new(
+        base_url: &str,
+        http_timeout_s: f64,
+        api_token: Option<Secret>,
+    ) -> Result<Self, CollectorError> {
+        Ok(Self {
+            agent: http_agent(http_timeout_s),
+            base_url: base_url.to_owned(),
+            api_token,
+            line_re: Regex::new(PROM_LINE_PATTERN)?,
+            label_re: Regex::new(PROM_LABEL_PATTERN)?,
+            metrics_off: Mutex::new(None),
+        })
+    }
+
+    fn get(&self, path: &str) -> Result<Fetch, CollectorError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut request = self.agent.get(url);
+        if let Some(token) = &self.api_token {
+            // Uniform Bearer: the poll endpoints are auth-exempt even
+            // with --api-key (#50), so the header is harmless there
+            // and required wherever the flag does cover.
+            request = request.header("Authorization", format!("Bearer {}", token.expose()));
+        }
+        match request.call() {
+            Ok(mut response) => Ok(Fetch::Body(response.body_mut().read_to_string()?)),
+            Err(ureq::Error::StatusCode(code)) => Ok(Fetch::Status(code)),
+            Err(e) => Err(CollectorError::Http(e)),
+        }
+    }
+
+    /// Required GET: a non-2xx answer fails the pass (the liveness
+    /// rule); the status becomes the error.
+    fn get_required(&self, path: &str) -> Result<String, CollectorError> {
+        match self.get(path)? {
+            Fetch::Body(body) => Ok(body),
+            Fetch::Status(code) => Err(CollectorError::Http(ureq::Error::StatusCode(code))),
+        }
+    }
+
+    /// The metrics-failure hint, logged only on the transition into
+    /// the disabled state; a poisoned lock degrades the hint, never
+    /// the pass.
+    fn log_metrics_hint(&self, disabled: bool) {
+        let mut last = self
+            .metrics_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if disabled && *last != Some(true) {
+            tracing::warn!(
+                engine = self.name(),
+                "vllm /metrics is default-on (#50) and has no enable flag: \
+                 a failing endpoint degrades the tick (metrics NULL) until it answers"
+            );
+        }
+        *last = Some(disabled);
+    }
+}
+
+impl EngineCollector for VllmCollector {
+    fn name(&self) -> &'static str {
+        "vllm"
+    }
+
+    fn harvest(&self) -> Result<Harvest, CollectorError> {
+        // Liveness first — /health is the shell's connection-test
+        // probe (liveness_path); an unreachable server fails the pass
+        // here, never silently.
+        self.get_required("/health")?;
+        // Version is bonus (never fails the tick).
+        let version = match self.get("/version")? {
+            Fetch::Body(body) => serde_json::from_str::<VllmVersion>(&body)
+                .ok()
+                .map(|v| v.version)
+                .filter(|v| !v.is_empty()),
+            Fetch::Status(_) => None,
+        };
+        // /metrics is default-on with no enable flag (#50): a failing
+        // endpoint degrades — tick persists, metrics NULL, liveness
+        // up (spec #57 §Degradation) — never fails the pass.
+        let (metrics, metrics_disabled) = match self.get("/metrics")? {
+            Fetch::Body(text) => (
+                Some(parse_prometheus(&text, &self.line_re, &self.label_re)),
+                false,
+            ),
+            Fetch::Status(_) => (None, true),
+        };
+        self.log_metrics_hint(metrics_disabled);
+
+        // Sleep: one-hot gauge (awake | weights_offloaded |
+        // discard_all), registered even without the sleep flag (#50).
+        let sleep_states: HashMap<String, f64> = metrics.as_ref().map_or_else(HashMap::new, |m| {
+            m.by_label("vllm:engine_sleep_state", "sleep_state")
+        });
+        let asleep = (!sleep_states.is_empty())
+            .then(|| sleep_states.get("awake").copied().unwrap_or(0.0) < 1.0);
+        let running = metrics
+            .as_ref()
+            .and_then(|m| m.total("vllm:num_requests_running"));
+        let model_state = if asleep == Some(true) {
+            "asleep"
+        } else if running.is_some_and(|v| v > 0.0) {
+            "busy"
+        } else {
+            // No activity visibility (metrics degraded, or quiet):
+            // idle, the Ollama convention.
+            "idle"
+        };
+        let tick = build_vllm_tick(metrics.as_ref(), model_state);
+
+        // The model name rides the families' model_name label (#50);
+        // absent while idle (no samples yet) — null then.
+        let model = metrics.as_ref().and_then(|m| {
+            m.series
+                .values()
+                .flatten()
+                .find_map(|(labels, _)| labels.get("model_name").map(String::as_str))
+        });
+
+        let status = json!({
+            // Frozen monitor keys: what the dashboard reads. `engine`
+            // carries the version (ADR-0002's Basalt convention).
+            "model": model,
+            "engine": version,
+            // A server answering /health serves its single restart-
+            // static model (#50: model swap = restart).
+            "loaded": true,
+            "asleep": asleep,
+            // Additive: vLLM always knows its metrics state.
+            "metrics_disabled": metrics_disabled,
+        });
+
+        Ok(Harvest {
+            tick,
+            // No request ring exists (#50): turns stay empty.
+            turns: Vec::new(),
+            status,
+            meta: version_meta(self.name(), version),
+        })
+    }
+}
+
+/// Build the vLLM Tick from the scraped exposition. Mapping per #50's
+/// live-verified names and `docs/research/engine-metric-surfaces.md`
+/// §4: queue gauges, token totals, cache share (cached ⊆ prompt
+/// total — vllm/v1/metrics/stats.py asserts it), preemptions,
+/// spec-decode drafts. The #50-exact latency histograms (TTFT/ITL/
+/// TPOT/e2e/queue/prefill/decode/inference/render) are the quantile
+/// inputs #94 populates the nine additive columns from — the Tick
+/// carries no quantile fields yet, so they stay NULL here.
+/// Everything vLLM does not expose — hardware, KV token counts (only
+/// the % gauge), request slots, throughput gauges (absent in 0.34.0's
+/// exposition), the outcome counter `request_success_total` (GAP per
+/// the mapping doc) — stays NULL, never fabricated;
+/// `admission_rejections_total`' reasons (max_num_queued_reqs |
+/// max_num_queued_tokens) do not map 1:1 onto Basalt's four refused
+/// columns, so they stay NULL rather than guessed. `ts` stamped at
+/// harvest time.
+fn build_vllm_tick(metrics: Option<&Metrics>, model_state: &str) -> Tick {
+    let family = |name: &str| metrics.and_then(|m| m.total(name));
+    let cached = family("vllm:prompt_tokens_cached_total");
+    let prompt_total = family("vllm:prompt_tokens_total");
+    let draft_total = family("vllm:spec_decode_num_draft_tokens_total");
+    let draft_accepted = family("vllm:spec_decode_num_accepted_tokens_total");
+    Tick {
+        ts: now_secs(),
+        cache_pct: pct(cached, prompt_total),
+        preemptions_total: family("vllm:num_preemptions_total"),
+        running: family("vllm:num_requests_running"),
+        // In-flight = running (llama.cpp's convention: one gauge).
+        in_flight: family("vllm:num_requests_running"),
+        waiting: family("vllm:num_requests_waiting"),
+        draft_total,
+        draft_accepted,
+        draft_acc_pct: pct(draft_accepted, draft_total),
+        prompt_tokens_total: prompt_total,
+        generation_tokens_total: family("vllm:generation_tokens_total"),
+        model_state: Some(model_state.to_owned()),
+        ..Tick::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1395,11 +1657,13 @@ basalt_quoted \"5\"\n";
         assert_eq!(l.name(), "llama.cpp");
         let r = create("llama.cpp-router", "http://127.0.0.1:9", 3.0).expect("router");
         assert_eq!(r.name(), "llama.cpp-router");
-        // Known ids without a collector yet (#87-88): refuses until
-        // they land — honestly distinguished from an id outside the
+        let v = create("vllm", "http://127.0.0.1:9", 3.0).expect("vllm");
+        assert_eq!(v.name(), "vllm");
+        // Known id without a collector yet (#88): refuses until it
+        // lands — honestly distinguished from an id outside the
         // registry vocabulary.
         assert!(matches!(
-            create("vllm", "http://127.0.0.1:9", 3.0),
+            create("sglang", "http://127.0.0.1:9", 3.0),
             Err(CollectorError::NotImplemented(_))
         ));
         assert!(matches!(
@@ -2289,5 +2553,320 @@ basalt_quoted \"5\"\n";
         assert_eq!(s["up"], json!(false));
         assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
         assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+    /// Fake vLLM HTTP surface: routes by exact path from an
+    /// ephemeral-port server; every request's path + Authorization
+    /// header is recorded so a test can prove what a pass polled and
+    /// what credential it carried. Unrouted paths answer 404.
+    struct FakeVllm {
+        url: String,
+        requests: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    }
+
+    impl FakeVllm {
+        fn start(routes: &[(&str, u16, &str)]) -> Self {
+            let server = Server::http("127.0.0.1:0").expect("bind fake vllm");
+            let port = match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            };
+            let url = format!("http://127.0.0.1:{port}");
+            let routes: Vec<(String, u16, String)> = routes
+                .iter()
+                .map(|(u, status, body)| ((*u).to_owned(), *status, (*body).to_owned()))
+                .collect();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let logged = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    let path = request.url().to_owned();
+                    let auth = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("authorization"))
+                        .map(|h| h.value.to_string());
+                    let response = match routes.iter().find(|(u, _, _)| *u == path) {
+                        Some((_, status, body)) => {
+                            Response::from_data(body.as_bytes().to_vec()).with_status_code(*status)
+                        }
+                        None => Response::from_data(Vec::new()).with_status_code(404),
+                    };
+                    logged.lock().expect("requests lock").push((path, auth));
+                    let _ = request.respond(response);
+                }
+            });
+            Self { url, requests }
+        }
+
+        /// Requested (path, Authorization header) pairs, in order.
+        fn requests(&self) -> Vec<(String, Option<String>)> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    /// The `/metrics` exposition spelled with #50's live-verified
+    /// names: the quantile-relevant latency histograms (TTFT/ITL/TPOT/
+    /// e2e — `_bucket`/`_sum`/`_count` rows as the registry emits
+    /// them), the cache/token counters, the queue + sleep gauges
+    /// (one-hot `engine_sleep_state`), and the spec-decode family.
+    /// Values chosen so every mapped column has an obvious
+    /// expectation; `sleeping` flips the one-hot.
+    fn vllm_metrics_fixture(sleeping: bool) -> String {
+        let awake = if sleeping { 0 } else { 1 };
+        let offloaded = if sleeping { 1 } else { 0 };
+        format!(
+            "# HELP vllm:time_to_first_token_seconds Time to first token in seconds.\n\
+             vllm:time_to_first_token_seconds_bucket{{le=\"0.05\",engine=\"0\",model_name=\"Qwen3-1.7B\"}} 4\n\
+             vllm:time_to_first_token_seconds_sum{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 0.12\n\
+             vllm:time_to_first_token_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 4\n\
+             vllm:inter_token_latency_seconds_bucket{{le=\"0.05\",engine=\"0\",model_name=\"Qwen3-1.7B\"}} 40\n\
+             vllm:inter_token_latency_seconds_sum{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 1.6\n\
+             vllm:inter_token_latency_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 40\n\
+             vllm:request_time_per_output_token_seconds_bucket{{le=\"0.05\",engine=\"0\",model_name=\"Qwen3-1.7B\"}} 40\n\
+             vllm:request_time_per_output_token_seconds_sum{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 1.6\n\
+             vllm:request_time_per_output_token_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 40\n\
+             vllm:e2e_request_latency_seconds_bucket{{le=\"1.0\",engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:e2e_request_latency_seconds_sum{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 2.5\n\
+             vllm:e2e_request_latency_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:request_queue_time_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:request_prefill_time_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:request_decode_time_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:request_inference_time_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:request_render_duration_seconds_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:iteration_tokens_total_count{{engine=\"0\",model_name=\"Qwen3-1.7B\"}} 12\n\
+             vllm:request_prompt_tokens_bucket{{le=\"128\",engine=\"0\",model_name=\"Qwen3-1.7B\"}} 3\n\
+             vllm:num_requests_running 2\n\
+             vllm:num_requests_waiting 1\n\
+             vllm:num_requests_waiting_by_reason{{reason=\"capacity\"}} 1\n\
+             vllm:num_requests_waiting_by_reason{{reason=\"deferred\"}} 0\n\
+             vllm:kv_cache_usage_perc 0.42\n\
+             vllm:engine_sleep_state{{sleep_state=\"awake\"}} {awake}\n\
+             vllm:engine_sleep_state{{sleep_state=\"weights_offloaded\"}} {offloaded}\n\
+             vllm:engine_sleep_state{{sleep_state=\"discard_all\"}} 0\n\
+             vllm:prompt_tokens_total 100\n\
+             vllm:generation_tokens_total 50\n\
+             vllm:prompt_tokens_cached_total 25\n\
+             vllm:prompt_tokens_cached_by_source_total{{source=\"device\"}} 25\n\
+             vllm:prompt_tokens_by_source_total{{source=\"local_compute\"}} 75\n\
+             vllm:prefix_cache_queries_total 10\n\
+             vllm:prefix_cache_hits_total 8\n\
+             vllm:num_preemptions_total 3\n\
+             vllm:admission_rejections_total{{reason=\"max_num_queued_reqs\"}} 1\n\
+             vllm:request_success_total{{finished_reason=\"stop\"}} 9\n\
+             vllm:request_success_total{{finished_reason=\"length\"}} 1\n\
+             vllm:spec_decode_num_draft_tokens_total 20\n\
+             vllm:spec_decode_num_accepted_tokens_total 15\n"
+        )
+    }
+
+    /// The metrics-on path: #50-exact families map onto the tick
+    /// superset; everything vLLM does not expose (hardware, KV token
+    /// counts, request slots, outcome counters) stays NULL — never
+    /// fabricated. The plan's three endpoints are exactly what a pass
+    /// polls, and with no stored token no request carries an
+    /// Authorization header.
+    #[test]
+    fn vllm_harvest_maps_the_superset_and_nulls_the_gaps() {
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 200, &vllm_metrics_fixture(false)),
+        ]);
+        let collector = VllmCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+
+        let t = &h.tick;
+        assert_eq!(t.running, Some(2.0));
+        assert_eq!(t.in_flight, Some(2.0));
+        assert_eq!(t.waiting, Some(1.0));
+        assert_eq!(t.prompt_tokens_total, Some(100.0));
+        assert_eq!(t.generation_tokens_total, Some(50.0));
+        // cached ⊆ prompt total: 25/100.
+        assert_eq!(t.cache_pct, Some(25.0));
+        assert_eq!(t.preemptions_total, Some(3.0));
+        assert_eq!(t.draft_total, Some(20.0));
+        assert_eq!(t.draft_accepted, Some(15.0));
+        assert_eq!(t.draft_acc_pct, Some(75.0));
+        assert_eq!(t.model_state.as_deref(), Some("busy"));
+        // Gaps: no KV token counts (only the % gauge), no hardware,
+        // no slots, no mapped outcome counter, no uptime, no
+        // throughput gauges (absent in 0.34.0's exposition, #50).
+        assert_eq!(t.kv_used, None);
+        assert_eq!(t.kv_capacity, None);
+        assert_eq!(t.gpu_used, None);
+        assert_eq!(t.slots, None);
+        assert_eq!(t.requests_total, None);
+        assert_eq!(t.uptime_s, None);
+        assert_eq!(t.prefill_tok_s, None);
+
+        // The plan's three endpoints, in order, no Authorization.
+        let requests = fake.requests();
+        let paths: Vec<&str> = requests.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["/health", "/version", "/metrics"]);
+        assert!(requests.iter().all(|(_, auth)| auth.is_none()));
+
+        // Status: model from the families' model_name label, version
+        // in `engine` (ADR-0002 convention), metrics enabled.
+        assert_eq!(h.status["model"], json!("Qwen3-1.7B"));
+        assert_eq!(h.status["engine"], json!("0.34.0"));
+        assert_eq!(h.status["loaded"], json!(true));
+        assert_eq!(h.status["asleep"], json!(false));
+        assert_eq!(h.status["metrics_disabled"], json!(false));
+        assert_eq!(h.turns.len(), 0);
+    }
+
+    /// A sleeping engine (#50: dev-mode sleep; /health + /metrics stay
+    /// 200 while asleep): the one-hot gauge flips, the tick reads
+    /// `asleep`, and polling still succeeds — the collector never
+    /// wakes (passive polling; #79's wake verbs are the management
+    /// plane's).
+    #[test]
+    fn vllm_sleeping_engine_reads_asleep() {
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 200, &vllm_metrics_fixture(true)),
+        ]);
+        let collector = VllmCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.tick.model_state.as_deref(), Some("asleep"));
+        assert_eq!(h.status["asleep"], json!(true));
+        // Sleep does not hide the state gauges: running still maps.
+        assert_eq!(h.tick.running, Some(2.0));
+    }
+
+    /// With a token in the Node-local 0600 store (ADR-0007), every
+    /// request carries `Authorization: Bearer <token>` — the token is
+    /// read from the store, never config, never logged.
+    #[test]
+    fn vllm_bearer_token_rides_every_request_from_the_store() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = crate::secrets::NodeSecrets::open(dir.path());
+        store
+            .put_engine_token("vllm", &crate::secrets::Secret::new("tok-123"))
+            .expect("put token");
+        let token = store
+            .engine_token("vllm")
+            .expect("read token")
+            .expect("present");
+
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 200, &vllm_metrics_fixture(false)),
+        ]);
+        let collector = VllmCollector::new(&fake.url, 3.0, Some(token)).expect("collector");
+        collector.harvest().expect("harvest");
+
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, auth)| auth.as_deref() == Some("Bearer tok-123"))
+        );
+    }
+
+    /// A failing `/metrics` degrades, never fails the pass (spec #57
+    /// §Degradation): the tick persists with metrics NULL and the
+    /// additive hint, liveness stays up. vLLM's /metrics is
+    /// default-on with no enable flag (#50), so the hint carries no
+    /// flag.
+    #[test]
+    fn vllm_metrics_failure_degrades_with_a_hint() {
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 500, ""),
+        ]);
+        let collector = VllmCollector::new(&fake.url, 3.0, None).expect("collector");
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.tick.running, None);
+        assert_eq!(h.tick.model_state.as_deref(), Some("idle"));
+        assert_eq!(h.status["metrics_disabled"], json!(true));
+
+        // Liveness stays up through the poller; the tick persists.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["vllm"]).expect("open"),
+        );
+        let poller = Poller::new(
+            vec![Box::new(
+                VllmCollector::new(&fake.url, 3.0, None).expect("collector"),
+            )],
+            Arc::clone(&store),
+            1.0,
+        );
+        poller.poll_once();
+        assert_eq!(poller.snapshot()["up"], json!(true));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+
+    #[test]
+    fn vllm_health_down_is_detected_by_the_poller() {
+        // Bind an ephemeral port, then release it: connections refuse.
+        let port = {
+            let server = Server::http("127.0.0.1:0").expect("bind");
+            match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            }
+        };
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["vllm"]).expect("open"),
+        );
+        let collector =
+            VllmCollector::new(&format!("http://127.0.0.1:{port}"), 0.5, None).expect("collector");
+        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(false));
+        assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+
+    /// The pass records the engine version in the store's meta table
+    /// (`engine_version:<id>`, spec #57 churn guard), and the frozen
+    /// monitor keys surface it in the snapshot.
+    #[test]
+    fn vllm_poll_records_engine_version_in_meta() {
+        let fake = FakeVllm::start(&[
+            ("/health", 200, ""),
+            ("/version", 200, r#"{"version":"0.34.0"}"#),
+            ("/metrics", 200, &vllm_metrics_fixture(false)),
+        ]);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("monitor.db");
+        let store = Arc::new(Store::open(&db_path, "test-node", &["vllm"]).expect("open"));
+        let poller = Poller::new(
+            vec![Box::new(
+                VllmCollector::new(&fake.url, 3.0, None).expect("collector"),
+            )],
+            Arc::clone(&store),
+            1.0,
+        );
+        poller.poll_once();
+
+        // Meta table: the version row landed (read directly — the
+        // table is the observable seam; parity whitelists it,
+        // ADR-0002).
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'engine_version:vllm'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("version row");
+        assert_eq!(version, "0.34.0");
+
+        // Snapshot: the frozen monitor keys carry vLLM's state.
+        let s = poller.snapshot();
+        assert_eq!(s["engine"], json!("0.34.0"));
+        assert_eq!(s["model"], json!("Qwen3-1.7B"));
+        assert_eq!(s["loaded"], json!(true));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
     }
 }
