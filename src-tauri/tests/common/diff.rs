@@ -205,6 +205,11 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
         // run-dependent like the liveness map; no verbs execute during
         // capture, and the feed's contract is unit-tested in server.rs.
         extra.insert("audit");
+        // #86/spec #57 §Degradation: the additive `metrics_disabled`
+        // monitor hint — null for Engines that report nothing (the
+        // parity capture's Basalt stub among them); a metrics-off
+        // Engine degrades in its own state, never into a parity diff.
+        extra.insert("metrics_disabled");
         for doc in [&mut *a, &mut *b] {
             if let Some(tick) = doc.get_mut("tick") {
                 strip_obj_key(tick, "node");

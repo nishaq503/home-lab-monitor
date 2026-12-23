@@ -5,7 +5,7 @@
 //! `/api/tags`, `/api/version` — lives here; store and future server
 //! stay engine-agnostic. [`EngineCollector`] is the trait runtime
 //! registry ([`create`]) selects from; registered impls:
-//! [`BasaltCollector`], [`OllamaCollector`].
+//! [`BasaltCollector`], [`OllamaCollector`], [`LlamaCollector`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -77,16 +77,17 @@ pub enum CollectorError {
     /// Engine id outside registry vocabulary.
     #[error("unknown engine \"{0}\"")]
     UnknownEngine(String),
-    /// Known engine id whose collector has not landed yet (#86-88):
+    /// Known engine id whose collector has not landed yet (#87-88):
     /// the run refuses at startup naming the Engine — a declared
     /// Engine is never silently dropped (ticket #60's rule).
-    #[error("collector for engine \"{0}\" has not landed yet (#86-88)")]
+    #[error("collector for engine \"{0}\" has not landed yet (#87-88)")]
     NotImplemented(String),
 }
 
 /// Known engine ids (spec #57 registry): the `--engine` and `[[engines]]`
 /// vocabulary. The config layer validates against this list; collectors
-/// exist for `basalt` and `ollama`; #86–88 land the rest.
+/// exist for `basalt`, `ollama` and `llama.cpp` (both modes); #87–88
+/// land the rest.
 pub const ENGINES: &[&str] = &[
     "basalt",
     "ollama",
@@ -113,13 +114,14 @@ pub fn liveness_path(engine: &str) -> Option<&'static str> {
 }
 
 /// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
-/// registry; [`BasaltCollector`] and [`OllamaCollector`] registered).
+/// registry; [`BasaltCollector`], [`OllamaCollector`] and
+/// [`LlamaCollector`] registered).
 ///
 /// # Errors
 ///
 /// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`],
 /// [`CollectorError::NotImplemented`] for known ids whose collector has
-/// not landed yet (#86–88), or pattern compilation failure (const
+/// not landed yet (#87–88), or pattern compilation failure (const
 /// patterns — unreachable in practice).
 pub fn create(
     engine: &str,
@@ -129,6 +131,8 @@ pub fn create(
     match engine {
         "basalt" => Ok(Box::new(BasaltCollector::new(url, http_timeout_s)?)),
         "ollama" => Ok(Box::new(OllamaCollector::new(url, http_timeout_s))),
+        "llama.cpp" => Ok(Box::new(LlamaCollector::new(url, http_timeout_s, false)?)),
+        "llama.cpp-router" => Ok(Box::new(LlamaCollector::new(url, http_timeout_s, true)?)),
         other if ENGINES.contains(&other) => Err(CollectorError::NotImplemented(other.to_owned())),
         other => Err(CollectorError::UnknownEngine(other.to_owned())),
     }
@@ -208,8 +212,11 @@ impl EnginePoller {
 
     /// The frozen `/api/snapshot` `monitor` payload's fields from this
     /// Engine's state: liveness plus last fully successful pass's
-    /// status fields — exactly Python-era `Collector.snapshot()` keys;
-    /// status fields absent from payload are null.
+    /// status fields — the Python-era `Collector.snapshot()` keys plus
+    /// the additive `metrics_disabled` (spec #57 §Degradation: an
+    /// Engine whose metrics endpoint is off surfaces the hint here;
+    /// null for Engines that report nothing); status fields absent
+    /// from the payload are null.
     fn monitor_fields(&self) -> Value {
         let g = self.lock_state();
         let age_s = g.last_ok_at.map(|t| now_secs() - t);
@@ -228,6 +235,7 @@ impl EnginePoller {
             "concurrency": field("concurrency"),
             "activity": field("activity"),
             "context": field("context"),
+            "metrics_disabled": field("metrics_disabled"),
         })
     }
 
@@ -831,6 +839,408 @@ impl EngineCollector for OllamaCollector {
     }
 }
 
+/// llama.cpp's collector, both modes of one Engine (#86, spec #57 poll
+/// plan, source #49): **standalone** (`--metrics`' `/metrics`, `/props`,
+/// `/health`) and **router** (`GET /models` catalog, then per loaded
+/// model `/metrics?model={id}&autoload=false` + `/props?model={id}`).
+/// The mode is the configured engine id — `llama.cpp` vs
+/// `llama.cpp-router` (#79's process-cmdline marker rule stays in the
+/// verb adapters, where the management plane needs it; the collector's
+/// seam is HTTP, and the registry vocabulary already names the mode).
+///
+/// Live-verified facts baked in (build 12977, #49 + upstream source):
+/// the registry prefixes every family with `llamacpp:` (15 families,
+/// no histograms); metrics are **off by default** — `/metrics` answers
+/// 501, a degradation (state gauge + NULL metrics + hint), never a
+/// CRITICAL; the router **autoloads on GET** (#23096), so EVERY
+/// router scrape carries `?autoload=false` and a 400 means the model
+/// is not loaded → skip it. A scrape of a *sleeping* child still
+/// wakes it (the wake rides the child's task queue, past the router's
+/// autoload check) — docs/future-work.md.
+pub struct LlamaCollector {
+    agent: ureq::Agent,
+    base_url: String,
+    /// Configured as `llama.cpp-router`: catalog + per-model scraping.
+    router: bool,
+    line_re: Regex,
+    label_re: Regex,
+    /// Last observed metrics-disabled state; the hint logs only on
+    /// transition (a 1 Hz warn would be log spam — the additive
+    /// snapshot field carries the steady state).
+    metrics_off: Mutex<Option<bool>>,
+}
+
+/// The llama-server flag that enables the metrics endpoint — the hint
+///'s "engine flag to enable" (spec #57 §Degradation).
+const LLAMA_METRICS_FLAG: &str = "--metrics";
+
+/// The exposition namespace build 12977's registry prefixes every
+/// family with (`llamacpp:prompt_tokens_total`, pinned by upstream's
+/// `test_metrics.py`); stripped at parse so bare registry spellings
+/// match too.
+const LLAMA_NAMESPACE: &str = "llamacpp:";
+
+/// GET outcome: the 2xx body, or the response's status code — ureq
+/// surfaces 4xx/5xx as `Error::StatusCode` and drops the body, and the
+/// code is the whole signal here (400 = model not loaded, 501 =
+/// metrics off).
+enum Fetch {
+    Body(String),
+    Status(u16),
+}
+
+impl LlamaCollector {
+    /// Construct collector for llama.cpp at `base_url` (no trailing
+    /// slash), with per-request HTTP timeout; `router` selects the
+    /// router-mode plan (`llama.cpp-router` id).
+    ///
+    /// # Errors
+    ///
+    /// Pattern compilation failure — const patterns, unreachable in practice.
+    pub fn new(base_url: &str, http_timeout_s: f64, router: bool) -> Result<Self, CollectorError> {
+        let agent = http_agent(http_timeout_s);
+        Ok(Self {
+            agent,
+            base_url: base_url.to_owned(),
+            router,
+            line_re: Regex::new(PROM_LINE_PATTERN)?,
+            label_re: Regex::new(PROM_LABEL_PATTERN)?,
+            metrics_off: Mutex::new(None),
+        })
+    }
+
+    fn get(&self, path: &str) -> Result<Fetch, CollectorError> {
+        // Model ids ride the query raw: HF-style ids (`org/repo:quant`)
+        // use only query-legal characters, the way the router's own
+        // clients address them.
+        let url = format!("{}{}", self.base_url, path);
+        match self.agent.get(url).call() {
+            Ok(mut response) => Ok(Fetch::Body(response.body_mut().read_to_string()?)),
+            Err(ureq::Error::StatusCode(code)) => Ok(Fetch::Status(code)),
+            Err(e) => Err(CollectorError::Http(e)),
+        }
+    }
+
+    /// Required GET: a non-2xx answer fails the pass (Basalt's
+    /// required-endpoint rule); the status becomes the error.
+    fn get_required(&self, path: &str) -> Result<String, CollectorError> {
+        match self.get(path)? {
+            Fetch::Body(body) => Ok(body),
+            Fetch::Status(code) => Err(CollectorError::Http(ureq::Error::StatusCode(code))),
+        }
+    }
+
+    fn get_json_required<T: DeserializeOwned>(&self, path: &str) -> Result<T, CollectorError> {
+        Ok(serde_json::from_str(&self.get_required(path)?)?)
+    }
+
+    /// Best-effort JSON GET: any failure (status or malformed body) is
+    /// `None` — the bonus-endpoint rule never fails the tick.
+    fn get_json(&self, path: &str) -> Result<Option<Value>, CollectorError> {
+        match self.get(path)? {
+            Fetch::Body(body) => Ok(serde_json::from_str(&body).ok()),
+            Fetch::Status(_) => Ok(None),
+        }
+    }
+
+    /// Parse one exposition and strip the namespace prefix, so family
+    /// lookups match either spelling.
+    fn parse_metrics(&self, text: &str) -> Metrics {
+        let mut metrics = parse_prometheus(text, &self.line_re, &self.label_re);
+        metrics.series = metrics
+            .series
+            .into_iter()
+            .map(|(name, rows)| {
+                (
+                    name.strip_prefix(LLAMA_NAMESPACE)
+                        .unwrap_or(&name)
+                        .to_owned(),
+                    rows,
+                )
+            })
+            .collect();
+        metrics
+    }
+
+    /// The metrics-off hint, logged only on the transition into the
+    /// disabled state (the steady state rides the additive snapshot
+    /// field; a 1 Hz warn would be log spam); a poisoned lock degrades
+    /// the hint, never the pass.
+    fn log_metrics_hint(&self, disabled: Option<bool>) {
+        let mut last = self
+            .metrics_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if disabled == Some(true) && *last != Some(true) {
+            tracing::warn!(
+                engine = self.name(),
+                "llama.cpp metrics endpoint disabled; start llama-server with {LLAMA_METRICS_FLAG} to enable"
+            );
+        }
+        *last = disabled;
+    }
+
+    fn harvest_standalone(&self) -> Result<Harvest, CollectorError> {
+        // Liveness first — the shell's connection test probes the same
+        // path; an unreachable server fails the pass here.
+        self.get_required("/health")?;
+        // Identity and version are bonus (never fail the tick).
+        let props = self.get_json("/props")?;
+        let model_path = str_field(props.as_ref(), "model_path");
+        let version = str_field(props.as_ref(), "build_info");
+
+        let mut models = Vec::new();
+        let metrics_disabled = match self.get("/metrics")? {
+            Fetch::Body(text) => {
+                models.push(self.parse_metrics(&text));
+                Some(false)
+            }
+            // 501: metrics off by default — degrade, never fail (#49).
+            Fetch::Status(501) => Some(true),
+            Fetch::Status(code) => {
+                return Err(CollectorError::Http(ureq::Error::StatusCode(code)));
+            }
+        };
+        self.log_metrics_hint(metrics_disabled);
+
+        let state = if total_sum(&models, "requests_processing").is_some_and(|v| v > 0.0) {
+            "busy"
+        } else {
+            // Metrics off (or quiet): the server serves its model with
+            // no activity visibility — idle, the Ollama convention.
+            "idle"
+        };
+        let tick = build_llama_tick(&models, state);
+
+        let mut status = json!({
+            // A standalone server that answers /health serves its model.
+            "model": model_path,
+            "engine": version,
+            "loaded": true,
+        });
+        add_metrics_hint(&mut status, metrics_disabled);
+
+        Ok(Harvest {
+            tick,
+            turns: Vec::new(),
+            status,
+            meta: version_meta(self.name(), version),
+        })
+    }
+
+    fn harvest_router(&self) -> Result<Harvest, CollectorError> {
+        // The catalog is the liveness probe — the shell's connection
+        // test probes the same path.
+        let catalog: Value = self.get_json_required("/models")?;
+        // Lenient catalog: entries without a usable id/state are
+        // dropped; a 200 with an unexpected shape reads as no models.
+        let catalog_models: Vec<(String, String)> = catalog
+            .get("data")
+            .and_then(Value::as_array)
+            .map_or_default(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|m| {
+                        let id = m.get("id").and_then(Value::as_str)?.to_owned();
+                        let state = m
+                            .get("status")
+                            .and_then(|s| s.get("value"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unloaded")
+                            .to_owned();
+                        Some((id, state))
+                    })
+                    .collect()
+            });
+
+        let mut scraped: Vec<Metrics> = Vec::new();
+        let mut rows: Vec<Value> = Vec::with_capacity(catalog_models.len());
+        let mut any_loaded = false;
+        let mut any_loading = false;
+        let mut metrics_off = false;
+        let mut version = None;
+        for (id, state) in &catalog_models {
+            let mut row = json!({ "id": id, "state": state });
+            if state == "loaded" {
+                any_loaded = true;
+                // EVERY router scrape carries ?autoload=false: a scrape
+                // must never load a model (autoload-on-GET, #23096).
+                match self.get(&format!("/metrics?model={id}&autoload=false"))? {
+                    Fetch::Body(text) => {
+                        scraped.push(self.parse_metrics(&text));
+                        // The child's props: identity + context, bonus.
+                        if let Some(props) =
+                            self.get_json(&format!("/props?model={id}&autoload=false"))?
+                        {
+                            if let Some(path) = str_field(Some(&props), "model_path") {
+                                row["model_path"] = json!(path);
+                            }
+                            if let Some(ctx) = props.get("n_ctx") {
+                                row["n_ctx"] = ctx.clone();
+                            }
+                            if version.is_none() {
+                                version = str_field(Some(&props), "build_info");
+                            }
+                        }
+                    }
+                    // 400: not loaded (raced an unload, or gone from
+                    // the catalog) — skip; 501: metrics off engine-wide.
+                    Fetch::Status(400) => {}
+                    Fetch::Status(501) => metrics_off = true,
+                    // A sick child degrades its own row, never the pass.
+                    Fetch::Status(_) => {}
+                }
+            } else if state == "loading" {
+                any_loading = true;
+            }
+            rows.push(row);
+        }
+
+        let metrics_disabled = if metrics_off {
+            Some(true)
+        } else if scraped.is_empty() {
+            // No loaded model scraped: no evidence either way.
+            None
+        } else {
+            Some(false)
+        };
+        self.log_metrics_hint(metrics_disabled);
+
+        let state = if any_loaded {
+            if total_sum(&scraped, "requests_processing").is_some_and(|v| v > 0.0) {
+                "busy"
+            } else {
+                "idle"
+            }
+        } else if any_loading {
+            "loading"
+        } else {
+            "unloaded"
+        };
+        let tick = build_llama_tick(&scraped, state);
+
+        let mut status = json!({
+            "model": catalog_models.iter().find(|(_, s)| s == "loaded").map(|(id, _)| id.as_str()),
+            "engine": version,
+            "loaded": any_loaded,
+            // Additive: per-loaded-model state, catalog order.
+            "models": rows,
+        });
+        add_metrics_hint(&mut status, metrics_disabled);
+
+        Ok(Harvest {
+            tick,
+            turns: Vec::new(),
+            status,
+            meta: version_meta(self.name(), version),
+        })
+    }
+}
+
+impl EngineCollector for LlamaCollector {
+    fn name(&self) -> &'static str {
+        if self.router {
+            "llama.cpp-router"
+        } else {
+            "llama.cpp"
+        }
+    }
+
+    fn harvest(&self) -> Result<Harvest, CollectorError> {
+        if self.router {
+            self.harvest_router()
+        } else {
+            self.harvest_standalone()
+        }
+    }
+}
+
+/// Cross-model total: the sum of each scraped model's family value
+/// (every llama.cpp family is unlabeled); None when no model exposed it.
+fn total_sum(models: &[Metrics], family: &str) -> Option<f64> {
+    let values: Vec<f64> = models.iter().filter_map(|m| m.total(family)).collect();
+    (!values.is_empty()).then(|| values.iter().copied().sum())
+}
+
+/// Cross-model high-water: the maximum — `n_tokens_max` is a per-model
+/// high-water mark, and summing those would mean nothing.
+fn total_max(models: &[Metrics], family: &str) -> Option<f64> {
+    models
+        .iter()
+        .filter_map(|m| m.total(family))
+        .max_by(f64::total_cmp)
+}
+
+/// Build the llama.cpp Tick from the scraped models (standalone: one,
+/// router: the loaded ones). Mapping per
+/// `docs/research/engine-metric-surfaces.md`: throughput gauges, token
+/// totals, cache hit ratio via cached/(cached+total), queue gauges,
+/// high-water KV, draft family; the GAP families have no Basalt
+/// column, and everything unexposed stays NULL. `ts` stamped at
+/// harvest time.
+fn build_llama_tick(models: &[Metrics], model_state: &str) -> Tick {
+    let cached = total_sum(models, "prompt_tokens_cached_total");
+    let prompt_total = total_sum(models, "prompt_tokens_total");
+    let cache_whole = match (cached, prompt_total) {
+        (Some(cached), Some(total)) => Some(cached + total),
+        _ => None,
+    };
+    let draft_total = total_sum(models, "spec_decode_num_draft_tokens_total");
+    let draft_accepted = total_sum(models, "spec_decode_num_accepted_tokens_total");
+    Tick {
+        ts: now_secs(),
+        // live speeds (average-throughput gauges)
+        prefill_tok_s: total_sum(models, "prompt_tokens_seconds"),
+        decode_tok_s: total_sum(models, "predicted_tokens_seconds"),
+        // KV high-water only: llama.cpp exposes no used/capacity gauge
+        kv_peak: total_max(models, "n_tokens_max"),
+        cache_pct: pct(cached, cache_whole),
+        // queue
+        running: total_sum(models, "requests_processing"),
+        in_flight: total_sum(models, "requests_processing"),
+        waiting: total_sum(models, "requests_deferred"),
+        // preemption: newer builds only (absent in 12977 → NULL)
+        preemptions_total: total_sum(models, "kv_preemptions_total"),
+        // token totals
+        prompt_tokens_total: prompt_total,
+        generation_tokens_total: total_sum(models, "tokens_predicted_total"),
+        // drafting
+        draft_total,
+        draft_accepted,
+        draft_acc_pct: pct(draft_accepted, draft_total),
+        // state
+        model_state: Some(model_state.to_owned()),
+        ..Tick::default()
+    }
+}
+
+/// Non-empty string field of an optional JSON object.
+fn str_field(obj: Option<&Value>, key: &str) -> Option<String> {
+    obj.and_then(|o| o.get(key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// The metrics-off hint's additive status keys: `metrics_disabled`
+/// whenever known, the enable flag alongside it when disabled.
+fn add_metrics_hint(status: &mut Value, disabled: Option<bool>) {
+    if let Some(off) = disabled {
+        status["metrics_disabled"] = json!(off);
+        if off {
+            status["metrics_enable_flag"] = json!(LLAMA_METRICS_FLAG);
+        }
+    }
+}
+
+/// The version meta entry (spec #57 churn guard), when a version was
+/// read this pass.
+fn version_meta(engine: &str, version: Option<String>) -> Vec<(String, String)> {
+    version
+        .map(|v| vec![(format!("engine_version:{engine}"), v)])
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,11 +1391,15 @@ basalt_quoted \"5\"\n";
         assert_eq!(c.name(), "basalt");
         let o = create("ollama", "http://127.0.0.1:9", 3.0).expect("ollama");
         assert_eq!(o.name(), "ollama");
-        // Known ids without a collector yet (#86-88): refuses until
+        let l = create("llama.cpp", "http://127.0.0.1:9", 3.0).expect("llama.cpp");
+        assert_eq!(l.name(), "llama.cpp");
+        let r = create("llama.cpp-router", "http://127.0.0.1:9", 3.0).expect("router");
+        assert_eq!(r.name(), "llama.cpp-router");
+        // Known ids without a collector yet (#87-88): refuses until
         // they land — honestly distinguished from an id outside the
         // registry vocabulary.
         assert!(matches!(
-            create("llama.cpp", "http://127.0.0.1:9", 3.0),
+            create("vllm", "http://127.0.0.1:9", 3.0),
             Err(CollectorError::NotImplemented(_))
         ));
         assert!(matches!(
@@ -1485,5 +1899,395 @@ basalt_quoted \"5\"\n";
         assert_eq!(s["model"], json!("qwen3:1.7b"));
         assert_eq!(s["loaded"], json!(true));
         assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+    /// Fake llama.cpp HTTP surface: routes by exact request URL (path +
+    /// query — router scrapes are query-routed) from an ephemeral-port
+    /// server; every requested URL is recorded so a test can prove what
+    /// a pass polled and what each scrape carried. Unrouted paths answer
+    /// 404 — the absent `/metrics` of a metrics-off engine is a 501
+    /// route, never a missing one.
+    struct FakeLlama {
+        url: String,
+        urls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeLlama {
+        fn start(routes: &[(&str, u16, &str)]) -> Self {
+            let server = Server::http("127.0.0.1:0").expect("bind fake llama.cpp");
+            let port = match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            };
+            let url = format!("http://127.0.0.1:{port}");
+            let routes: Vec<(String, u16, String)> = routes
+                .iter()
+                .map(|(u, status, body)| ((*u).to_owned(), *status, (*body).to_owned()))
+                .collect();
+            let urls = Arc::new(Mutex::new(Vec::new()));
+            let logged = Arc::clone(&urls);
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    let url = request.url().to_owned();
+                    logged.lock().expect("urls lock").push(url.clone());
+                    let response = match routes.iter().find(|(u, _, _)| *u == url) {
+                        Some((_, status, body)) => {
+                            Response::from_data(body.as_bytes().to_vec()).with_status_code(*status)
+                        }
+                        None => Response::from_data(Vec::new()).with_status_code(404),
+                    };
+                    let _ = request.respond(response);
+                }
+            });
+            Self { url, urls }
+        }
+
+        /// Requested URLs (path + query), in order.
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().expect("urls lock").clone()
+        }
+    }
+
+    /// The 15-family `/metrics` exposition of build 12977 — the family
+    /// list upstream's `tools/server/tests/unit/test_metrics.py` pins,
+    /// spelled as the running registry emits them (`llamacpp:` prefix).
+    /// Values chosen so every mapped column has an obvious expectation.
+    fn metrics_fixture(processing: f64, deferred: f64) -> String {
+        format!(
+            "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n\
+             # TYPE llamacpp:prompt_tokens_total counter\n\
+             llamacpp:prompt_tokens_total 1000\n\
+             llamacpp:prompt_tokens_cached_total 250\n\
+             llamacpp:prompt_seconds_total 12.5\n\
+             llamacpp:tokens_predicted_total 500\n\
+             llamacpp:tokens_predicted_seconds_total 40\n\
+             llamacpp:n_decode_total 120\n\
+             llamacpp:n_tokens_max 2048\n\
+             llamacpp:spec_decode_num_draft_tokens_total 80\n\
+             llamacpp:spec_decode_num_accepted_tokens_total 60\n\
+             llamacpp:spec_decode_num_drafts_total 30\n\
+             llamacpp:prompt_tokens_seconds 80\n\
+             llamacpp:predicted_tokens_seconds 12.5\n\
+             llamacpp:requests_processing {processing}\n\
+             llamacpp:requests_deferred {deferred}\n\
+             llamacpp:n_busy_slots_per_decode 1.75\n"
+        )
+    }
+
+    /// Standalone `/props` fixture (build_info + model identity).
+    fn props_fixture() -> Value {
+        json!({
+            "build_info": "b12977-1579b02545",
+            "model_path": "/srv/models/qwen3-1.7b-q4_k_m.gguf",
+            "endpoint_metrics": true,
+            "n_ctx": 40960,
+            "total_slots": 4
+        })
+    }
+
+    /// Router `GET /models` catalog fixture: one loaded, one unloaded,
+    /// one loading — the live shape's `data[]` wrapper with per-model
+    /// `status.value`.
+    fn router_models_fixture() -> Value {
+        json!({"data": [
+            {"id": "qwen3-1.7b", "status": {"value": "loaded",
+                "args": ["/usr/bin/llama-server", "--port", "0", "--alias", "qwen3-1.7b"]}},
+            {"id": "smollm2-135m", "status": {"value": "unloaded"}},
+            {"id": "qwen4-35b", "status": {"value": "loading"}}
+        ]})
+    }
+
+    /// Per-loaded-model `/props?model=` fixture (the proxied child's
+    /// props: identity, context, build).
+    fn router_props_fixture() -> Value {
+        json!({
+            "build_info": "b12977-1579b02545",
+            "model_path": "/srv/models/qwen3-1.7b.gguf",
+            "n_ctx": 4096,
+            "endpoint_metrics": true
+        })
+    }
+
+    /// Standalone maps the 15 families onto the superset (spec #57 poll
+    /// plan, `docs/research/engine-metric-surfaces.md`): the two
+    /// throughput gauges, token totals, the cache hit ratio via the
+    /// documented cached/(cached+total) derivation, queue gauges,
+    /// high-water KV, draft family. The GAP families
+    /// (prompt_seconds_total, tokens_predicted_seconds_total,
+    /// n_decode_total, n_busy_slots_per_decode, spec_decode_num_drafts_total)
+    /// have no Basalt column and land nowhere; everything the engine
+    /// does not expose stays NULL.
+    #[test]
+    fn llama_standalone_maps_the_fifteen_families() {
+        let fake = FakeLlama::start(&[
+            ("/health", 200, r#"{"status":"ok"}"#),
+            ("/props", 200, &props_fixture().to_string()),
+            ("/metrics", 200, &metrics_fixture(2.0, 1.0)),
+        ]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, false).expect("collector");
+        let h = collector.harvest().expect("harvest");
+
+        assert!(h.tick.ts > 0.0);
+        assert_eq!(h.tick.prefill_tok_s, Some(80.0));
+        assert_eq!(h.tick.decode_tok_s, Some(12.5));
+        assert_eq!(h.tick.prompt_tokens_total, Some(1000.0));
+        assert_eq!(h.tick.generation_tokens_total, Some(500.0));
+        // 250 cached of 250 + 1000 processed.
+        assert_eq!(h.tick.cache_pct, Some(20.0));
+        assert_eq!(h.tick.running, Some(2.0));
+        assert_eq!(h.tick.in_flight, Some(2.0));
+        assert_eq!(h.tick.waiting, Some(1.0));
+        assert_eq!(h.tick.kv_peak, Some(2048.0));
+        assert_eq!(h.tick.draft_total, Some(80.0));
+        assert_eq!(h.tick.draft_accepted, Some(60.0));
+        assert_eq!(h.tick.draft_acc_pct, Some(75.0));
+        assert_eq!(h.tick.model_state.as_deref(), Some("busy"));
+
+        // GAP families and every unexposed column: NULL, never fabricated.
+        assert_eq!(h.tick.max_context, None);
+        assert_eq!(h.tick.kv_used, None);
+        assert_eq!(h.tick.kv_capacity, None);
+        assert_eq!(h.tick.gpu_used, None);
+        assert_eq!(h.tick.slots, None);
+        assert_eq!(h.tick.uptime_s, None);
+        assert_eq!(h.tick.requests_total, None);
+        // kv_preemptions_total exists only on newer builds: absent here.
+        assert_eq!(h.tick.preemptions_total, None);
+
+        // Status: frozen keys from /props; metrics known and enabled.
+        assert_eq!(
+            h.status["model"],
+            json!("/srv/models/qwen3-1.7b-q4_k_m.gguf")
+        );
+        assert_eq!(h.status["engine"], json!("b12977-1579b02545"));
+        assert_eq!(h.status["loaded"], json!(true));
+        assert_eq!(h.status["metrics_disabled"], json!(false));
+        assert_eq!(
+            h.meta,
+            vec![(
+                "engine_version:llama.cpp".to_owned(),
+                "b12977-1579b02545".to_owned()
+            )]
+        );
+        assert!(h.turns.is_empty());
+    }
+
+    /// Metrics off by default (build 12977 answers `/metrics` with 501,
+    /// "Start it with `--metrics`"): the pass still lands — state gauge,
+    /// metrics NULL, liveness up — and the degradation hint rides the
+    /// additive status keys with the engine flag to enable. Never an
+    /// error, never a CRITICAL (spec #57 §Degradation).
+    #[test]
+    fn llama_standalone_metrics_off_degrades_with_a_hint() {
+        let fake = FakeLlama::start(&[
+            ("/health", 200, r#"{"status":"ok"}"#),
+            ("/props", 200, &props_fixture().to_string()),
+            (
+                "/metrics",
+                501,
+                r#"{"error":{"message":"This server does not support metrics endpoint. Start it with `--metrics`"}}"#,
+            ),
+        ]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, false).expect("collector");
+        let h = collector.harvest().expect("harvest survives metrics-off");
+
+        // State gauge lands (server serves its model; no activity
+        // visibility reads idle — the Ollama convention), metrics NULL.
+        assert_eq!(h.tick.model_state.as_deref(), Some("idle"));
+        assert_eq!(h.tick.prefill_tok_s, None);
+        assert_eq!(h.tick.decode_tok_s, None);
+        assert_eq!(h.tick.prompt_tokens_total, None);
+        assert_eq!(h.tick.kv_peak, None);
+
+        // The hint: additive snapshot keys + the flag to enable.
+        assert_eq!(h.status["metrics_disabled"], json!(true));
+        assert_eq!(h.status["metrics_enable_flag"], json!("--metrics"));
+        // Identity still lands from /props.
+        assert_eq!(h.status["engine"], json!("b12977-1579b02545"));
+        assert_eq!(
+            h.status["model"],
+            json!("/srv/models/qwen3-1.7b-q4_k_m.gguf")
+        );
+    }
+
+    /// The degradation hint surfaces as an additive snapshot field: the
+    /// monitor payload carries `metrics_disabled`, and the degraded
+    /// Engine still reads up with its tick persisted.
+    #[test]
+    fn llama_metrics_disabled_surfaces_in_the_snapshot() {
+        let fake = FakeLlama::start(&[
+            ("/health", 200, r#"{"status":"ok"}"#),
+            ("/props", 200, &props_fixture().to_string()),
+            ("/metrics", 501, "{}"),
+        ]);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["llama.cpp"]).expect("open"),
+        );
+        let collector = LlamaCollector::new(&fake.url, 3.0, false).expect("collector");
+        let poller = Poller::new(vec![Box::new(collector)], Arc::clone(&store), 1.0);
+        poller.poll_once();
+
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(true)); // degraded, never down
+        assert_eq!(s["metrics_disabled"], json!(true));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+
+    /// Router mode (AC1 + AC3): `GET /models` catalog, then per loaded
+    /// model `/metrics?model={id}&autoload=false` + `/props?model={id}`.
+    /// EVERY scrape carrying a `model=` param also carries
+    /// `autoload=false` — a scrape must never load a model (autoload-on-
+    /// GET, upstream #23096) — proven on every recorded request;
+    /// unloaded/loading catalog entries are never scraped at all. The
+    /// merged tick reflects the loaded model's families; the per-model
+    /// state listing rides the additive status.
+    #[test]
+    fn llama_router_scrapes_only_loaded_models_with_autoload_false() {
+        let fake = FakeLlama::start(&[
+            ("/models", 200, &router_models_fixture().to_string()),
+            (
+                "/metrics?model=qwen3-1.7b&autoload=false",
+                200,
+                &metrics_fixture(1.0, 0.0),
+            ),
+            (
+                "/props?model=qwen3-1.7b&autoload=false",
+                200,
+                &router_props_fixture().to_string(),
+            ),
+        ]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, true).expect("collector");
+        let h = collector.harvest().expect("harvest");
+
+        let urls = fake.urls();
+        assert_eq!(
+            urls,
+            vec![
+                "/models",
+                "/metrics?model=qwen3-1.7b&autoload=false",
+                "/props?model=qwen3-1.7b&autoload=false",
+            ]
+        );
+        for url in &urls {
+            if url.contains("model=") {
+                assert!(
+                    url.contains("autoload=false"),
+                    "a router scrape without autoload=false could load a model: {url}"
+                );
+            }
+        }
+
+        assert_eq!(h.tick.model_state.as_deref(), Some("busy"));
+        assert_eq!(h.tick.prefill_tok_s, Some(80.0));
+        assert_eq!(h.tick.kv_peak, Some(2048.0));
+        assert_eq!(h.tick.cache_pct, Some(20.0));
+
+        assert_eq!(h.status["model"], json!("qwen3-1.7b"));
+        assert_eq!(h.status["loaded"], json!(true));
+        assert_eq!(h.status["engine"], json!("b12977-1579b02545"));
+        assert_eq!(h.status["metrics_disabled"], json!(false));
+        assert_eq!(
+            h.status["models"],
+            json!([
+                {"id": "qwen3-1.7b", "state": "loaded",
+                 "model_path": "/srv/models/qwen3-1.7b.gguf", "n_ctx": 4096},
+                {"id": "smollm2-135m", "state": "unloaded"},
+                {"id": "qwen4-35b", "state": "loading"}
+            ])
+        );
+        assert_eq!(
+            h.meta,
+            vec![(
+                "engine_version:llama.cpp-router".to_owned(),
+                "b12977-1579b02545".to_owned()
+            )]
+        );
+    }
+
+    /// Router with nothing loaded: the catalog alone answers the pass —
+    /// no per-model scrape happens (an unloaded model is never
+    /// scraped), state reads "unloaded", and with no metrics evidence
+    /// either way the hint keys stay absent.
+    #[test]
+    fn llama_router_with_nothing_loaded_reads_unloaded() {
+        let fake = FakeLlama::start(&[(
+            "/models",
+            200,
+            r#"{"data": [{"id": "smollm2-135m", "status": {"value": "unloaded"}}]}"#,
+        )]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, true).expect("collector");
+        let h = collector.harvest().expect("harvest");
+
+        assert_eq!(fake.urls(), vec!["/models"]);
+        assert_eq!(h.tick.model_state.as_deref(), Some("unloaded"));
+        assert_eq!(h.tick.prefill_tok_s, None);
+        assert_eq!(h.status["loaded"], json!(false));
+        assert_eq!(h.status["model"], Value::Null);
+        assert_eq!(
+            h.status["models"],
+            json!([{"id": "smollm2-135m", "state": "unloaded"}])
+        );
+        assert_eq!(h.status["metrics_disabled"], Value::Null);
+    }
+
+    /// A model the catalog lists as loaded but whose `/metrics` answers
+    /// 400 (raced an unload between catalog and scrape) is skipped:
+    /// the pass lands, the row keeps its catalog state, and the
+    /// skipped model's props are not scraped either.
+    #[test]
+    fn llama_router_400_on_scrape_skips_the_model() {
+        let fake = FakeLlama::start(&[
+            ("/models", 200, &router_models_fixture().to_string()),
+            (
+                "/metrics?model=qwen3-1.7b&autoload=false",
+                400,
+                r#"{"error":{"message":"model is not loaded"}}"#,
+            ),
+        ]);
+        let collector = LlamaCollector::new(&fake.url, 3.0, true).expect("collector");
+        let h = collector
+            .harvest()
+            .expect("harvest survives a raced unload");
+
+        assert_eq!(
+            fake.urls(),
+            vec!["/models", "/metrics?model=qwen3-1.7b&autoload=false"]
+        );
+        // Catalog said loaded, scrape says gone: the row keeps the
+        // catalog state; the next tick's catalog corrects it.
+        assert_eq!(h.tick.model_state.as_deref(), Some("idle"));
+        assert_eq!(
+            h.status["models"][0],
+            json!({"id": "qwen3-1.7b", "state": "loaded"})
+        );
+        assert_eq!(h.tick.prefill_tok_s, None);
+    }
+
+    /// Engine-down detection: an unreachable server fails the pass, and
+    /// the poller records liveness-down with the error text — no tick
+    /// persists, and another Engine's state is never touched.
+    #[test]
+    fn llama_engine_down_is_detected_by_the_poller() {
+        // Bind an ephemeral port, then release it: connections refuse.
+        let port = {
+            let server = Server::http("127.0.0.1:0").expect("bind");
+            match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            }
+        };
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["llama.cpp"]).expect("open"),
+        );
+        let collector = LlamaCollector::new(&format!("http://127.0.0.1:{port}"), 0.5, false)
+            .expect("collector");
+        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(false));
+        assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(store.db_info().expect("db info").ticks, 0);
     }
 }

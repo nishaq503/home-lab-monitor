@@ -581,3 +581,23 @@
   spawn a stdio child, or an in-process tool request → revisit the
   seam (ADR-0009 rejected the Bridge as an extension; the tool side
   would need a new decision).
+- **llama.cpp router scrape vs sleeping models (#86)** — `?autoload=false`
+  on every router scrape stops the router from _spawning_ an unloaded
+  model (build 12977's `is_autoload()` honours the param; a 400 answers
+  and the collector skips), but upstream #23096's mechanism remains one
+  layer deeper: a scrape of a _sleeping_ child still wakes it and resets
+  its idle timer, because the wake rides the child's task queue past the
+  router's autoload check. A monitored router with
+  `--sleep-idle-seconds` therefore pins sleeping models resident.
+  Trigger: sleep-idle VRAM reclaim matters on a monitored router, or
+  upstream lands the GET exemption in `is_autoload()` → revisit the
+  router poll plan (skip scrapes while the catalog says idle, or scrape
+  children's own ephemeral-port `/metrics` discovered via
+  `GET /models` → `status.args`).
+- **llama.cpp router version while idle (#86)** — the router poll plan
+  has no bare `/props` call, so the engine version is read only from
+  per-loaded-model `/props?model=`; a router with zero loaded models
+  reports no version and the `engine_version:` meta stays at its last
+  known value. Trigger: churn detection needs the version from an idle
+  router → add the bare `/props` (always answers, live-verified) to the
+  router plan.
