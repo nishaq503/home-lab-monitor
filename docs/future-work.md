@@ -332,7 +332,9 @@
   their meaning as the first configured Engine's state; the additive
   engine-keyed `ticks` map (#66) and the additive `monitor.engines`
   liveness map (#74: up/last_ok_at/age_s/error per Engine) carry every
-  Engine's data, and the frozen frontend renders the primary's only.
+  Engine's data, and the frozen frontend renders the primary's only
+  (#101's engine-scope quantile tiles read the primary's tick columns —
+  same frozen meaning).
   Trigger: #85 (first non-Basalt collector) — the first working
   multi-Engine config makes per-engine ticks and liveness worth
   surfacing in the dashboard.
@@ -373,10 +375,21 @@
   phase to the dialog waterfall.
 - **Turns-surface marking keys on the `basalt` Engine id** — #69 marks
   the Turns surface when the snapshot's `ticks` map has no `basalt`
-  key; today the backend cannot boot without a Basalt collector
-  (`gui.rs`/`main.rs` create `engines[0]`), so the marked state is only
-  reachable once other Engines' collectors land. Trigger: #85–88 land →
-  full engine-scope marking per #101.
+  key; #101 extended the same mark to every turn-derived surface
+  (per-turn charts, phase means, token histograms, the Turns row) and
+  the external Engine's quantile tiles render from #94's columns — the
+  keying stays: a configured-but-not-yet-recording Basalt shows "no
+  data yet" rather than the mark, because it can still record turns.
+  Trigger: a turn surface starts depending on a non-Basalt field →
+  revisit the keying.
+- **External Engines' wall quantile tiles render from the e2e columns**
+  — #101 maps the wall p50/p90/p99 tiles onto the `e2e_p50/p90/p99`
+  tick columns for external Engines (vLLM/SGLang end-to-end request
+  latency is per-request wall clock), labelled "· cumulative" because
+  the columns are cumulative-since-start while the Basalt tiles are
+  windowed. Trigger: an Engine's e2e family diverges from wall-clock
+  semantics, or windowed external quantiles land (histogram wave 2) →
+  remap or relabel.
 - **Per-chart visibility ids are group+index based** — #70 stores hidden
   panel ids (`ch-<group>-<i>`) in localStorage; reordering or re-counting a
   group's charts shifts indices, so saved visibility orphans (panels come
@@ -548,9 +561,12 @@
   `llama_router_mode_is_required_and_dynamic` — wake-retry counts and
   fake-engine process timing drift when the machine is loaded), and
   `download::tests::native_integrity_failures_refuse_honestly` (fake
-  native-tool timing under load; surfaced during #94's gate runs). All
-  pass in isolation; the verb_adapters pair surfaced during #82's gate
-  runs and is untouched by #82. Trigger: any of them flakes in CI →
+  native-tool timing under load; surfaced during #94's gate runs), and
+  `server::tests::fleet_table_lists_every_reported_node_with_latest_ticks`
+  (ingest/fleet HTTP round-trips against `now_secs()` drift when the
+  machine is loaded; surfaced during #101's gate runs). All pass in
+  isolation; the verb_adapters pair surfaced during #82's gate runs and
+  is untouched by #82. Trigger: any of them flakes in CI →
   serialize them or derive the verdicts from recorded call sequences
   instead of wall-clock timing.
 - **Hub ingest accepts unauthenticated batches until #91** — #83 ships

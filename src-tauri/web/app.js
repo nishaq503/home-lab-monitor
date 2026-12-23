@@ -466,6 +466,11 @@ const windowTurns = (turns) => {
 	return turns.filter((x) => (x.started_at || 0) >= cutoff);
 };
 
+/** Engine scope (spec #57 Family 1, #101): turns are Basalt-only (glossary).
+ * With no Basalt Engine configured, turn-derived surfaces are marked, not
+ * hidden — #69's marking pattern, completed here. */
+const noBasalt = (c) => !!c.snap?.ticks && !("basalt" in c.snap.ticks);
+
 /** Slow-turn test: rides the single-sourced ttft warn stop (null = never slow). */
 const isSlowTurn = (t) => THRESH.ttft[0] != null && t.first_token_s != null && t.first_token_s > THRESH.ttft[0];
 
@@ -581,7 +586,23 @@ function tilesFor(key, c) {
 	const tokW = t.decode_tok_s != null && t.gpu_power ? t.decode_tok_s / t.gpu_power : null;
 	const last = c.turns[0] || {};
 	switch (key) {
-		case "serving":
+		case "serving": {
+			// Engine scope (#101): external Engines record no turns — the
+			// quantile tiles render from the primary Engine's native histogram
+			// columns (#94, cumulative-since-start); a NULL column stays "–"
+			// (llama.cpp exposes no histograms, #49).
+			if (noBasalt(c)) {
+				const col = (k, d) => (t[k] != null ? nf(t[k], d) + " s" : "–");
+				const cum = " · cumulative";
+				return [
+					{ label: "TTFT p50" + cum, value: col("ttft_p50", 2), tierColor: tier(t.ttft_p50, THRESH.ttft) },
+					{ label: "TTFT p90" + cum, value: col("ttft_p90", 2), tierColor: tier(t.ttft_p90, THRESH.ttft) },
+					{ label: "TTFT p99" + cum, value: col("ttft_p99", 2), tierColor: tier(t.ttft_p99, THRESH.ttft) },
+					{ label: "wall p50" + cum, value: col("e2e_p50", 1) },
+					{ label: "wall p90" + cum, value: col("e2e_p90", 1) },
+					{ label: "wall p99" + cum, value: col("e2e_p99", 1) },
+				];
+			}
 			return [
 				{ label: "TTFT p50", value: nf(percentile(tt, 50), 2) + " s", tierColor: tier(percentile(tt, 50), THRESH.ttft) },
 				{ label: "TTFT p90", value: nf(percentile(tt, 90), 2) + " s", tierColor: tier(percentile(tt, 90), THRESH.ttft) },
@@ -590,6 +611,7 @@ function tilesFor(key, c) {
 				{ label: "wall p90", value: nf(percentile(walls, 90), 1) + " s" },
 				{ label: "wall p99", value: nf(percentile(walls, 99), 1) + " s" },
 			];
+		}
 		case "throughput":
 			return [
 				{
@@ -746,22 +768,37 @@ function chartsFor(key, c) {
 		const asc = [...c.turns].sort((a, b) => (a.started_at || 0) - (b.started_at || 0));
 		const pt = (k) => asc.map((x) => [x.started_at, x[k]]);
 		// Turn timings are Basalt-only: with no Basalt Engine in the snapshot
-		// the panel is marked, not filled (#69 marking; full scope is #101).
-		const basaltOnly = !!c.snap?.ticks && !("basalt" in c.snap.ticks);
-		const pm = basaltOnly ? null : phaseMeans(c);
+		// every turn-derived panel is marked, not filled (#69 marking; the
+		// full surface list is #101).
+		const ext = noBasalt(c);
+		const pm = ext ? null : phaseMeans(c);
 		return [
 			{
 				title: "Time-to-first-token per turn (s) · red line = 2 s SLO",
-				spec: { unit: " s", height: 210, refs: [{ v: 2, label: "SLO 2 s" }], series: [{ name: "TTFT", color: PAL.c1, points: pt("first_token_s") }] },
+				spec: {
+					unit: " s",
+					height: 210,
+					refs: [{ v: 2, label: "SLO 2 s" }],
+					empty: ext ? "Basalt-only — no Basalt Engine configured; turn timings are not recorded" : undefined,
+					series: [{ name: "TTFT", color: PAL.c1, points: pt("first_token_s") }],
+				},
 			},
-			{ title: "Wall clock per turn (s)", spec: { unit: " s", height: 210, series: [{ name: "wall clock", color: PAL.c2, points: pt("wallclock_s") }] } },
+			{
+				title: "Wall clock per turn (s)",
+				spec: {
+					unit: " s",
+					height: 210,
+					empty: ext ? "Basalt-only — no Basalt Engine configured; turn timings are not recorded" : undefined,
+					series: [{ name: "wall clock", color: PAL.c2, points: pt("wallclock_s") }],
+				},
+			},
 			{
 				title: "Phase means per bucket — queue · prefill · decode (s)",
 				spec: {
 					stacked: true,
 					unit: " s",
 					height: 200,
-					empty: basaltOnly ? "Basalt-only — no Basalt Engine configured; turn timings are not recorded" : undefined,
+					empty: ext ? "Basalt-only — no Basalt Engine configured; turn timings are not recorded" : undefined,
 					series: pm
 						? [
 								{ name: "queue (derived — unverified until A1)", color: PAL.c4, hatch: true, points: pm.queue },
@@ -776,8 +813,8 @@ function chartsFor(key, c) {
 				spec: {
 					hist: true,
 					aria: "prompt tokens per turn",
-					buckets: basaltOnly ? [] : tokenHistogram(c.turns, "prompt_tokens"),
-					empty: basaltOnly ? "Basalt-only — no Basalt Engine configured; turn token counts are not recorded" : undefined,
+					buckets: ext ? [] : tokenHistogram(c.turns, "prompt_tokens"),
+					empty: ext ? "Basalt-only — no Basalt Engine configured; turn token counts are not recorded" : undefined,
 				},
 			},
 			{
@@ -785,8 +822,8 @@ function chartsFor(key, c) {
 				spec: {
 					hist: true,
 					aria: "generation length per turn",
-					buckets: basaltOnly ? [] : tokenHistogram(c.turns, "predicted_n"),
-					empty: basaltOnly ? "Basalt-only — no Basalt Engine configured; turn token counts are not recorded" : undefined,
+					buckets: ext ? [] : tokenHistogram(c.turns, "predicted_n"),
+					empty: ext ? "Basalt-only — no Basalt Engine configured; turn token counts are not recorded" : undefined,
 				},
 			},
 		];
@@ -1089,12 +1126,11 @@ function turnsTableHtml(rows, grouped) {
 
 /** Heartbeat strip + state filter pills + turns table. Turns are Basalt-only
  * (glossary); when no Basalt Engine is configured the surface is marked, not
- * hidden — full engine-scope marking is #101. Conversation grouping is inert
- * until Engine ask A2 lands (turnsTableHtml); until then flat turn order
- * ships with the blocked note (spec #57 #78). */
+ * hidden (#69's marking pattern; #101 completed the engine-scope surfaces).
+ * Conversation grouping is inert until Engine ask A2 lands (turnsTableHtml);
+ * until then flat turn order ships with the blocked note (spec #57 #78). */
 function turnsBlock(c, filter) {
-	if (c.snap?.ticks && !("basalt" in c.snap.ticks))
-		return `<div class="empty">Basalt-only — no Basalt Engine configured; external Engines record no turns</div>`;
+	if (noBasalt(c)) return `<div class="empty">Basalt-only — no Basalt Engine configured; external Engines record no turns</div>`;
 	const keep = {
 		all: () => true,
 		completed: (t) => t.state === "completed",
