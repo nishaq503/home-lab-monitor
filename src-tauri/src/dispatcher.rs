@@ -50,8 +50,9 @@ use crate::ssh::{HubSsh, SshError, SshTarget};
 /// (adding a verb is a protocol change, ADR-0008). v2: `load`/`unload`
 /// registered with their per-engine adapters (#79). v3: `configure` read
 /// mode reports the config file `path` (config history, #80). v4:
-/// `download` registered with its per-target native execution (#81).
-pub const PROTOCOL_VERSION: u32 = 4;
+/// `download` registered with its per-target native execution (#81);
+/// `archive`/`pull-back`/`box-cleanup-delete` with their handlers (#102).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The fixed remote command for one Dispatcher session — template text
 /// carrying no Node data (#38). With the `command=` forced-command line
@@ -71,11 +72,10 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 /// restart reports it as still running.
 pub(crate) const RESTART_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The closed verb allowlist (ADR-0008). The ADR's full set still carries
-/// `archive`/`pull-back` (#102) and `box-cleanup-delete` (#93/#102) —
-/// each registers here together with its handler and validation when its
-/// ticket lands (incremental freeze: no stub handlers, no fake success
-/// responses).
+/// The closed verb allowlist (ADR-0008). The ADR's full set is complete:
+/// `archive`/`pull-back` (#102) and `box-cleanup-delete` (#93/#102)
+/// registered with their handlers and validation (incremental freeze:
+/// no stub handlers, no fake success responses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
     /// Version handshake: protocol + app version.
@@ -99,6 +99,14 @@ pub enum Verb {
     /// Download a Model from an allowlisted source (per-target native
     /// execution, #81).
     Download,
+    /// Move Models to the Storage box — the manual "archive now" path
+    /// (#102); the automatic loop runs Node-side.
+    Archive,
+    /// Return an archived Model to this Node (#102, pull-back).
+    PullBack,
+    /// Delete selected box-full rows ON THE BOX only (#102, spec #57
+    /// §Box-full): archived models + snapshots.
+    BoxCleanupDelete,
 }
 
 impl Verb {
@@ -115,6 +123,9 @@ impl Verb {
             Verb::Load => "load",
             Verb::Unload => "unload",
             Verb::Download => "download",
+            Verb::Archive => "archive",
+            Verb::PullBack => "pull-back",
+            Verb::BoxCleanupDelete => "box-cleanup-delete",
         }
     }
 
@@ -131,6 +142,9 @@ impl Verb {
             "load" => Some(Verb::Load),
             "unload" => Some(Verb::Unload),
             "download" => Some(Verb::Download),
+            "archive" => Some(Verb::Archive),
+            "pull-back" => Some(Verb::PullBack),
+            "box-cleanup-delete" => Some(Verb::BoxCleanupDelete),
             _ => None,
         }
     }
@@ -278,6 +292,9 @@ pub fn dispatch_with(request: &[u8], ctx: &NodeContext) -> Response {
         Verb::Load => handle_load(ctx, &args),
         Verb::Unload => handle_unload(ctx, &args),
         Verb::Download => handle_download(ctx, &args),
+        Verb::Archive => handle_archive(ctx, &args),
+        Verb::PullBack => handle_pull_back(ctx, &args),
+        Verb::BoxCleanupDelete => handle_box_cleanup_delete(ctx, &args),
     };
     match result {
         Ok(data) => Response::ok(data),
@@ -319,6 +336,15 @@ pub struct NodeContext {
     /// Download verb: the Node secrets root holding the HF_TOKEN store;
     /// `None` → the platform default store.
     pub secrets_base: Option<PathBuf>,
+    /// archive/pull-back verbs (#102): the `[archive]` box designation —
+    /// `None` when this Node designates no storage box.
+    pub archive_box: Option<crate::ssh::SshTarget>,
+    /// box-cleanup-delete (#102): receiving-enabled box only — the
+    /// archive dir (models) + receive dir (snapshots); both `None` on a
+    /// plain Node.
+    pub box_archive_dir: Option<PathBuf>,
+    /// box-cleanup-delete (#102): the box's snapshot receive dir.
+    pub box_receive_dir: Option<PathBuf>,
 }
 
 /// dispatcher.toml — the Dispatcher's deployment facts (ticket #72):
@@ -352,10 +378,26 @@ impl NodeContext {
         let mut errors: Vec<String> = Vec::new();
         let mut engines = Vec::new();
         let mut http_timeout_s = crate::config::DEFAULT_HTTP_TIMEOUT_S;
+        let mut archive_box = None;
+        let mut box_archive_dir = None;
+        let mut box_receive_dir = None;
         match crate::config::load(&crate::config::Flags::default()) {
             Ok(resolution) => {
                 engines = resolution.config.engines;
                 http_timeout_s = resolution.config.http_timeout_s;
+                archive_box = resolution.config.archive.box_target();
+                if resolution.config.storage_box.receive {
+                    // box-cleanup-delete (#102) runs on the receiving-enabled
+                    // box only: the archive dir + the snapshot receive dir.
+                    box_archive_dir =
+                        crate::storage_box::archive_dir(&resolution.config.storage_box);
+                    box_receive_dir = resolution
+                        .config
+                        .storage_box
+                        .dir
+                        .as_deref()
+                        .and_then(crate::config::expand_tilde);
+                }
             }
             Err(e) => errors.push(format!("config.toml: {e}")),
         }
@@ -389,6 +431,9 @@ impl NodeContext {
             engine_config_paths,
             tools_dir: None,
             secrets_base: None,
+            archive_box,
+            box_archive_dir,
+            box_receive_dir,
             config_error: if errors.is_empty() {
                 None
             } else {
@@ -481,7 +526,11 @@ fn handle_list(ctx: &NodeContext) -> Result<Value, NodeError> {
 /// Recursive models-dir walk: regular files only (symlinks and dirs
 /// never ride the inventory), names relative to the models dir. A
 /// missing models dir is an empty inventory, not an error.
-fn collect_models(root: &Path, dir: &Path, out: &mut Vec<Value>) -> Result<(), NodeError> {
+pub(crate) fn collect_models(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<Value>,
+) -> Result<(), NodeError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == root => return Ok(()),
@@ -686,31 +735,10 @@ fn handle_df(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
     // df reports the filesystem of an existing path; a download target
     // need not exist yet, so the probe rides the nearest ancestor.
     let probe = nearest_existing(&path);
-    let out = Command::new("df")
-        .args(["-P", "-k"])
-        .arg(&probe)
-        .output()
-        .map_err(|e| NodeError::Io(format!("df: {e}")))?;
-    if !out.status.success() {
-        return Err(NodeError::Io(format!(
-            "df {}: {}",
-            path.display(),
-            crate::ssh::encode_remote_output(&out.stderr).trim()
-        )));
-    }
-    let text = crate::ssh::encode_remote_output(&out.stdout);
-    let line = text
-        .lines()
-        .nth(1)
-        .ok_or_else(|| NodeError::Io("df: no output".into()))?;
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let available_k = fields
-        .get(3)
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| NodeError::Io(format!("df: unexpected output: {line}")))?;
+    let usage = crate::archive::df_usage(&probe).map_err(|e| NodeError::Io(e.to_string()))?;
     Ok(json!({
         "path": path.display().to_string(),
-        "free_bytes": available_k.saturating_mul(1024),
+        "free_bytes": usage.free_bytes,
     }))
 }
 
@@ -772,6 +800,165 @@ fn handle_unload(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
     let (engine, url) = engine_target(ctx, args)?;
     let model = model_arg(args)?;
     crate::verb_adapters::unload(&http_agent(ctx), &engine, &url, &model)
+}
+
+/// The box transfer the archive/pull-back verbs ride (#102): the
+/// `[archive]` designation + the Node's box key + pinned host keys.
+fn box_transfer(ctx: &NodeContext) -> Result<crate::archive::BoxTransfer, NodeError> {
+    let target = ctx.archive_box.as_ref().ok_or_else(|| {
+        NodeError::Unconfigured(
+            "no storage box designated ([archive] box_node/box_addr/box_user)".to_owned(),
+        )
+    })?;
+    crate::archive::BoxTransfer::from_config(target).map_err(|e| match e {
+        crate::archive::ArchiveError::Unconfigured(reason) => NodeError::Unconfigured(reason),
+        other => NodeError::Io(other.to_string()),
+    })
+}
+
+/// `archive`: move Models to the Storage box — the manual "archive now"
+/// path (#102, spec #57 Family 6): an explicit model list rides the box
+/// credential (push = archive, ADR-0007); the local copy goes only after
+/// the sha256-verified arrival on the box. The automatic loop (LRU-first
+/// until the bound is satisfied) runs Node-side
+/// ([`crate::archive::archive_until_satisfied`]) — this verb is the
+/// row-action seam #106 renders.
+fn handle_archive(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let models = match args.get("models") {
+        None => {
+            return Err(NodeError::Validation(
+                "args: models must be a string array".to_owned(),
+            ));
+        }
+        Some(Value::Array(items)) => items,
+        Some(other) => {
+            return Err(NodeError::Validation(format!(
+                "args: models must be a string array, got {other}"
+            )));
+        }
+    };
+    if models.is_empty() {
+        return Err(NodeError::Validation(
+            "args: models must not be empty".to_owned(),
+        ));
+    }
+    let transfer = box_transfer(ctx)?;
+    let mut moved = Vec::new();
+    let mut failed = Vec::new();
+    for model in models {
+        let Some(name) = model.as_str() else {
+            failed.push(json!({"model": model, "error": "not a string"}));
+            continue;
+        };
+        match crate::archive::archive_model(&transfer, &ctx.models_dir, name) {
+            Ok(m) => moved.push(json!({
+                "model": m.model,
+                "bytes": m.bytes,
+                "sha256": m.sha256,
+            })),
+            Err(e) => failed.push(json!({"model": name, "error": e.to_string()})),
+        }
+    }
+    Ok(json!({"moved": moved, "failed": failed}))
+}
+
+/// `pull-back`: return an archived Model to this Node (#102) — the box
+/// streams it over the box credential (ADR-0007: both directions ride
+/// the one credential), sha256-verified on arrival. A model already on
+/// disk is a no-op ok (`pulled: false`): the Hub's load composition
+/// ([`crate::archive::ModelLoads`]) rides this before every load.
+fn handle_pull_back(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let model = model_arg(args)?;
+    let transfer = box_transfer(ctx)?;
+    let report =
+        crate::archive::pull_back(&transfer, &ctx.models_dir, &model).map_err(|e| match e {
+            crate::archive::ArchiveError::Validation(reason) => NodeError::Validation(reason),
+            other => NodeError::Io(other.to_string()),
+        })?;
+    Ok(json!({
+        "pulled": report.pulled,
+        "bytes": report.bytes,
+        "sha256": report.sha256,
+        "duration_s": report.duration_s,
+    }))
+}
+
+/// `box-cleanup-delete`: delete selected box-full rows ON THE BOX only
+/// (#102, spec #57 §Box-full): archived models under the box's archive
+/// dir + snapshots under its receive dir. Deletion never exists as a
+/// Node-side verb — this verb runs on the receiving-enabled box and the
+/// Hub drives it from the box-full prompt (#106); snapshot rotation
+/// stays automatic (#93), this is the user-picked overflow removal.
+fn handle_box_cleanup_delete(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let archive_dir = ctx.box_archive_dir.as_ref().ok_or_else(|| {
+        NodeError::Unconfigured(
+            "box-cleanup-delete runs on a receiving-enabled storage box only".to_owned(),
+        )
+    })?;
+    let models = str_array_arg(args, "models")?;
+    let snapshots = str_array_arg(args, "snapshots")?;
+    if models.is_none() && snapshots.is_none() {
+        return Err(NodeError::Validation(
+            "args: models and/or snapshots must be present".to_owned(),
+        ));
+    }
+    if snapshots.is_some() && ctx.box_receive_dir.is_none() {
+        return Err(NodeError::Validation(
+            "args: snapshots require a receiving-enabled box with storage_box.dir".to_owned(),
+        ));
+    }
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    if let Some(models) = models {
+        for model in models {
+            match delete_row(archive_dir, &model, false) {
+                Ok(()) => deleted.push(json!({"kind": "model", "name": model})),
+                Err(e) => failed.push(json!({"kind": "model", "name": model, "error": e})),
+            }
+        }
+    }
+    if let (Some(snapshots), Some(receive_dir)) = (snapshots, ctx.box_receive_dir.as_ref()) {
+        for snapshot in snapshots {
+            match delete_row(receive_dir, &snapshot, true) {
+                Ok(()) => deleted.push(json!({"kind": "snapshot", "name": snapshot})),
+                Err(e) => failed.push(json!({"kind": "snapshot", "name": snapshot, "error": e})),
+            }
+        }
+    }
+    Ok(json!({"deleted": deleted, "failed": failed}))
+}
+
+/// One box-full row deletion: charset/snapshot-pattern validation +
+/// containment under the box's dir, then the remove.
+fn delete_row(dir: &Path, name: &str, snapshot: bool) -> Result<(), String> {
+    if snapshot {
+        if !crate::storage_box::is_snapshot_name(name) {
+            return Err(format!("{name:?} is not a snapshot name"));
+        }
+    } else if let Err(e) = validate_model_name(name) {
+        return Err(e.to_string());
+    }
+    let path = resolve_under(dir, name).map_err(|e| e.to_string())?;
+    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// An optional string-array argument.
+fn str_array_arg(args: &Args, key: &str) -> Result<Option<Vec<String>>, NodeError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_owned).ok_or_else(|| {
+                    NodeError::Validation(format!("args: {key} entries must be strings"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(other) => Err(NodeError::Validation(format!(
+            "args: {key} must be a string array, got {other}"
+        ))),
+    }
 }
 
 /// `download`: fetch a Model from an allowlisted source — the per-target
@@ -1426,6 +1613,9 @@ mod tests {
             config_error: None,
             tools_dir: None,
             secrets_base: None,
+            archive_box: None,
+            box_archive_dir: None,
+            box_receive_dir: None,
         }
     }
 
@@ -1503,6 +1693,9 @@ mod tests {
             Verb::Load,
             Verb::Unload,
             Verb::Download,
+            Verb::Archive,
+            Verb::PullBack,
+            Verb::BoxCleanupDelete,
         ] {
             assert_eq!(Verb::parse(verb.wire()), Some(verb));
             let request = build_request(verb, &Map::new());
@@ -1515,6 +1708,80 @@ mod tests {
                 verb.wire()
             );
         }
+    }
+
+    #[test]
+    fn archive_verbs_validate_their_arguments() {
+        // archive: the models array is required — validation rides
+        // before the box transfer even opens.
+        let missing = dispatch_with(&build_request(Verb::Archive, &Map::new()), &ctx());
+        assert_eq!(missing.error.map(|e| e.code).as_deref(), Some("validation"));
+        let mut empty = Map::new();
+        empty.insert("models".to_owned(), json!([]));
+        let empty = dispatch_with(&build_request(Verb::Archive, &empty), &ctx());
+        assert_eq!(empty.error.map(|e| e.code).as_deref(), Some("validation"));
+        // A listed set without a designated box refuses unconfigured
+        // (the ctx fixture designates none).
+        let mut listed = Map::new();
+        listed.insert("models".to_owned(), json!(["m1"]));
+        let listed = dispatch_with(&build_request(Verb::Archive, &listed), &ctx());
+        assert_eq!(
+            listed.error.map(|e| e.code).as_deref(),
+            Some("unconfigured")
+        );
+        // pull-back: the model argument is required + charset-validated.
+        let no_model = dispatch_with(&build_request(Verb::PullBack, &Map::new()), &ctx());
+        assert_eq!(
+            no_model.error.map(|e| e.code).as_deref(),
+            Some("validation")
+        );
+        let mut bad_model = Map::new();
+        bad_model.insert("model".to_owned(), json!("../escape"));
+        let bad_model = dispatch_with(&build_request(Verb::PullBack, &bad_model), &ctx());
+        assert_eq!(
+            bad_model.error.map(|e| e.code).as_deref(),
+            Some("validation")
+        );
+    }
+
+    #[test]
+    fn box_cleanup_delete_runs_on_the_box_only() {
+        // A plain Node (no receiving-enabled box dirs) refuses.
+        let plain = dispatch_with(&build_request(Verb::BoxCleanupDelete, &Map::new()), &ctx());
+        assert_eq!(plain.error.map(|e| e.code).as_deref(), Some("unconfigured"));
+        // The box side: models + snapshots delete under their dirs; the
+        // row validation refuses escapes + non-snapshot names.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_dir = dir.path().join("archive");
+        let receive_dir = dir.path().join("receive");
+        std::fs::create_dir_all(&archive_dir).expect("mkdir");
+        std::fs::create_dir_all(&receive_dir).expect("mkdir");
+        std::fs::write(archive_dir.join("m1"), b"x").expect("write");
+        std::fs::write(receive_dir.join("snapshot-1766448000.db"), b"s").expect("write");
+        let mut box_ctx = ctx();
+        box_ctx.box_archive_dir = Some(archive_dir.clone());
+        box_ctx.box_receive_dir = Some(receive_dir.clone());
+        let mut args = Map::new();
+        args.insert("models".to_owned(), json!(["m1", "../escape"]));
+        args.insert(
+            "snapshots".to_owned(),
+            json!(["snapshot-1766448000.db", "not-a-snapshot"]),
+        );
+        let response = dispatch_with(&build_request(Verb::BoxCleanupDelete, &args), &box_ctx);
+        let data = response.data.expect("data");
+        let deleted = data["deleted"].as_array().expect("array");
+        let failed = data["failed"].as_array().expect("array");
+        // m1 + the snapshot delete; the escape + the bad name refuse.
+        assert_eq!(deleted.len(), 2, "deleted: {deleted:?}");
+        assert_eq!(failed.len(), 2, "failed: {failed:?}");
+        assert!(!archive_dir.join("m1").exists());
+        assert!(!receive_dir.join("snapshot-1766448000.db").exists());
+        // Neither list present: validation.
+        let none = dispatch_with(
+            &build_request(Verb::BoxCleanupDelete, &Map::new()),
+            &box_ctx,
+        );
+        assert_eq!(none.error.map(|e| e.code).as_deref(), Some("validation"));
     }
 
     // --- argv-injection structural rule --------------------------------

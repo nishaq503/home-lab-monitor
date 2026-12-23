@@ -485,6 +485,17 @@ impl NodeSecrets {
         Ok(read_file(&self.dir.join("box_key"))?.map(Secret::new))
     }
 
+    /// Path of the stored box-key private half — the ssh `-i` identity
+    /// the archive/pull-back transfer rides (#102). The file itself is
+    /// 0600 inside the node secrets store; handing the path to ssh keeps
+    /// the key material out of memory and out of argv (ADR-0007).
+    ///
+    /// # Errors
+    /// Filesystem failure.
+    pub fn box_key_path(&self) -> Result<PathBuf, SecretError> {
+        Ok(self.dir.join("box_key"))
+    }
+
     /// Revoke the stored box-key private half: delete it. The remote half
     /// of the ADR-0007 playbook (Node loss) is manual — delete the
     /// box-key line on the box.

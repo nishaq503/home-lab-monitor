@@ -116,3 +116,32 @@ The `download` verb (#81) runs the native tools as the same user: `hf`
 is read at download time from this account's 0600 secret store
 (`<config dir>/secrets/node/hf_token`) and rides only the child process's
 environment — never argv, never SSH, never audit (ADR-0007).
+
+## 6. Storage box key lifecycle (archive + pull-back, #102)
+
+A Node that archives Models to a Storage box rides a dedicated box-key
+pair: the Node pushes (archive), the box streams models back (pull-back),
+and the box-full cleanup deletes — both directions ride this one
+credential (ADR-0007). The Hub generates the pair at box designation
+(`storage_box::provision_box_key`, Hub side; the designation UI is #106):
+
+- **Public half** → the box's `authorized_keys`, behind the forced command
+  `command="home-lab-monitor archive-receive",restrict,no-agent-forwarding,no-port-forwarding`
+  — the key can do nothing but the transfer endpoint's closed op allowlist
+  (`receive`, `send`, `cleanup_delete`).
+- **Private half** → pushed to the Node's 0600 store
+  (`<config dir>/secrets/node/box_key`) — key material never rides the
+  wire, never argv, never logs.
+- **Host keys**: the box's host keys are pinned Node-side under
+  `<config dir>/ssh/known_hosts/<box-node>` (section 3's rule).
+
+The endpoint (`home-lab-monitor archive-receive` on the box) reads one
+request envelope from stdin (op + model + hashes + size); file bytes ride
+stdin/stdout after the envelope line — never argv. sha256 is verified on
+arrival in both directions; a mismatch refuses and leaves nothing behind.
+Archiving is a move: the Node's local copy is deleted only after the box
+confirms the verified arrival.
+
+**Revocation:** delete the box's `authorized_keys` line — the
+provisioning report's fingerprint identifies it. **Rotation:**
+regenerate and re-provision both halves; delete the old line on the box.

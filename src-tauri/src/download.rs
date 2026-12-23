@@ -398,6 +398,9 @@ mod tests {
                 config_error: None,
                 tools_dir: Some(self.dir.path().join("tools")),
                 secrets_base: Some(self.dir.path().to_path_buf()),
+                archive_box: None,
+                box_archive_dir: None,
+                box_receive_dir: None,
             }
         }
 

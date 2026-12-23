@@ -15,8 +15,10 @@
 //! batch rides stdin (`-b -`); batch lines are protocol verbs
 //! (`put`/`ls`/`rm`/`mkdir`/`chmod`), never a shell command.
 //! Credentials are the designated box Node's #64-provisioned ssh key +
-//! pinned host keys — a plain receiving credential; the forced-command
-//! box-key lifecycle is #102's, not built here.
+//! pinned host keys — a plain receiving credential. The Node→box
+//! archive direction rides the #102 box key (private half in the
+//! Node's 0600 store, forced-command public half on the box); the
+//! lifecycle below generates and provisions that pair.
 //!
 //! The pairing registry rides the snapshot (spec #57 §Hub pairing):
 //! the box validates failover pushes against it (#100 consumes it).
@@ -88,6 +90,105 @@ pub fn prepare_receive(dir: &str) -> Result<PathBuf, BoxReceiveError> {
         source,
     })?;
     Ok(path)
+}
+
+/// The fixed remote command writing the box-key private half into the
+/// archiving Node's 0600 store (#102): `umask 077` + `cat >` — the half
+/// rides stdin, never argv (#38) — overwriting on rotation. The path is
+/// fixed template text (the Linux config dir relative to the SSH user's
+/// home, carrying no Node data); non-Linux Nodes fall back to the manual
+/// paste path (docs/node-ssh-setup.md).
+const WRITE_BOX_KEY_COMMAND: &str = "umask 077 && mkdir -p .config/home-lab-monitor/secrets/node && cat > .config/home-lab-monitor/secrets/node/box_key";
+
+/// Why the box-key lifecycle failed.
+#[derive(Debug, thiserror::Error)]
+pub enum BoxKeyError {
+    /// The ssh store, validation, or transport failed.
+    #[error(transparent)]
+    Ssh(#[from] SshError),
+    /// The Node store refused the private half.
+    #[error(transparent)]
+    Secret(#[from] crate::secrets::SecretError),
+}
+
+/// One box-key designation's report (#102): the minted public material
+/// and the exact authorized_keys line installed on the box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxKeyReport {
+    /// The public key line body (`ssh-ed25519 <blob> <comment>`).
+    pub public_key: String,
+    /// Its fingerprint — the out-of-band identity of the box-key line.
+    pub fingerprint: String,
+    /// The full authorized_keys line (forced-command wrap + options).
+    pub authorized_keys_line: String,
+}
+
+/// The authorized_keys line for the box key's public half (#102, spec
+/// #57 §Transfer): the forced-command wrap — only the archive-receive
+/// endpoint runs for this key (archive push, pull-back, cleanup-delete;
+/// the closed op allowlist lives at the endpoint) — plus `restrict` and
+/// explicit no-forwarding options (#38 blast radius: no agent, no port
+/// forwarding). The key's comment rides inside the public line from
+/// ssh-keygen.
+pub fn box_authorized_line(pair: &ssh::NodeKeyPair) -> String {
+    format!(
+        "command=\"{}\",restrict,no-agent-forwarding,no-port-forwarding {}",
+        crate::archive::BOX_TRANSFER_COMMAND,
+        pair.public
+    )
+}
+
+/// Provision the box-key pair at box designation (#102, ADR-0007
+/// lifecycle): generate the pair (system ssh-keygen), push the private
+/// half to the archiving Node's 0600 store, and append the
+/// forced-command public line to the box account's authorized_keys.
+/// Both rides go over the Hub's per-Node keys — both machines are
+/// provisioned Nodes — and the data rides stdin, never argv (#38).
+///
+/// Rotation = manual regenerate + run again: `cat >` overwrites the
+/// private half; the old authorized_keys line is deleted manually (the
+/// revocation playbook). Revocation = delete the box's line +
+/// [`crate::secrets::NodeSecrets::revoke_box_key`] on the Node.
+///
+/// # Errors
+/// Invalid box Node name, ssh-keygen failure, or ssh transport failure
+/// during either ride.
+pub fn provision_box_key(
+    ssh: &HubSsh,
+    node_target: &SshTarget,
+    box_target: &SshTarget,
+    box_node: &str,
+) -> Result<BoxKeyReport, BoxKeyError> {
+    crate::secrets::validate_name(box_node, "box node name")?;
+    let pair = ssh::generate_box_keypair(box_node)?;
+    let line = box_authorized_line(&pair);
+    // Private half → the archiving Node's 0600 store (0600 via umask).
+    ssh.run(
+        node_target,
+        WRITE_BOX_KEY_COMMAND,
+        pair.private.expose().as_bytes(),
+    )?;
+    // Public half → the box account's authorized_keys (forced-command line).
+    ssh.run(box_target, ssh::INJECT_COMMAND, line.as_bytes())?;
+    tracing::info!(
+        node = %box_node,
+        fingerprint = %pair.fingerprint,
+        "box key provisioned"
+    );
+    Ok(BoxKeyReport {
+        public_key: pair.public,
+        fingerprint: pair.fingerprint,
+        authorized_keys_line: line,
+    })
+}
+
+/// The box-side archive directory (#102): `storage_box.archive_dir`
+/// tilde-expanded, default `~/archive`. The archive-receive endpoint
+/// and box-cleanup-delete resolve model paths under it; `None` when the
+/// default needs a home dir and none is known.
+pub fn archive_dir(cfg: &StorageBoxConfig) -> Option<PathBuf> {
+    let raw = cfg.archive_dir.as_deref().unwrap_or("~/archive");
+    config::expand_tilde(raw)
 }
 
 /// Hub-side snapshot pusher: every interval, `VACUUM INTO` a consistent
@@ -344,7 +445,7 @@ fn stamp_of(name: &str) -> Option<u64> {
 
 /// The snapshot name pattern: `snapshot-<unix seconds>.db` — rotation
 /// only ever removes names matching it.
-fn is_snapshot_name(name: &str) -> bool {
+pub(crate) fn is_snapshot_name(name: &str) -> bool {
     stamp_of(name).is_some()
 }
 

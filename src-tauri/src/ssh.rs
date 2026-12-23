@@ -223,7 +223,7 @@ pub struct ProvisionReport {
 /// resolve against the login user's home (ssh starts there), so no
 /// username or path is ever interpolated — the `restrict` line rides
 /// stdin (#38: the remote shell re-parses whatever the command carries).
-const INJECT_COMMAND: &str =
+pub(crate) const INJECT_COMMAND: &str =
     "umask 077 && mkdir -p .ssh && chmod 700 .ssh && cat >> .ssh/authorized_keys";
 
 /// Null device for `-F` / `GlobalKnownHostsFile` on this platform.
@@ -398,7 +398,7 @@ pub(crate) fn validate_user(user: &str) -> Result<(), SshError> {
 
 /// Validate a connection target's addr/user charsets (the node name is
 /// validated by the store-path functions).
-fn validate_target(target: &SshTarget) -> Result<(), SshError> {
+pub(crate) fn validate_target(target: &SshTarget) -> Result<(), SshError> {
     validate_addr(&target.addr)?;
     validate_user(&target.user)?;
     Ok(())
@@ -453,8 +453,26 @@ fn temp_keygen_dir() -> Result<PathBuf, SshError> {
 /// Invalid node name, ssh-keygen missing or failing, or filesystem
 /// failure.
 pub fn generate_keypair(node: &str) -> Result<NodeKeyPair, SshError> {
+    mint_keypair(node, &format!("hlm-hub@{node}"))
+}
+
+/// Mint the Storage box keypair (#102, ADR-0007 box-key lifecycle): the
+/// Hub generates the pair at box designation — the same system ssh-keygen
+/// route as the per-Node keys. The private half rides to the archiving
+/// Node's 0600 store; the public half rides to the box's authorized_keys
+/// behind the forced-command wrap ([`crate::storage_box::box_authorized_line`]).
+///
+/// # Errors
+/// Invalid box Node name, ssh-keygen missing or failing, or filesystem
+/// failure.
+pub fn generate_box_keypair(node: &str) -> Result<NodeKeyPair, SshError> {
+    mint_keypair(node, &format!("hlm-box@{node}"))
+}
+
+/// The shared mint: ssh-keygen ed25519 under `comment`, private + public
+/// read back, fingerprint computed; the temp dir is always removed.
+fn mint_keypair(node: &str, comment: &str) -> Result<NodeKeyPair, SshError> {
     crate::secrets::validate_name(node, "node name")?;
-    let comment = format!("hlm-hub@{node}");
     let dir = temp_keygen_dir()?;
     let key_path = dir.join("id");
     let result = (|| -> Result<NodeKeyPair, SshError> {
@@ -465,7 +483,7 @@ pub fn generate_keypair(node: &str) -> Result<NodeKeyPair, SshError> {
             .arg("-N")
             .arg("")
             .arg("-C")
-            .arg(&comment)
+            .arg(comment)
             .arg("-f")
             .arg(&key_path)
             .output()

@@ -102,6 +102,9 @@ pub const DEFAULT_OMP_BIN: &str = "omp";
 pub const DEFAULT_BOX_KEEP: usize = 24;
 /// Storage-box snapshot push cadence in seconds.
 pub const DEFAULT_BOX_INTERVAL_S: f64 = 3600.0;
+/// Default archive bound (#102, spec #57 Family 6): 85% of disk used —
+/// the pct bound is the default of the exactly-one pair the user enables.
+pub const DEFAULT_ARCHIVE_BOUND_PCT: f64 = 85.0;
 /// One declared Engine: registry-validated id plus its base URL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEntry {
@@ -192,6 +195,9 @@ pub struct Config {
     pub delivery: DeliveryConfig,
     /// Storage box designation (`[storage_box]`); inert by default.
     pub storage_box: StorageBoxConfig,
+    /// Archive config (`[archive]`, #102): the Node-side automatic
+    /// archive bound + box designation; inert by default.
+    pub archive: ArchiveConfig,
 }
 
 /// Storage box designation (spec #57 §Hub, ADR-0005): one
@@ -227,6 +233,53 @@ pub struct StorageBoxConfig {
     /// the Nodes' failover-push target and the Hub's gap-pull source
     /// (#100); `None` keeps both inert.
     pub url: Option<String>,
+    /// `storage_box.archive_dir` — box-side: the directory archived
+    /// models land in (the archive-receive endpoint and box-cleanup
+    /// delete resolve under it); default `~/archive`. The hub-side
+    /// roles ignore it.
+    pub archive_dir: Option<String>,
+}
+
+/// Which of the two archive bounds is active (#102, spec #57 Family 6):
+/// the user enables EXACTLY ONE — percent of disk used or GB of disk
+/// used. The default is [`DEFAULT_ARCHIVE_BOUND_PCT`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArchiveBound {
+    /// Percent of the filesystem used (the crossing point).
+    Pct(f64),
+    /// GB (decimal, 1e9 bytes) of the filesystem used.
+    Gb(u64),
+}
+
+/// Archive configuration (`[archive]`, #102): the Node-side automatic
+/// archive bound + the Node-side storage-box designation the archive
+/// loop pushes to. Inert by default: the bound exists (85% pct) but the
+/// loop stays inert until a box is fully designated AND the box key +
+/// pinned host keys are provisioned on this Node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchiveConfig {
+    /// The one enabled bound (exactly one — config refuses a pair).
+    pub bound: ArchiveBound,
+    /// `archive.box_node` — the storage box's Node name.
+    pub box_node: Option<String>,
+    /// `archive.box_addr` — the box's reachable address.
+    pub box_addr: Option<String>,
+    /// `archive.box_user` — the dedicated ssh user on the box.
+    pub box_user: Option<String>,
+}
+
+impl ArchiveConfig {
+    /// The designated box as an ssh target; `None` when the designation
+    /// is absent (the loop stays inert — "only when a Storage box is
+    /// configured", spec #57). Partial designations never resolve: the
+    /// config boundary refuses them.
+    pub fn box_target(&self) -> Option<crate::ssh::SshTarget> {
+        Some(crate::ssh::SshTarget {
+            node: self.box_node.clone()?,
+            addr: self.box_addr.clone()?,
+            user: self.box_user.clone()?,
+        })
+    }
 }
 
 /// CLI flags overriding config file; every field mirrors [`Config`] key
@@ -328,6 +381,8 @@ pub fn resolve(
     // Storage box (#93): resolved before engines — receiving enabled
     // admits the storage-only `engines = []` shape.
     let storage_box = resolve_storage_box(file.storage_box.as_ref(), &mut warnings)?;
+    // Archive (#102): the Node-side bound + box designation.
+    let archive = resolve_archive(file.archive.as_ref(), &mut warnings)?;
     let legacy_keys = file.engine.is_some() || file.basalt_url.is_some();
     let mut engines = match file.engines.as_deref() {
         // A storage-only Node is legitimate (spec #57 §Hub Node
@@ -575,6 +630,7 @@ pub fn resolve(
             alerts,
             delivery,
             storage_box,
+            archive,
         },
         warnings,
         non_loopback_host,
@@ -590,7 +646,7 @@ fn resolve_storage_box(
     section: Option<&StorageBoxFileSection>,
     warnings: &mut Vec<String>,
 ) -> Result<StorageBoxConfig, String> {
-    let (receive, dir, node, addr, user, keep, url) = match section {
+    let (receive, dir, node, addr, user, keep, url, archive_dir) = match section {
         Some(s) => (
             s.receive.unwrap_or(false),
             s.dir.clone(),
@@ -599,8 +655,9 @@ fn resolve_storage_box(
             s.user.clone(),
             s.keep,
             s.url.clone(),
+            s.archive_dir.clone(),
         ),
-        None => (false, None, None, None, None, None, None),
+        None => (false, None, None, None, None, None, None, None),
     };
     if let Some(dir) = &dir {
         // The dir rides sftp batch lines (space-separated, no quoting)
@@ -614,6 +671,24 @@ fn resolve_storage_box(
         if bad {
             return Err(
                 "storage_box.dir: expected a non-empty path without control \
+                 characters, whitespace, glob characters, or a leading `-`"
+                    .to_owned(),
+            );
+        }
+    }
+
+    if let Some(archive_dir) = &archive_dir {
+        // The archive dir resolves the box-side landing path: the same
+        // charset discipline as `dir` (no control characters, whitespace,
+        // glob characters, or a leading `-`).
+        let bad = archive_dir.is_empty()
+            || archive_dir
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '*' | '?' | '['))
+            || archive_dir.starts_with('-');
+        if bad {
+            return Err(
+                "storage_box.archive_dir: expected a non-empty path without control \
                  characters, whitespace, glob characters, or a leading `-`"
                     .to_owned(),
             );
@@ -682,6 +757,76 @@ fn resolve_storage_box(
         keep,
         interval_s,
         url,
+        archive_dir,
+    })
+}
+
+/// Resolve the `[archive]` section (#102, spec #57 Family 6): the one
+/// enabled archive bound + the Node-side box designation. Boundary-strict
+/// on both: the user enables EXACTLY ONE bound (a pair is refused, none
+/// defaults to [`DEFAULT_ARCHIVE_BOUND_PCT`]), and the box designation
+/// is all-or-nothing (a partial designation would silently disable
+/// archiving).
+fn resolve_archive(
+    section: Option<&ArchiveFileSection>,
+    warnings: &mut Vec<String>,
+) -> Result<ArchiveConfig, String> {
+    let (bound_pct, bound_gb, box_node, box_addr, box_user) = match section {
+        Some(s) => (
+            s.bound_pct,
+            s.bound_gb,
+            s.box_node.clone(),
+            s.box_addr.clone(),
+            s.box_user.clone(),
+        ),
+        None => (None, None, None, None, None),
+    };
+    // Exactly one bound (spec #57: "the user enables exactly one").
+    let bound = match (bound_pct, bound_gb) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "archive: enable exactly one bound — bound_pct and bound_gb \
+                 are mutually exclusive"
+                    .to_owned(),
+            );
+        }
+        (Some(pct), None) => {
+            if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+                return Err("archive.bound_pct: must be finite and in (0, 100]".to_owned());
+            }
+            ArchiveBound::Pct(pct)
+        }
+        (None, Some(gb)) => {
+            if gb == 0 {
+                return Err("archive.bound_gb: must be positive".to_owned());
+            }
+            ArchiveBound::Gb(gb)
+        }
+        (None, None) => ArchiveBound::Pct(DEFAULT_ARCHIVE_BOUND_PCT),
+    };
+    // The box designation is all-or-nothing (the push-role precedent).
+    let desig = [box_node.is_some(), box_addr.is_some(), box_user.is_some()];
+    if desig.iter().any(|&p| p) && !desig.iter().all(|&p| p) {
+        return Err(
+            "archive: the box designation needs box_node, box_addr and box_user together"
+                .to_owned(),
+        );
+    }
+    if let (Some(node), Some(addr), Some(user)) = (&box_node, &box_addr, &box_user) {
+        crate::secrets::validate_name(node, "archive.box_node")
+            .map_err(|e| format!("archive.box_node: {e}"))?;
+        crate::ssh::validate_addr(addr).map_err(|e| format!("archive.box_addr: {e}"))?;
+        crate::ssh::validate_user(user).map_err(|e| format!("archive.box_user: {e}"))?;
+    }
+    if section.is_some() && box_node.is_none() {
+        warnings
+            .push("archive: no box designated — the automatic archive loop stays inert".to_owned());
+    }
+    Ok(ArchiveConfig {
+        bound,
+        box_node,
+        box_addr,
+        box_user,
     })
 }
 
@@ -1240,6 +1385,7 @@ struct FileConfig {
     alerts: Option<BTreeMap<String, AlertRuleFile>>,
     delivery: Option<DeliveryFileSection>,
     storage_box: Option<StorageBoxFileSection>,
+    archive: Option<ArchiveFileSection>,
 }
 
 /// One `[[engines]]` table: `id` and `url` both required, unknown keys
@@ -1284,6 +1430,19 @@ struct StorageBoxFileSection {
     keep: Option<usize>,
     interval_s: Option<f64>,
     url: Option<String>,
+    archive_dir: Option<String>,
+}
+
+/// One `[archive]` table (#102): every key optional, unknown keys
+/// rejected (the whole file degrades like any malformed one).
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveFileSection {
+    bound_pct: Option<f64>,
+    bound_gb: Option<u64>,
+    box_node: Option<String>,
+    box_addr: Option<String>,
+    box_user: Option<String>,
 }
 
 /// One `[alerts.<rule>]` table: every key optional (a missing key takes
@@ -1555,6 +1714,12 @@ mod tests {
                 repos: vec![],
                 alerts: AlertsConfig::with_defaults(),
                 delivery: DeliveryConfig::default(),
+                archive: ArchiveConfig {
+                    bound: ArchiveBound::Pct(DEFAULT_ARCHIVE_BOUND_PCT),
+                    box_node: None,
+                    box_addr: None,
+                    box_user: None,
+                },
                 storage_box: StorageBoxConfig {
                     receive: false,
                     dir: None,
@@ -1564,6 +1729,7 @@ mod tests {
                     keep: DEFAULT_BOX_KEEP,
                     interval_s: DEFAULT_BOX_INTERVAL_S,
                     url: None,
+                    archive_dir: None,
                 },
             }
         );
@@ -2431,6 +2597,85 @@ dir = \"snapshots\"
             "{:?}",
             r.warnings
         );
+    }
+
+    #[test]
+    fn archive_defaults_to_the_85_pct_bound() {
+        let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.archive.bound,
+            ArchiveBound::Pct(DEFAULT_ARCHIVE_BOUND_PCT)
+        );
+        assert_eq!(r.config.archive.box_target(), None);
+        assert!(r.warnings.is_empty());
+    }
+
+    #[test]
+    fn archive_bounds_are_exactly_one() {
+        // Both bounds refuse (spec #57: "the user enables exactly one").
+        let toml = "[archive]\nbound_pct = 80.0\nbound_gb = 500\n";
+        let e =
+            resolve(Some(toml), &Flags::default(), &defaults()).expect_err("both bounds refuse");
+        assert!(e.contains("exactly one bound"), "{e}");
+        // Neither bound: the default rides.
+        let toml = "[archive]\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.archive.bound,
+            ArchiveBound::Pct(DEFAULT_ARCHIVE_BOUND_PCT)
+        );
+        // The GB bound + the range validation.
+        let toml = "[archive]\nbound_gb = 500\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.archive.bound, ArchiveBound::Gb(500));
+        let toml = "[archive]\nbound_pct = 0.0\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
+        let toml = "[archive]\nbound_pct = 101.0\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
+        let toml = "[archive]\nbound_gb = 0\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
+    }
+
+    #[test]
+    fn archive_box_designation_is_all_or_nothing() {
+        // A partial designation refuses (the push-role precedent).
+        let toml = "[archive]\nbox_node = \"nas\"\n";
+        let e = resolve(Some(toml), &Flags::default(), &defaults())
+            .expect_err("partial designation refuses");
+        assert!(e.contains("box_node, box_addr and box_user"), "{e}");
+        // The full designation resolves the target.
+        let toml =
+            "[archive]\nbox_node = \"nas\"\nbox_addr = \"10.0.0.20\"\nbox_user = \"boxuser\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        let target = r.config.archive.box_target().expect("target");
+        assert_eq!(target.node, "nas");
+        assert_eq!(target.addr, "10.0.0.20");
+        assert_eq!(target.user, "boxuser");
+        // A section without a box: the loop stays inert, with a warning.
+        let toml = "[archive]\nbound_pct = 80.0\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert!(r.config.archive.box_target().is_none());
+        assert!(
+            r.warnings.iter().any(|w| w.contains("no box designated")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn storage_box_archive_dir_validates_the_charset() {
+        // The archive dir resolves the box-side landing path: shell
+        // metacharacters never ride it (the #93 dir rule).
+        let toml =
+            "[storage_box]\nreceive = true\ndir = \"snapshots\"\narchive_dir = \"my/archive\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.storage_box.archive_dir.as_deref(),
+            Some("my/archive")
+        );
+        let toml =
+            "[storage_box]\nreceive = true\ndir = \"snapshots\"\narchive_dir = \"a; rm -rf /\"\n";
+        assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
     }
 
     #[test]

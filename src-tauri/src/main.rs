@@ -8,7 +8,7 @@
 mod gui;
 
 use home_lab_monitor::{
-    bridge, collector, config, delivery, hub, secrets, server, slack, storage_box, store,
+    archive, bridge, collector, config, delivery, hub, secrets, server, slack, storage_box, store,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -26,6 +26,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("dispatcher") => {
             return home_lab_monitor::dispatcher::cmd_dispatcher()
+                .map_err(|e| -> Box<dyn std::error::Error> { e });
+        }
+        Some("archive-receive") => {
+            return home_lab_monitor::archive::cmd_archive_receive()
                 .map_err(|e| -> Box<dyn std::error::Error> { e });
         }
         Some("mcp-slack") => {
@@ -162,6 +166,11 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
             Err(e) => tracing::warn!(error = %e, "storage box snapshot push disabled"),
         }
     }
+
+    // Archive loop (#102): Node-side — inert unless `[archive]`
+    // designates a box AND the box key + pinned host keys are
+    // provisioned on this Node.
+    archive::spawn_auto(cfg, Arc::clone(&store), Some(Arc::clone(&delivery)));
 
     // Gap-pull (#100): hub-side — after a revival or replacement, pull
     // the outage window from the box's export route. Gated on the push

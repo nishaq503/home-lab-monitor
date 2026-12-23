@@ -169,6 +169,24 @@ impl Delivery {
         }
     }
 
+    /// Notify a management event (#102 — archive moves): one JSON POST
+    /// to each configured HTTP endpoint, under the same suppression as
+    /// alerts (maintenance, then quiet hours — delivery only, never
+    /// recording). The tray sink carries `AlertEvent` shape only;
+    /// management events ride webhook/ntfy.
+    pub fn notify_management(&self, ts: f64, payload: Value) {
+        if self.suppressed(ts) {
+            tracing::debug!("management delivery suppressed");
+            return;
+        }
+        if let Some(url) = &self.config.webhook_url {
+            post(&self.agent, url, &payload);
+        }
+        if let Some(url) = &self.config.ntfy_url {
+            post(&self.agent, url, &payload);
+        }
+    }
+
     /// Start the dead-man ping loop when at least one HTTP endpoint is
     /// configured: a liveness heartbeat while `alive` holds, stopping
     /// when it drops. Suppression never touches it.
@@ -514,6 +532,23 @@ mod tests {
         assert_eq!(webhook.posted(), vec![warning.clone(), critical.clone()]);
         assert_eq!(ntfy.posted(), vec![warning, critical]);
         assert_eq!(tray_count(&seen), 2);
+    }
+
+    #[test]
+    fn management_events_reach_every_http_channel() {
+        // #102: archive moves notify through the same channels + the
+        // same suppression as alerts (the tray carries AlertEvent only).
+        let webhook = fake_endpoint();
+        let ntfy = fake_endpoint();
+        let delivery = delivery(
+            config_with(Some(webhook.url.clone()), Some(ntfy.url.clone())),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        let payload = json!({"kind": "archive", "model": "m1", "bytes": 11});
+        delivery.notify_management(1_000.0, payload.clone());
+        assert_eq!(webhook.posted(), vec![payload.clone()]);
+        assert_eq!(ntfy.posted(), vec![payload]);
     }
 
     #[test]

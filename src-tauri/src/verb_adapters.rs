@@ -392,6 +392,9 @@ mod tests {
             config_error: None,
             tools_dir: None,
             secrets_base: None,
+            archive_box: None,
+            box_archive_dir: None,
+            box_receive_dir: None,
         }
     }
 

@@ -847,3 +847,34 @@
   (bookmark / Hub shell) rather than from the dashboard's nav. Trigger:
   the freeze relaxes for navigation, or a Hub shell lands → link the
   fleet surface from it.
+- **Archive deletes a model that may still be loaded (#102)** — the
+  archive move deletes the Node's local copy after the box confirms the
+  verified arrival, but nothing checks whether an Engine currently holds
+  the model loaded (the #98 ledger records recency, not liveness). A
+  loaded-then-archived model keeps serving from the Engine's memory until
+  unload; the load composition pull-backs first, so recovery is automatic.
+  Trigger: an Engine errors on a missing model file mid-session → add a
+  loaded-set check to the archive loop's candidate filter (or refuse the
+  `archive` verb for loaded models).
+- **`bound_gb` compares used GB, not free GB (#102)** — the GB bound reads
+  the used side of `df` (decimal GB: `used_bytes <= gb * 1e9`); a user
+  reading "bound_gb = 500" as "archive when free drops below 500 GB" gets
+  the inverse. Trigger: users report the loop firing at the wrong time →
+  add a free-GB interpretation or a config warning naming the convention.
+- **The automatic archive loop audits under no surface (#102)** — the
+  loop's moves ride `tracing` + the notify seam; `Surface::Auto` stays
+  reserved (audit rows are Hub-driven invocations), and the #98 note above
+  already files the Hub-side ledger view. Trigger: the Hub UI needs an
+  archive-history view → give the loop an audit ride (`Surface::Auto`) or
+  a Hub-side ledger ingest.
+- **Pull-back rides the box credential's `send` op (#102)** — spec #57
+  says both directions ride one credential, so the endpoint's op allowlist
+  includes `send` (the box streams an archived model back). A stricter
+  reading (send = a separate credential) would split the key pair.
+  Trigger: the spec clarifies send must be separately credentialed → mint
+  a second pair or gate `send` behind an envelope flag.
+- **Box-key provisioning UI is #106 (#102)** — `provision_box_key` (Hub
+  side) mints and pushes the pair at box designation; no UI calls it yet,
+  and the box-full prompt's row deletion awaits the `box-cleanup-delete`
+  verb's UI seam. Trigger: #106 lands → wire the designation flow to the
+  provisioning seam + the box-full prompt to `box-cleanup-delete`.

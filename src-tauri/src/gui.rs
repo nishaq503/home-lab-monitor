@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use home_lab_monitor::{collector, config, delivery, hub, server, shell, storage_box, store};
+use home_lab_monitor::{
+    archive, collector, config, delivery, hub, server, shell, storage_box, store,
+};
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -345,6 +347,11 @@ fn start_backend(
             cfg.http_timeout_s,
         );
     }
+
+    // Archive loop (#102): Node-side — inert unless `[archive]`
+    // designates a box AND the box key + pinned host keys are
+    // provisioned on this Node.
+    archive::spawn_auto(cfg, Arc::clone(&store), Some(Arc::clone(&delivery)));
 
     let engines = cfg
         .engines
