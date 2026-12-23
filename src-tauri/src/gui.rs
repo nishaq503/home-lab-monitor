@@ -189,22 +189,31 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
         &cfg.node_name,
         &engine_ids,
     )?);
-    let engine = collector::create(&cfg.engines[0].id, &cfg.engines[0].url, cfg.http_timeout_s)?;
+    // Fan-out (spec #57): one collector per configured Engine, one
+    // poll thread each; an Engine whose collector has not landed yet
+    // (#85–88) refuses the run at startup — never silently dropped.
+    let collectors = cfg
+        .engines
+        .iter()
+        .map(|e| collector::create(&e.id, &e.url, cfg.http_timeout_s))
+        .collect::<Result<Vec<_>, _>>()?;
     let poller = Arc::new(collector::Poller::new(
-        engine,
+        collectors,
         Arc::clone(&store),
         cfg.tick_s,
     ));
-
-    let poller_thread = Arc::clone(&poller);
-    std::thread::spawn(move || poller_thread.run());
+    poller.run();
 
     let server = server::Server::bind(&cfg.host, cfg.port, store, poller)?;
+    let engines = cfg
+        .engines
+        .iter()
+        .map(|e| format!("{} {}", e.id, e.url))
+        .collect::<Vec<_>>()
+        .join(", ");
     tracing::info!(
-        "home-lab-monitor: owner mode — dashboard at {} · {} {} · tick {}s · db {}",
+        "home-lab-monitor: owner mode — dashboard at {} · {engines} · tick {}s · db {}",
         shell::window_url(&cfg.host, cfg.port),
-        cfg.engines[0].id,
-        cfg.engines[0].url,
         cfg.tick_s,
         cfg.db_path.display()
     );

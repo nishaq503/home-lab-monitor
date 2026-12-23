@@ -8,10 +8,12 @@
 //!    runs of the same monitor never agree on those, so they carry no
 //!    parity signal.
 //! 2. The seam divergences reserved by ADR-0002 and the engine dimension
-//!    (ADR-0005/spec #59) are whitelisted: the `node`/`engine` columns on
-//!    rows, the additive quantile columns, composite PKs, the additive
-//!    `node_name` API field, and the `meta` table. Everything else is
-//!    compared exactly.
+//!    (ADR-0005/spec #59, #66, #74) are whitelisted: the `node`/`engine`
+//!    columns on rows, the additive quantile columns, composite PKs, the
+//!    additive `node_name` API field, the additive per-engine `engines`
+//!    liveness map under `monitor` (run-dependent state; its contract is
+//!    unit-tested in `collector.rs`), and the `meta` table. Everything
+//!    else is compared exactly.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -28,6 +30,10 @@ const VOLATILE: &[(&str, &[&[&str]])] = &[
             &["now"],
             &["monitor", "last_ok_at"],
             &["monitor", "age_s"],
+            // spec #74: the additive per-engine liveness map is
+            // run-dependent (up/age at capture time) — the frozen keys
+            // around it carry the parity signal.
+            &["monitor", "engines"],
             &["tick", "ts"],
             &["db", "file_bytes"],
             &["db", "ticks"],

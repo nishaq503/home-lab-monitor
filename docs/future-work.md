@@ -197,12 +197,12 @@
   different spelling — rename before configs/data exist, then treat as a
   migration.
 - **Non-Basalt engines validate but cannot collect yet** — #60 extended
-  the registry to all six spec engines, so `[[engines]]`/`--engine` accept
-  `ollama` etc., but `collector::create` still answers `UnknownEngine` for
-  them until #85–88 land the collectors — the error says "unknown" for a
-  known id. Trigger: #85 (first non-Basalt collector) — land the collector
-  or give `create` a known-but-unimplemented error so the message stays
-  honest.
+  the registry to all six spec engines, and #74's fan-out constructs a
+  collector for every declared Engine at startup, so a collector-less
+  Engine (`ollama` etc.) refuses the whole run — `create` answers
+  `CollectorError::NotImplemented`, naming the Engine honestly (a
+  declared Engine is never silently dropped, ticket #60's rule).
+  Trigger: #85 (first non-Basalt collector) — land the collector.
 - **Settings/wizard still merge-save the legacy `basalt_url` key** —
   ticket #19's `merge_general` writes `basalt_url` + `node_name`; against
   an `[[engines]]` file the legacy key is ignored with a warning (the
@@ -284,17 +284,21 @@
   passes the `extension_ui_request` frame (form HTML included) through
   unrendered; HTML → chat rendering is #73's Slack transport. Trigger:
   #73 implementation.
-- **Snapshot `tick` field is the primary Engine** — under a multi-Engine
-  config the frozen `tick` field keeps its meaning as the first configured
-  Engine's latest tick; the additive engine-keyed `ticks` map (#66) carries
-  every Engine's latest, and the frozen frontend renders `tick` only.
-  Trigger: #74 (collector fan-out) reworks the snapshot `monitor` payload
-  for per-engine liveness — surface per-engine ticks in the dashboard then.
-- **Settings can declare Engines the monitor does not poll yet** — #67
-  lets the settings UI and wizard declare several Engines, but the poller
-  stays single on engines[0] (#66) and the tray liveness line still reads
-  the "Basalt" label off the engines[0] snapshot. Trigger: #74
-  (collector fan-out) → per-engine liveness in tray and dashboard.
+- **Snapshot `tick`/`monitor` frozen fields are the primary Engine** —
+  #74's fan-out landed: the frozen `monitor` keys and `tick` field keep
+  their meaning as the first configured Engine's state; the additive
+  engine-keyed `ticks` map (#66) and the additive `monitor.engines`
+  liveness map (#74: up/last_ok_at/age_s/error per Engine) carry every
+  Engine's data, and the frozen frontend renders the primary's only.
+  Trigger: #85 (first non-Basalt collector) — the first working
+  multi-Engine config makes per-engine ticks and liveness worth
+  surfacing in the dashboard.
+- **Tray liveness line shows the primary Engine under a hardcoded
+  "Basalt" label** — #74's fan-out polls every declared Engine (one
+  thread each), but the tray line still reads the primary Engine's
+  snapshot; until #85 a working config is single-Basalt-only, so the
+  label stays accurate. Trigger: #85 (first non-Basalt collector) →
+  per-engine tray liveness lines.
 - **Engine liveness path map is provisional** — `collector::liveness_path`
   (the wizard/settings "Test connection") hardcodes the cheapest
   always-on endpoint per Engine until the per-engine collectors own

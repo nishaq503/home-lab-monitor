@@ -46,9 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Headless CLI: wire config, store, collector, and server into the
-/// running monitor — poll loop on its own thread, dashboard bound and
-/// served until the process ends. A bind failure stays a hard error;
-/// the owner/attach probe is the desktop shell's (see `gui`).
+/// running monitor — one poll loop per Engine on its own thread,
+/// dashboard bound and served until the process ends. A bind failure
+/// stays a hard error; the owner/attach probe is the desktop shell's
+/// (see `gui`).
 fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     let resolution = config::load(flags)?;
     for warning in &resolution.warnings {
@@ -62,18 +63,26 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         &cfg.node_name,
         &engine_ids,
     )?);
-    let engine = collector::create(&cfg.engines[0].id, &cfg.engines[0].url, cfg.http_timeout_s)?;
+    // Fan-out (spec #57): one collector per configured Engine. An
+    // Engine whose collector has not landed yet (#85–88) refuses the
+    // run at startup — a declared Engine is never silently dropped
+    // (ticket #60's rule).
+    let collectors = cfg
+        .engines
+        .iter()
+        .map(|e| collector::create(&e.id, &e.url, cfg.http_timeout_s))
+        .collect::<Result<Vec<_>, _>>()?;
     let poller = Arc::new(collector::Poller::new(
-        engine,
+        collectors,
         Arc::clone(&store),
         cfg.tick_s,
     ));
 
-    // Poll loop runs for life of process; its stop signal is process
-    // ending (Python-era `collector.start()`/`stop()` bracket). When `main`
-    // returns, runtime exits and this thread dies with it.
-    let poller_thread = Arc::clone(&poller);
-    std::thread::spawn(move || poller_thread.run());
+    // One poll thread per Engine, for the life of the process; its stop
+    // signal is process ending (Python-era `collector.start()`/`stop()`
+    // bracket). When `main` returns, runtime exits and the threads die
+    // with it.
+    poller.run();
 
     let server = server::Server::bind(&cfg.host, cfg.port, Arc::clone(&store), poller)?;
     let dashboard = server.local_addr().map_or_else(
@@ -81,10 +90,14 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         |addr| format!("http://{addr}"),
     );
     tracing::info!("home-lab-monitor: dashboard at {dashboard}");
+    let engines = cfg
+        .engines
+        .iter()
+        .map(|e| format!("{} {}", e.id, e.url))
+        .collect::<Vec<_>>()
+        .join(", ");
     tracing::info!(
-        "home-lab-monitor: {} {} · tick {}s · db {}",
-        cfg.engines[0].id,
-        cfg.engines[0].url,
+        "home-lab-monitor: {engines} · tick {}s · db {}",
         cfg.tick_s,
         cfg.db_path.display()
     );

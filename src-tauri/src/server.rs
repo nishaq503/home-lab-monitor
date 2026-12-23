@@ -456,7 +456,7 @@ mod tests {
             Store::open(&dir.path().join("monitor.db"), "test-node", engines).expect("open store"),
         );
         let poller = Arc::new(Poller::new(
-            crate::collector::create("basalt", "http://127.0.0.1:9", 3.0).expect("collector"),
+            vec![crate::collector::create("basalt", "http://127.0.0.1:9", 3.0).expect("collector")],
             Arc::clone(&store),
             1.0,
         ));

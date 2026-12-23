@@ -68,6 +68,11 @@ pub enum CollectorError {
     /// Engine id outside registry vocabulary.
     #[error("unknown engine \"{0}\"")]
     UnknownEngine(String),
+    /// Known engine id whose collector has not landed yet (#85-88):
+    /// the run refuses at startup naming the Engine — a declared
+    /// Engine is never silently dropped (ticket #60's rule).
+    #[error("collector for engine \"{0}\" has not landed yet (#85-88)")]
+    NotImplemented(String),
 }
 
 /// Known engine ids (spec #57 registry): the `--engine` and `[[engines]]`
@@ -103,9 +108,10 @@ pub fn liveness_path(engine: &str) -> Option<&'static str> {
 ///
 /// # Errors
 ///
-/// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`] — and for
-/// known ids whose collector has not landed yet (#85–88) — or pattern
-/// compilation failure (const patterns — unreachable in practice).
+/// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`],
+/// [`CollectorError::NotImplemented`] for known ids whose collector has
+/// not landed yet (#85–88), or pattern compilation failure (const
+/// patterns — unreachable in practice).
 pub fn create(
     engine: &str,
     basalt_url: &str,
@@ -113,11 +119,12 @@ pub fn create(
 ) -> Result<Box<dyn EngineCollector>, CollectorError> {
     match engine {
         "basalt" => Ok(Box::new(BasaltCollector::new(basalt_url, http_timeout_s)?)),
+        other if ENGINES.contains(&other) => Err(CollectorError::NotImplemented(other.to_owned())),
         other => Err(CollectorError::UnknownEngine(other.to_owned())),
     }
 }
 
-/// Monitor's poll-loop state, read by [`Poller::snapshot`] while loop runs:
+/// Per-engine poll state, read by [`Poller::snapshot`] while loops run:
 /// liveness plus last fully successful pass's status payload.
 #[derive(Default)]
 struct PollerState {
@@ -127,34 +134,24 @@ struct PollerState {
     status: Option<Value>,
 }
 
-/// Poll loop: drives [`EngineCollector`] once per tick, persists each pass
-/// through store, serves live liveness/status state as `/api/snapshot`
-/// `monitor` payload — Python-era `Collector`, split from Engine trait so
-/// seam stays harvest-only.
-pub struct Poller {
+/// One Engine's poll loop: its collector, the store to persist through,
+/// the cadence, and liveness state. Shared as `Arc` so [`Poller::run`]
+/// gives each Engine its own thread — one slow or hanging Engine never
+/// starves the others (HTTP waits are bounded by the ureq timeout).
+struct EnginePoller {
     collector: Box<dyn EngineCollector>,
     store: Arc<Store>,
     tick_s: f64,
     state: Mutex<PollerState>,
 }
 
-impl Poller {
-    /// Assemble loop from registered collector, store to persist through,
-    /// resolved tick interval in seconds.
-    pub fn new(collector: Box<dyn EngineCollector>, store: Arc<Store>, tick_s: f64) -> Self {
-        Self {
-            collector,
-            store,
-            tick_s,
-            state: Mutex::new(PollerState::default()),
-        }
-    }
-
+impl EnginePoller {
     /// One pass: harvest, persist, record outcome. Failures never
     /// propagate — surface as `up: false` plus error text, Python-era
-    /// run-loop bookkeeping (Basalt outage or DB write failure degrades
-    /// liveness signal instead of killing loop).
-    pub fn poll_once(&self) {
+    /// run-loop bookkeeping (an Engine outage or DB write failure
+    /// degrades this Engine's liveness signal instead of killing the
+    /// loop — and never another Engine's).
+    fn poll_once(&self) {
         let result = self
             .collector
             .harvest()
@@ -187,7 +184,7 @@ impl Poller {
     /// (floored at 50 ms — Python-era wait). Blocks until process ends;
     /// that is stop signal. Desktop shell keeps polling while dashboard
     /// window hidden (close ≠ quit).
-    pub fn run(&self) {
+    fn run(&self) {
         loop {
             let t0 = now_secs();
             self.poll_once();
@@ -196,11 +193,11 @@ impl Poller {
         }
     }
 
-    /// `/api/snapshot` `monitor` payload: liveness fields plus last
-    /// successful pass's status fields — exactly Python-era
-    /// `Collector.snapshot()` keys; status fields absent from payload
-    /// are null.
-    pub fn snapshot(&self) -> Value {
+    /// The frozen `/api/snapshot` `monitor` payload's fields from this
+    /// Engine's state: liveness plus last fully successful pass's
+    /// status fields — exactly Python-era `Collector.snapshot()` keys;
+    /// status fields absent from payload are null.
+    fn monitor_fields(&self) -> Value {
         let g = self.lock_state();
         let age_s = g.last_ok_at.map(|t| now_secs() - t);
         let field = |key: &str| g.status.as_ref().and_then(|s| s.get(key)).cloned();
@@ -221,6 +218,22 @@ impl Poller {
         })
     }
 
+    /// This Engine's entry in the additive `engines` liveness map
+    /// (ADR-0005: liveness is per-engine — an Engine whose metrics
+    /// endpoint is disabled degrades in its own state, never another's).
+    /// Status fields stay with the primary Engine's frozen keys;
+    /// per-engine status surfaces ride the per-engine collector tickets.
+    fn liveness(&self) -> Value {
+        let g = self.lock_state();
+        let age_s = g.last_ok_at.map(|t| now_secs() - t);
+        json!({
+            "up": g.up,
+            "last_ok_at": g.last_ok_at,
+            "age_s": age_s,
+            "error": g.last_error,
+        })
+    }
+
     /// State lock. Guarded fields are plain data, so poisoned lock
     /// (reachable only through panic elsewhere in process) still holds
     /// consistent snapshot; recovering is safe.
@@ -228,6 +241,75 @@ impl Poller {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Poll fan-out (spec #57 foundation): one process, N Engines — one
+/// [`EnginePoller`] per configured Engine, in config order (the first is
+/// the primary Engine the frozen `monitor` payload keys describe).
+/// Drives each [`EngineCollector`] once per tick, persists every pass
+/// through store stamped with its Engine id, serves live liveness/status
+/// state as `/api/snapshot` `monitor` payload — Python-era `Collector`,
+/// split from Engine trait so seam stays harvest-only.
+pub struct Poller {
+    engines: Vec<Arc<EnginePoller>>,
+}
+
+impl Poller {
+    /// Assemble the fan-out from registered collectors — one per
+    /// configured Engine, in config order — the store to persist
+    /// through, and the resolved tick interval in seconds (uniform
+    /// cadence across Engines).
+    pub fn new(collectors: Vec<Box<dyn EngineCollector>>, store: Arc<Store>, tick_s: f64) -> Self {
+        let engines = collectors
+            .into_iter()
+            .map(|collector| {
+                Arc::new(EnginePoller {
+                    collector,
+                    store: Arc::clone(&store),
+                    tick_s,
+                    state: Mutex::new(PollerState::default()),
+                })
+            })
+            .collect();
+        Self { engines }
+    }
+
+    /// One pass per Engine: harvest, persist, record outcome. Engines
+    /// are independent — one failing never touches another's state.
+    pub fn poll_once(&self) {
+        for engine in &self.engines {
+            engine.poll_once();
+        }
+    }
+
+    /// Start the poll loops: one thread per Engine, each passing once
+    /// per `tick_s`. Returns immediately — the loops run for the life
+    /// of the process; process ending is the stop signal.
+    pub fn run(&self) {
+        for engine in &self.engines {
+            let engine = Arc::clone(engine);
+            std::thread::spawn(move || engine.run());
+        }
+    }
+
+    /// `/api/snapshot` `monitor` payload: the frozen keys describe the
+    /// primary (first configured) Engine — a single-Engine config's
+    /// payload is exactly the pre-fan-out one — plus the additive
+    /// engine-keyed `engines` liveness map (ADR-0005).
+    pub fn snapshot(&self) -> Value {
+        let mut engines = serde_json::Map::with_capacity(self.engines.len());
+        for engine in &self.engines {
+            engines.insert(engine.collector.name().to_owned(), engine.liveness());
+        }
+        let mut payload = self
+            .engines
+            .first()
+            .map_or_else(|| json!({}), |engine| engine.monitor_fields());
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("engines".to_owned(), json!(engines));
+        }
+        payload
     }
 }
 
@@ -599,6 +681,7 @@ fn opt_i64(v: Option<&Value>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MIN_TICK_S;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[test]
     fn parse_prometheus_reads_names_labels_and_values() {
@@ -742,32 +825,46 @@ basalt_quoted \"5\"\n";
         assert!(ENGINES.contains(&crate::config::DEFAULT_ENGINE));
         let c = create("basalt", "http://127.0.0.1:9", 3.0).expect("basalt");
         assert_eq!(c.name(), "basalt");
-        // Known id without a collector yet (#86): refuses until it lands.
+        // Known id without a collector yet (#85-88): refuses until it
+        // lands — honestly distinguished from an id outside the
+        // registry vocabulary.
         assert!(matches!(
             create("llama.cpp", "http://127.0.0.1:9", 3.0),
+            Err(CollectorError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            create("not-an-engine", "http://127.0.0.1:9", 3.0),
             Err(CollectorError::UnknownEngine(_))
         ));
     }
 
-    /// Test double for Engine seam: fails `fail_times` harvests with
-    /// [`CollectorError::BadStatus`], then serves fixed status payload.
+    /// Test double for Engine seam: fails the first `fail_times`
+    /// harvests with [`CollectorError::BadStatus`], delays each
+    /// successful pass by `delay`, then serves a fixed status payload.
+    /// `Clone` shares the attempt counter, so a test can observe a
+    /// spawned loop's cadence through the clone.
+    #[derive(Clone)]
     struct FakeEngine {
-        fail_times: AtomicUsize,
-        attempts: AtomicUsize,
+        name: &'static str,
+        fail_times: Arc<AtomicUsize>,
+        attempts: Arc<AtomicUsize>,
+        delay: Duration,
     }
 
     impl FakeEngine {
-        fn new(fail_times: usize) -> Self {
+        fn new(name: &'static str, fail_times: usize, delay: Duration) -> Self {
             Self {
-                fail_times: AtomicUsize::new(fail_times),
-                attempts: AtomicUsize::new(0),
+                name,
+                fail_times: Arc::new(AtomicUsize::new(fail_times)),
+                attempts: Arc::new(AtomicUsize::new(0)),
+                delay,
             }
         }
     }
 
     impl EngineCollector for FakeEngine {
         fn name(&self) -> &'static str {
-            "fake"
+            self.name
         }
 
         fn harvest(&self) -> Result<Harvest, CollectorError> {
@@ -775,6 +872,7 @@ basalt_quoted \"5\"\n";
             if n < self.fail_times.load(Ordering::SeqCst) {
                 return Err(CollectorError::BadStatus);
             }
+            std::thread::sleep(self.delay);
             Ok(Harvest {
                 tick: Tick {
                     ts: 1.0,
@@ -802,7 +900,11 @@ basalt_quoted \"5\"\n";
         let store = Arc::new(
             Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open"),
         );
-        let poller = Poller::new(Box::new(FakeEngine::new(2)), store.clone(), 1.0);
+        let poller = Poller::new(
+            vec![Box::new(FakeEngine::new("fake", 2, Duration::ZERO))],
+            store.clone(),
+            1.0,
+        );
 
         // Before any pass: down, no status, every snapshot key present.
         let s = poller.snapshot();
@@ -838,5 +940,84 @@ basalt_quoted \"5\"\n";
         assert_eq!(s["activity"], json!({"requests": 7}));
         assert_eq!(s["context"], json!({"native": 1024}));
         assert_eq!(store.db_info().expect("db info").ticks, 1);
+    }
+
+    #[test]
+    fn fanout_stamps_ticks_and_liveness_per_engine() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(
+                &dir.path().join("monitor.db"),
+                "test-node",
+                &["fake-a", "fake-b", "fake-c"],
+            )
+            .expect("open"),
+        );
+        // fake-b fails every pass: its outage must not touch the others.
+        let poller = Poller::new(
+            vec![
+                Box::new(FakeEngine::new("fake-a", 0, Duration::ZERO)),
+                Box::new(FakeEngine::new("fake-b", usize::MAX, Duration::ZERO)),
+                Box::new(FakeEngine::new("fake-c", 0, Duration::ZERO)),
+            ],
+            Arc::clone(&store),
+            1.0,
+        );
+
+        poller.poll_once();
+
+        // Both healthy Engines' ticks persisted, stamped with their
+        // engine id (the store's engine-keyed read proves the stamp);
+        // the failing Engine persisted nothing.
+        assert!(store.latest_tick("fake-a").expect("read").is_some());
+        assert!(store.latest_tick("fake-b").expect("read").is_none());
+        assert!(store.latest_tick("fake-c").expect("read").is_some());
+        // Frozen `monitor` keys keep the primary (first) Engine; the
+        // additive `engines` map carries every Engine's liveness —
+        // one Engine's outage never downgrades another's (ADR-0005).
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(true));
+        assert_eq!(s["engines"]["fake-a"]["up"], json!(true));
+        assert_eq!(s["engines"]["fake-b"]["up"], json!(false));
+        assert!(
+            s["engines"]["fake-b"]["error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty())
+        );
+        assert_eq!(s["engines"]["fake-c"]["up"], json!(true));
+    }
+
+    #[test]
+    fn fanout_cadence_is_uniform_and_a_slow_engine_starves_nobody() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(
+                &dir.path().join("monitor.db"),
+                "test-node",
+                &["fast", "slow"],
+            )
+            .expect("open"),
+        );
+        let fast = FakeEngine::new("fast", 0, Duration::ZERO);
+        // The slow Engine's 600 ms harvest models a hanging endpoint
+        // within the HTTP timeout.
+        let slow = FakeEngine::new("slow", 0, Duration::from_millis(600));
+        let poller = Poller::new(
+            vec![Box::new(fast.clone()), Box::new(slow.clone())],
+            Arc::clone(&store),
+            MIN_TICK_S,
+        );
+
+        poller.run();
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // Uniform `tick_s` cadence: the fast Engine passes every
+        // MIN_TICK_S (~7 in the window). A scheduled-sequential loop
+        // coupled to the slow Engine's harvests would land near 2 —
+        // the per-Engine thread keeps cadences independent.
+        let fast_passes = fast.attempts.load(Ordering::SeqCst);
+        let slow_passes = slow.attempts.load(Ordering::SeqCst);
+        assert!(fast_passes >= 4, "fast Engine starved: {fast_passes}");
+        assert!(slow_passes >= 1, "slow Engine never passed: {slow_passes}");
     }
 }
