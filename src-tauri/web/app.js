@@ -295,6 +295,14 @@ const GROUPS = [
 	["turns", "Turns"],
 ];
 
+// 3-tier IA (spec #57, Family 1): nav tier headings with groups nested.
+// Group keys stay the scroll-spy + URL keys — the restructure adds no keys.
+const TIERS = [
+	["Core", ["serving", "throughput"]],
+	["Operational", ["queue", "cache", "memory", "hardware"]],
+	["Diagnostic", ["turns"]],
+];
+
 const THRESH = {
 	temp: [70, 80],
 	vram: [85, 95],
@@ -768,9 +776,11 @@ function renderNav() {
 		counts[br.group] = (counts[br.group] || 0) + 1;
 		worst[br.group] = br.level === "bad" ? "bad" : worst[br.group] || "warn";
 	}
-	$("nav").innerHTML = GROUPS.map(
-		([k, label]) =>
-			`<button data-k="${k}" class="${k === spy ? "active" : ""}">${label}${counts[k] ? `<span class="rowbadge${worst[k] === "warn" ? " warn" : ""}">${counts[k]}</span>` : ""}</button>`,
+	const label = Object.fromEntries(GROUPS);
+	const btn = (k) =>
+		`<button data-k="${k}" class="${k === spy ? "active" : ""}">${label[k]}${counts[k] ? `<span class="rowbadge${worst[k] === "warn" ? " warn" : ""}">${counts[k]}</span>` : ""}</button>`;
+	$("nav").innerHTML = TIERS.map(
+		([tier, keys]) => `<div class="tier${keys.includes(spy) ? " active" : ""}"><div class="tier-head">${tier}</div>${keys.map(btn).join("")}</div>`,
 	).join("");
 	$("nav")
 		.querySelectorAll("button")

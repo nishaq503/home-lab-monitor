@@ -215,3 +215,9 @@
   duplicate id refuses like a file duplicate). Per-entry flag syntax is
   deliberately not built. Trigger: a user need for per-engine flags, or
   #67 settling multi-engine editing in the UI.
+- **Tier headings carry no keys** — the #61 nav tiers (Core/Operational/
+  Diagnostic) are presentational headings; the addressable units stay the
+  group keys (`data-k`, `row-<key>`, scroll-spy). If URL-synced view state
+  (#62) or a tier-level deep-link/collapse request ever needs tier
+  addressing, the nav grows tier keys/anchors then. Trigger: #62 (URL
+  state rework) or a tier-addressing request.

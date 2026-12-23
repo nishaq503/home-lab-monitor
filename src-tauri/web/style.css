@@ -105,6 +105,21 @@ body {
   color: var(--accent);
   font-weight: 600;
 }
+
+.nav .tier-head {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 10px 10px 4px;
+}
+.nav .tier.active .tier-head {
+  color: var(--accent);
+}
+.nav .tier button {
+  padding-left: 22px;
+}
 .rowbadge {
   margin-left: auto;
   background: #2c1a1a;
@@ -537,6 +552,9 @@ tbody tr:hover td {
   .nav {
     flex-direction: row;
     flex-wrap: wrap;
+  }
+  .nav .tier {
+    display: contents;
   }
   .charts {
     grid-template-columns: 1fr;
