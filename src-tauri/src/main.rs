@@ -7,7 +7,7 @@
 
 mod gui;
 
-use home_lab_monitor::{bridge, collector, config, secrets, server, slack, store};
+use home_lab_monitor::{bridge, collector, config, hub, secrets, server, slack, store};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -84,7 +84,29 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // with it.
     poller.run();
 
-    let server = server::Server::bind(&cfg.host, cfg.port, Arc::clone(&store), poller)?;
+    // Hub ingest context (#83): presence signals + the default flush
+    // interval the ingest responses carry.
+    let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s));
+    let server = server::Server::bind(
+        &cfg.host,
+        cfg.port,
+        Arc::clone(&store),
+        poller,
+        Arc::clone(&hub_ctx),
+    )?;
+    // Node-push ingest (#83): inert unless hub_url is configured —
+    // outbound-only; the pusher opens no listener.
+    if let Some(url) = &cfg.hub_url {
+        Arc::new(hub::Pusher::new(
+            Arc::clone(&store),
+            url,
+            cfg.hub_token.clone(),
+            cfg.flush_interval_s,
+            cfg.http_timeout_s,
+        ))
+        .run();
+        tracing::info!("home-lab-monitor: pushing ticks to {url}");
+    }
     let dashboard = server.local_addr().map_or_else(
         || format!("http://{}:{}", cfg.host, cfg.port),
         |addr| format!("http://{addr}"),

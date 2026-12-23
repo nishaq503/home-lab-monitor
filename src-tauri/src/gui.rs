@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use home_lab_monitor::{collector, config, server, shell, store};
+use home_lab_monitor::{collector, config, hub, server, shell, store};
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -58,6 +58,10 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
     }
 
+    // Hub ingest context (#83): presence signals + the default flush
+    // interval, shared by the server and the window focus signal.
+    let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s));
+
     // First-run gate (ADR-0003): the wizard runs exactly when no config
     // file exists; skipping it writes the defaults and takes the same
     // finish path.
@@ -65,7 +69,7 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
 
     if !wizard {
         match shell::probe(&cfg.host, cfg.port)? {
-            shell::InstanceMode::Owner => start_backend(cfg)?,
+            shell::InstanceMode::Owner => start_backend(cfg, &hub_ctx)?,
             shell::InstanceMode::Attach => tracing::info!(
                 "home-lab-monitor: {}:{} held by a running monitor — attaching",
                 cfg.host,
@@ -90,6 +94,7 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         .manage(ShellState {
             flags: flags.clone(),
         })
+        .manage(hub_ctx)
         .invoke_handler(tauri::generate_handler![
             wizard_initial,
             wizard_test,
@@ -135,12 +140,19 @@ fn open_dashboard(app: &tauri::AppHandle, resolution: &config::Resolution) -> ta
         .inner_size(1280.0, 860.0)
         .build()?;
     let win = window.clone();
+    let hub = app.state::<Arc<hub::HubContext>>().inner().clone();
     window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            // A failed hide is non-fatal: the app stays resident
-            // either way, the window simply remains visible.
-            let _ = win.hide();
+        match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                // A failed hide is non-fatal: the app stays resident
+                // either way, the window simply remains visible.
+                let _ = win.hide();
+            }
+            // Presence signal (#83): the Hub's ingest directive rides
+            // 1 Hz while its window holds focus.
+            WindowEvent::Focused(focused) => hub.presence().set_focused(*focused),
+            _ => {}
         }
     });
     Ok(())
@@ -182,7 +194,10 @@ fn open_settings(app: &tauri::AppHandle) {
 /// Owner mode: open the store and run poller + in-process server
 /// exactly like the headless CLI — one serving path for both modes
 /// (spec #13). A bind failure stays a hard error.
-fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
+fn start_backend(
+    cfg: &config::Config,
+    hub_ctx: &Arc<hub::HubContext>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let engine_ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
     let store = Arc::new(store::Store::open(
         &cfg.db_path,
@@ -204,7 +219,26 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
     ));
     poller.run();
 
-    let server = server::Server::bind(&cfg.host, cfg.port, store, poller)?;
+    let server = server::Server::bind(
+        &cfg.host,
+        cfg.port,
+        Arc::clone(&store),
+        poller,
+        Arc::clone(hub_ctx),
+    )?;
+    // Node-push ingest (#83): inert unless hub_url is configured —
+    // outbound-only; the pusher opens no listener.
+    if let Some(url) = &cfg.hub_url {
+        Arc::new(hub::Pusher::new(
+            Arc::clone(&store),
+            url,
+            cfg.hub_token.clone(),
+            cfg.flush_interval_s,
+            cfg.http_timeout_s,
+        ))
+        .run();
+        tracing::info!("home-lab-monitor: pushing ticks to {url}");
+    }
     let engines = cfg
         .engines
         .iter()
@@ -470,7 +504,10 @@ fn wizard_finish(
         return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
     }
     match shell::probe(&cfg.host, cfg.port) {
-        Ok(shell::InstanceMode::Owner) => start_backend(cfg).map_err(|e| e.to_string())?,
+        Ok(shell::InstanceMode::Owner) => {
+            let hub_ctx = app.state::<Arc<hub::HubContext>>().inner().clone();
+            start_backend(cfg, &hub_ctx).map_err(|e| e.to_string())?
+        }
         Ok(shell::InstanceMode::Attach) => tracing::info!(
             "home-lab-monitor: {}:{} held by a running monitor — attaching",
             cfg.host,

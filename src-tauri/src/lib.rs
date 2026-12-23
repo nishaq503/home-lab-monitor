@@ -16,6 +16,7 @@ pub mod config_history;
 pub mod dispatcher;
 pub mod download;
 pub mod footprint;
+pub mod hub;
 pub mod secrets;
 pub mod server;
 pub mod shell;

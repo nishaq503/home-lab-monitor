@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Migration state version stored in `PRAGMA user_version`; Rust core
 /// bumps legacy DBs to this after the one-time rebuild (version 2 adds
@@ -206,7 +206,8 @@ pub enum StoreError {
 /// columns. Fields mirror `ticks` DDL one-to-one; numeric fields `f64`,
 /// SQLite column affinity normalizes to INTEGER/REAL exactly as Python era
 /// did. `None` is SQL NULL.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tick {
     /// Harvest time, unix seconds.
     pub ts: f64,
@@ -677,6 +678,42 @@ impl Store {
             rusqlite::params_from_iter(tick_values(&self.node, &engine, tick)),
         )?;
         Ok(())
+    }
+
+    /// Merge one Node's pushed ticks into the store (Hub ingest, #83):
+    /// every row upserts on `(node, engine, ts)` under the named foreign
+    /// Node, so replaying a batch replaces rows in place and never
+    /// duplicates (ADR-0005's idempotent merge). The store's own
+    /// Node-scoped reads ignore the foreign rows.
+    pub fn ingest_ticks(&self, node: &str, engine: &str, ticks: &[Tick]) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&tick_upsert_sql())?;
+        for tick in ticks {
+            stmt.execute(rusqlite::params_from_iter(tick_values(
+                &node, &engine, tick,
+            )))?;
+        }
+        Ok(())
+    }
+
+    /// This Node's raw ticks for one Engine strictly after `ts`, oldest
+    /// first — the Hub pusher's unpushed-backlog read (#83).
+    pub fn ticks_after(&self, engine: &str, ts: f64) -> Result<Vec<Tick>, StoreError> {
+        let conn = self.lock()?;
+        let cols = TICK_COLUMNS
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? AND ts > ? ORDER BY ts"
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params![self.node.as_str(), engine, ts],
+            row_to_tick,
+        )?;
+        rows.map(|tick| tick.map_err(StoreError::from))
+            .collect::<Result<Vec<_>, _>>()
     }
 
     /// Newest Tick for one Engine, if any (spec #66: reads key the Engine
@@ -2228,6 +2265,90 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0))
             .expect("count");
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn ingest_ticks_merge_a_foreign_node_idempotently() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        let batch = vec![
+            Tick {
+                ts: 100.0,
+                gpu_util: Some(0.5),
+                ..Tick::default()
+            },
+            Tick {
+                ts: 101.0,
+                gpu_util: Some(0.6),
+                ..Tick::default()
+            },
+        ];
+        // Hub ingest (#83): a Node's pushed batch merges keyed
+        // (node, engine, ts) into the central store.
+        store
+            .ingest_ticks("gpu-box", "basalt", &batch)
+            .expect("ingest");
+        // Replay of the same batch: rows replace in place, never duplicate.
+        store
+            .ingest_ticks("gpu-box", "basalt", &batch)
+            .expect("replay");
+        let conn = store.lock().expect("lock");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ticks WHERE node = 'gpu-box'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 2);
+        let util: Option<f64> = conn
+            .query_row(
+                "SELECT gpu_util FROM ticks WHERE node = 'gpu-box' AND ts = 101.0",
+                [],
+                |r| r.get(0),
+            )
+            .expect("row");
+        assert_eq!(util, Some(0.6));
+        drop(conn);
+        // Node-scoped reads ignore foreign rows: this store's own view is
+        // untouched by what it ingested.
+        assert!(store.latest_tick("basalt").expect("latest").is_none());
+        assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+
+    #[test]
+    fn ticks_after_returns_rows_strictly_newer_than_the_watermark() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        for ts in [100.0, 200.0, 300.0] {
+            store
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts,
+                        ..Tick::default()
+                    },
+                )
+                .expect("record");
+        }
+        // The Hub pusher's backlog read: strictly-after, oldest first.
+        let after = store.ticks_after("basalt", 200.0).expect("ticks_after");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].ts, 300.0);
+        let all = store.ticks_after("basalt", 0.0).expect("ticks_after all");
+        assert_eq!(
+            all.iter().map(|t| t.ts).collect::<Vec<_>>(),
+            [100.0, 200.0, 300.0]
+        );
+        // Other Engines never mix in.
+        assert!(
+            store
+                .ticks_after("vllm", 0.0)
+                .expect("other engine")
+                .is_empty()
+        );
     }
 
     #[test]

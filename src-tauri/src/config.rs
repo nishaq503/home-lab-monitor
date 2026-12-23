@@ -15,6 +15,9 @@
 //! | `host` | `--host` | `127.0.0.1` |
 //! | `cors_origin` | `--cors-origin` | unset (opt-in) |
 //! | `http_timeout_s` | `--http-timeout` | `3.0` |
+//! | `hub_url` | `--hub-url` | unset (Node-push inert) |
+//! | `hub_token` | `--hub-token` | unset |
+//! | `flush_interval_s` | — | `30.0` |
 //!
 //! Engines are declared as an `[[engines]]` array of tables — `id`
 //! validated against [`crate::collector::ENGINES`], per-entry `url`, no
@@ -58,6 +61,9 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_HTTP_TIMEOUT_S: f64 = 3.0;
 /// Default engine id when no Engine is declared.
 pub const DEFAULT_ENGINE: &str = "basalt";
+/// Default Node-push flush interval in seconds (ADR-0005): the outage
+/// cadence and the Hub's no-presence directive value.
+pub const DEFAULT_FLUSH_INTERVAL_S: f64 = 30.0;
 /// Default harness binary for the Bridge: `omp` on PATH (pin per Node
 /// with `agent.omp_bin`, #52 §6).
 pub const DEFAULT_OMP_BIN: &str = "omp";
@@ -126,6 +132,15 @@ pub struct Config {
     pub cors_origin: Option<String>,
     /// Per-request HTTP timeout toward an Engine, in seconds.
     pub http_timeout_s: f64,
+    /// Hub ingest base URL (`hub_url` / `--hub-url`); `None` disables
+    /// the Node-push client — inert by default (ADR-0005).
+    pub hub_url: Option<String>,
+    /// Per-Node ingest token presented as `Authorization: Bearer`
+    /// (`hub_token` / `--hub-token`); #91's pairing mints it.
+    pub hub_token: Option<String>,
+    /// Default Node-push flush interval in seconds: the outage cadence
+    /// and the Hub's no-presence directive.
+    pub flush_interval_s: f64,
     /// Agent-control gate (`[agent]`); inert by default.
     pub agent: AgentConfig,
     /// Declared repos (`[[repos]]`), in file order; may be empty.
@@ -153,6 +168,10 @@ pub struct Flags {
     pub cors_origin: Option<String>,
     /// `--http-timeout`
     pub http_timeout_s: Option<f64>,
+    /// `--hub-url`
+    pub hub_url: Option<String>,
+    /// `--hub-token`
+    pub hub_token: Option<String>,
     /// `--engine`
     pub engine: Option<String>,
 }
@@ -354,6 +373,35 @@ pub fn resolve(
             "host {host} is not loopback; the dashboard has no auth"
         ));
     }
+    let hub_url = non_empty_opt(
+        flags.hub_url.as_deref().or(file.hub_url.as_deref()),
+        "hub_url",
+        "(unset)",
+        &mut warnings,
+    );
+    let hub_token = non_empty_opt(
+        flags.hub_token.as_deref().or(file.hub_token.as_deref()),
+        "hub_token",
+        "(unset)",
+        &mut warnings,
+    );
+    if hub_token.is_some() && hub_url.is_none() {
+        warnings.push("hub_token is set without hub_url; Node-push ingest is inert".to_owned());
+    }
+    let flush_interval_s = float_key(
+        None,
+        file.flush_interval_s,
+        DEFAULT_FLUSH_INTERVAL_S,
+        "flush_interval_s",
+        |t| {
+            if t.is_finite() && t > 0.0 {
+                None
+            } else {
+                Some("must be positive and finite")
+            }
+        },
+        &mut warnings,
+    );
     Ok(Resolution {
         config: Config {
             engines,
@@ -394,6 +442,9 @@ pub fn resolve(
                 },
                 &mut warnings,
             ),
+            hub_url,
+            hub_token,
+            flush_interval_s,
             agent,
             repos,
         },
@@ -874,6 +925,8 @@ pub fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--http-timeout" => {
                 flags.http_timeout_s = Some(parse_float("--http-timeout", &value)?);
             }
+            "--hub-url" => flags.hub_url = Some(value),
+            "--hub-token" => flags.hub_token = Some(value),
             "--engine" => flags.engine = Some(value),
             other => return Err(format!("unknown flag '{other}'")),
         }
@@ -943,6 +996,9 @@ struct FileConfig {
     host: Option<String>,
     cors_origin: Option<String>,
     http_timeout_s: Option<f64>,
+    hub_url: Option<String>,
+    hub_token: Option<String>,
+    flush_interval_s: Option<f64>,
     engine: Option<String>,
     engines: Option<Vec<EngineFileEntry>>,
     agent: Option<AgentFileSection>,
@@ -1053,6 +1109,9 @@ mod tests {
                 host: "127.0.0.1".into(),
                 cors_origin: None,
                 http_timeout_s: 3.0,
+                hub_url: None,
+                hub_token: None,
+                flush_interval_s: 30.0,
                 agent: AgentConfig {
                     enabled: false,
                     omp_bin: "omp".into(),
@@ -1433,6 +1492,48 @@ mod tests {
     }
 
     #[test]
+    fn hub_push_keys_resolve_inert_by_default_and_degrade_per_adr3() {
+        // Inert by default: no hub_url, no token, default flush interval.
+        let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
+        assert!(r.config.hub_url.is_none());
+        assert!(r.config.hub_token.is_none());
+        assert_eq!(r.config.flush_interval_s, DEFAULT_FLUSH_INTERVAL_S);
+        // File keys load; flags override the file.
+        let r = resolve(
+            Some("hub_url = \"http://100.1.2.3:8090\"\nhub_token = \"tok\"\nflush_interval_s = 15.0\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.hub_url.as_deref(), Some("http://100.1.2.3:8090"));
+        assert_eq!(r.config.hub_token.as_deref(), Some("tok"));
+        assert_eq!(r.config.flush_interval_s, 15.0);
+        let flags = Flags {
+            hub_url: Some("http://flag-host:1".into()),
+            ..Flags::default()
+        };
+        let r = resolve(
+            Some("hub_url = \"http://file-host:2\"\n"),
+            &flags,
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.hub_url.as_deref(), Some("http://flag-host:1"));
+        // Degrades: a token without a url warns (push stays inert); a
+        // non-positive flush interval falls back to the default.
+        let r = resolve(
+            Some("hub_token = \"tok\"\nflush_interval_s = 0\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(r.config.hub_token.is_some());
+        assert_eq!(r.config.flush_interval_s, DEFAULT_FLUSH_INTERVAL_S);
+        assert!(r.warnings.iter().any(|w| w.contains("hub_token")));
+        assert!(r.warnings.iter().any(|w| w.contains("flush_interval_s")));
+    }
+
+    #[test]
     fn parse_flags_reads_every_key_in_both_forms() {
         let f = parse_flags(&args(&[
             "--basalt-url",
@@ -1451,6 +1552,9 @@ mod tests {
             "5.5",
             "--engine",
             "basalt",
+            "--hub-url",
+            "http://100.9.8.7:8090",
+            "--hub-token=hub-tok",
         ]))
         .expect("parse");
         assert_eq!(f.basalt_url.as_deref(), Some("http://basalt.lan:8080"));
@@ -1462,6 +1566,8 @@ mod tests {
         assert_eq!(f.cors_origin.as_deref(), Some("http://hub.example"));
         assert_eq!(f.http_timeout_s, Some(5.5));
         assert_eq!(f.engine.as_deref(), Some("basalt"));
+        assert_eq!(f.hub_url.as_deref(), Some("http://100.9.8.7:8090"));
+        assert_eq!(f.hub_token.as_deref(), Some("hub-tok"));
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! request order; each request handled on its own thread, Python-era
 //! ThreadingHTTPServer model.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -28,7 +29,8 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpSe
 
 use crate::collector::Poller;
 use crate::config::is_loopback;
-use crate::store::{Store, now_secs};
+use crate::hub::{HubContext, IngestBatch};
+use crate::store::{Store, Tick, now_secs};
 
 /// Python era's `server_version`: every response identifies the monitor.
 const SERVER: &str = "home-lab-monitor/0.1";
@@ -82,6 +84,9 @@ pub struct Server {
     poller: Arc<Poller>,
     /// Configured bind host: Host-allowlist entry (spec #58).
     host: String,
+    /// Hub ingest context: presence signals + the default flush
+    /// interval the ingest responses carry (#83).
+    hub: Arc<HubContext>,
 }
 
 impl Server {
@@ -94,6 +99,7 @@ impl Server {
         port: u16,
         store: Arc<Store>,
         poller: Arc<Poller>,
+        hub: Arc<HubContext>,
     ) -> Result<Self, ServerError> {
         let http = HttpServer::http((host, port)).map_err(|source| ServerError::Bind {
             host: host.to_owned(),
@@ -105,6 +111,7 @@ impl Server {
             store,
             poller,
             host: host.to_owned(),
+            hub,
         })
     }
 
@@ -124,9 +131,20 @@ impl Server {
                         let _ = request.respond(resp);
                         continue;
                     }
+                    // Presence signal (#83): a loopback UI client
+                    // fetched — the ingest route itself is
+                    // machine-to-machine and never counts.
+                    if request
+                        .remote_addr()
+                        .is_some_and(|addr| addr.ip().is_loopback())
+                        && request.url() != "/api/ingest"
+                    {
+                        self.hub.presence().note_loopback_fetch();
+                    }
                     let store = Arc::clone(&self.store);
                     let poller = Arc::clone(&self.poller);
-                    std::thread::spawn(move || handle_request(request, &store, &poller));
+                    let hub = Arc::clone(&self.hub);
+                    std::thread::spawn(move || handle_request(request, &store, &poller, &hub));
                 }
                 Err(e) => {
                     tracing::error!("server loop stopped: {e}");
@@ -140,7 +158,7 @@ impl Server {
 /// Dispatch one request: GET/POST routes, 501 for anything else (Python-era
 /// handler answered unsupported methods with HTML 501; frozen contract
 /// covers only routes, so empty 501 stands in).
-fn handle_request(mut request: Request, store: &Store, poller: &Poller) {
+fn handle_request(mut request: Request, store: &Store, poller: &Poller, hub: &HubContext) {
     let url = request.url().to_owned();
     let (path, query) = match url.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -153,7 +171,11 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller) {
             // malformed body is 400 even on unknown route.
             let mut body = Vec::new();
             let _ = request.as_reader().read_to_end(&mut body);
-            route_post(&body, path, store)
+            if path == "/api/ingest" {
+                route_ingest(&body, store, hub)
+            } else {
+                route_post(&body, path, store)
+            }
         }
         _ => Response::empty(StatusCode(501)).boxed(),
     };
@@ -387,6 +409,49 @@ struct PruneBody {
     before: f64,
 }
 
+/// Hub ingest (#83, ADR-0005): a Node's pushed tick batch merges keyed
+/// `(node, engine, ts)` — replaying a batch replaces rows in place, never
+/// duplicates — and the response piggybacks the flush-interval directive:
+/// 1 Hz while the Hub detects physical presence, the configured default
+/// otherwise.
+///
+/// shortcut: the token is not validated yet — #91's pairing pins
+/// token ↔ Node name and adds the rejection here; the wire contract
+/// (`Authorization: Bearer <token>`) is fixed by the Node pusher.
+fn route_ingest(body: &[u8], store: &Store, hub: &HubContext) -> ResponseBox {
+    let batch: IngestBatch = match serde_json::from_slice(body) {
+        Ok(batch) => batch,
+        Err(e) => return error_response(&format!("ingest batch: {e}"), 400),
+    };
+    // Trust-boundary validation: the batch names a Node, every tick
+    // names an Engine, and every harvest time is positive and finite.
+    if batch.node.trim().is_empty() {
+        return error_response("ingest batch: node is empty", 400);
+    }
+    for ingest in &batch.ticks {
+        if ingest.engine.trim().is_empty() {
+            return error_response("ingest batch: tick engine is empty", 400);
+        }
+        if !ingest.tick.ts.is_finite() || ingest.tick.ts <= 0.0 {
+            return error_response("ingest batch: tick ts must be positive and finite", 400);
+        }
+    }
+    // Merge per Engine; the store's upsert makes replay idempotent.
+    let mut grouped: BTreeMap<&str, Vec<Tick>> = BTreeMap::new();
+    for ingest in &batch.ticks {
+        grouped
+            .entry(ingest.engine.as_str())
+            .or_default()
+            .push(ingest.tick.clone());
+    }
+    for (engine, ticks) in &grouped {
+        if let Err(e) = store.ingest_ticks(&batch.node, engine, ticks) {
+            return error_response(&format!("ingest merge: {e}"), 400);
+        }
+    }
+    json_response(&json!({ "flush_interval_s": hub.directive_s() }), 200)
+}
+
 /// Python-era suffix → content-type table; unmapped suffixes are
 /// octet-stream.
 fn content_type(path: &str) -> &'static str {
@@ -453,6 +518,8 @@ mod tests {
     struct Fixture {
         port: u16,
         store: Arc<Store>,
+        /// The ingest context: presence signals the tests drive.
+        hub: Arc<HubContext>,
         _dir: tempfile::TempDir,
     }
 
@@ -470,7 +537,9 @@ mod tests {
             Arc::clone(&store),
             1.0,
         ));
-        let server = Server::bind("127.0.0.1", 0, store.clone(), poller).expect("bind");
+        let hub = Arc::new(HubContext::new(30.0));
+        let server =
+            Server::bind("127.0.0.1", 0, store.clone(), poller, Arc::clone(&hub)).expect("bind");
         let port = server.local_addr().expect("local addr").port();
         std::thread::spawn(move || {
             let _ = server.serve();
@@ -478,6 +547,7 @@ mod tests {
         Fixture {
             port,
             store,
+            hub,
             _dir: dir,
         }
     }
@@ -1018,5 +1088,97 @@ mod tests {
         let audit = v["audit"].as_array().expect("audit array");
         assert_eq!(audit.len(), 50);
         assert_eq!(audit[0]["ts"], json!(54.0));
+    }
+
+    /// One ingest batch body: `ts` stamped ticks for the fixture Node.
+    fn ingest_body(ts: f64) -> String {
+        json!({
+            "node": "test-node",
+            "ticks": [
+                { "engine": "basalt", "tick": { "ts": ts, "gpu_util": 0.5 } },
+                { "engine": "basalt", "tick": { "ts": ts + 1.0 } },
+            ]
+        })
+        .to_string()
+    }
+
+    fn directive_of(body: &[u8]) -> Option<f64> {
+        serde_json::from_slice::<Value>(body)
+            .ok()?
+            .get("flush_interval_s")
+            .and_then(Value::as_f64)
+    }
+
+    #[test]
+    fn ingest_merges_a_pushed_batch_and_answers_the_directive() {
+        let f = fixture();
+        let body = ingest_body(100.0);
+        let (status, _, resp) = post(f.port, "/api/ingest", &body);
+        assert_eq!(status, 200);
+        // No presence yet: the configured default rides the response.
+        assert_eq!(directive_of(&resp), Some(30.0));
+        // The batch merged keyed (node, engine, ts)...
+        assert_eq!(f.store.db_info().expect("db info").ticks, 2);
+        // ...and replaying it is idempotent: rows replace, never duplicate.
+        let (status, _, resp) = post(f.port, "/api/ingest", &body);
+        assert_eq!(status, 200);
+        assert_eq!(directive_of(&resp), Some(30.0));
+        assert_eq!(f.store.db_info().expect("db info").ticks, 2);
+    }
+
+    #[test]
+    fn the_ingest_directive_follows_presence_signals() {
+        let f = fixture();
+        // Focused window: the 1 Hz presence directive.
+        f.hub.presence().set_focused(true);
+        let (_, _, resp) = post(f.port, "/api/ingest", &ingest_body(100.0));
+        assert_eq!(directive_of(&resp), Some(1.0));
+        // Unfocused, but a loopback UI client fetched within the window:
+        // still 1 Hz. (The ingest POSTs themselves never count — they
+        // are machine-to-machine, not UI.)
+        f.hub.presence().set_focused(false);
+        let (status, _, _) = get(f.port, "/api/snapshot");
+        assert_eq!(status, 200);
+        let (_, _, resp) = post(f.port, "/api/ingest", &ingest_body(200.0));
+        assert_eq!(directive_of(&resp), Some(1.0));
+    }
+
+    #[test]
+    fn ingest_refuses_malformed_batches() {
+        let f = fixture();
+        let (status, _, _) = post(f.port, "/api/ingest", "not json");
+        assert_eq!(status, 400);
+        let (status, _, _) = post(f.port, "/api/ingest", r#"{"node": "  ", "ticks": []}"#);
+        assert_eq!(status, 400);
+        let (status, _, _) = post(
+            f.port,
+            "/api/ingest",
+            r#"{"node": "n", "ticks": [{"engine": " ", "tick": {"ts": 5}}]}"#,
+        );
+        assert_eq!(status, 400);
+        // A missing or non-positive `ts` fails validation (the serde
+        // default is 0.0, refused here).
+        let (status, _, _) = post(
+            f.port,
+            "/api/ingest",
+            r#"{"node": "n", "ticks": [{"engine": "basalt", "tick": {"ts": 0}}]}"#,
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = post(
+            f.port,
+            "/api/ingest",
+            r#"{"node": "n", "ticks": [{"engine": "basalt", "tick": {}}]}"#,
+        );
+        assert_eq!(status, 400);
+        // Additive tolerance: unknown tick fields are ignored, known
+        // missing gauge fields store as NULL.
+        let (status, _, resp) = post(
+            f.port,
+            "/api/ingest",
+            r#"{"node": "test-node", "ticks": [{"engine": "basalt", "tick": {"ts": 5}, "extra": 1}]}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(directive_of(&resp).is_some());
+        assert_eq!(f.store.db_info().expect("db info").ticks, 1);
     }
 }

@@ -537,3 +537,16 @@
   runs and is untouched by #82. Trigger: any of them flakes in CI →
   serialize them or derive the verdicts from recorded call sequences
   instead of wall-clock timing.
+- **Hub ingest accepts unauthenticated batches until #91** — #83 ships
+  the data path with the auth seam reserved: the Node pusher presents
+  `Authorization: Bearer <token>` when `hub_token` is configured, and
+  `server::route_ingest` merges without validating it (the tailnet is
+  the current trust boundary; ADR-0005 sequences pairing separately).
+  Trigger: #91 lands → validate the token and pin token ↔ Node name in
+  `route_ingest` (the wire contract is already fixed by the pusher).
+- **Pusher replay is unbounded** — the Node pusher's watermarks advance
+  only on success, so a Hub outage's whole backlog rides the next
+  successful flush (idempotent, but one big POST after a long outage).
+  #100 owns the bounded buffer + Storage-box failover that caps outage
+  windows. Trigger: #100 lands, or a long outage shows a flush large
+  enough to matter → chunk the backlog or bound the replay window.
