@@ -10,6 +10,7 @@
 
 pub mod collector;
 pub mod config;
+pub mod footprint;
 pub mod server;
 pub mod shell;
 pub mod store;

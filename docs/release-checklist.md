@@ -24,8 +24,8 @@ The steps apply to any release — swap the version everywhere below.
 - One machine per platform: Linux x64, Windows x64, macOS arm64.
 - A Basalt reachable from each machine — for macOS that is necessarily
   a remote Basalt on the LAN (Basalt does not run on macOS).
-- For the Linux run: a repo checkout (the sampler script lives there;
-  it is stdlib-only Python, no dev tooling needed).
+- For the Linux run: nothing extra — the app binary itself carries the
+  sampler (`home-lab-monitor sample`).
 - Reference numbers: Actions → **Footprint trend** → the last runs
   (Linux, fresh-launch idle, Basalt up and down).
 
@@ -42,10 +42,10 @@ flags), let the dashboard go live with ticks flowing, then:
 
 ### Linux
 
-From a repo checkout, with the app running:
+With the app running (the installed binary carries the sampler):
 
 ```sh
-python3 scripts/footprint.py sample --pid "$(pgrep -o -f home-lab-monitor)"
+home-lab-monitor sample --pid "$(pgrep -o -f home-lab-monitor)"
 ```
 
 `pgrep -o` picks the oldest match (the app; `comm` is truncated, so
