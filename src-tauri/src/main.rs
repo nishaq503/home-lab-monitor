@@ -69,7 +69,7 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         &engine_ids,
     )?);
     // Fan-out (spec #57): one collector per configured Engine. An
-    // Engine whose collector has not landed yet (#85–88) refuses the
+    // Engine whose collector has not landed yet (#86–88) refuses the
     // run at startup — a declared Engine is never silently dropped
     // (ticket #60's rule).
     let collectors = cfg

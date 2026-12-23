@@ -225,13 +225,27 @@
   Trigger: #86 (llama.cpp collector) or #67 (settings UI) needing a
   different spelling — rename before configs/data exist, then treat as a
   migration.
-- **Non-Basalt engines validate but cannot collect yet** — #60 extended
-  the registry to all six spec engines, and #74's fan-out constructs a
-  collector for every declared Engine at startup, so a collector-less
-  Engine (`ollama` etc.) refuses the whole run — `create` answers
-  `CollectorError::NotImplemented`, naming the Engine honestly (a
-  declared Engine is never silently dropped, ticket #60's rule).
-  Trigger: #85 (first non-Basalt collector) — land the collector.
+- **Remaining non-Basalt engines validate but cannot collect yet** —
+  #60 extended the registry to all six spec engines, and #74's fan-out
+  constructs a collector for every declared Engine at startup, so a
+  collector-less Engine (`llama.cpp`, `vllm`, `sglang` etc.) refuses
+  the whole run — `create` answers `CollectorError::NotImplemented`,
+  naming the Engine honestly (a declared Engine is never silently
+  dropped, ticket #60's rule). Ollama landed in #85. Trigger: #86–88 —
+  land the remaining collectors.
+- **Ollama throughput/latency are a documented gap; GPU state is
+  startup-static** — #85's collector polls the shipping surface only
+  (`/api/ps`, `/api/tags`, `/api/version`); Ollama has no `/metrics`
+  (PR ollama/ollama#16998 unmerged — standalone watch #56), so the
+  tick's throughput/latency/KV/hardware columns stay NULL — never an
+  error, never engine-down. `gpu_used` carries the loaded models'
+  `size_vram` sum; device-level GPU totals stay NULL. And Ollama
+  discovers GPU backends at its own server startup only (#48): a
+  backend install (`ollama-cuda`) needs an Ollama restart before
+  `size_vram` reflects it — the monitor polls passively, never probes.
+  Trigger: #16998 merges (watch #56) → map the Prometheus families
+  then; or a management restart verb lands (#39/#40 family) → the
+  post-install restart rides it.
 - **Settings/wizard still merge-save the legacy `basalt_url` key** —
   ticket #19's `merge_general` writes `basalt_url` + `node_name`; against
   an `[[engines]]` file the legacy key is ignored with a warning (the

@@ -206,7 +206,7 @@ fn start_backend(
     )?);
     // Fan-out (spec #57): one collector per configured Engine, one
     // poll thread each; an Engine whose collector has not landed yet
-    // (#85–88) refuses the run at startup — never silently dropped.
+    // (#86–88) refuses the run at startup — never silently dropped.
     let collectors = cfg
         .engines
         .iter()

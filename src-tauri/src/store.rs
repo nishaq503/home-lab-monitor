@@ -773,6 +773,20 @@ impl Store {
         Ok(rows)
     }
 
+    /// Record one key in the reserved `meta` table (insert-or-replace):
+    /// engine metadata such as the per-Engine version
+    /// (`engine_version:<id>`, #85). The table is parity-whitelisted
+    /// (ADR-0002), so engine keys never disturb the parity diff.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Record one management audit row (#82). Append-only: the store
     /// API never updates or deletes audit rows.
     ///
@@ -1648,6 +1662,28 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("user_version");
         assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn set_meta_inserts_and_replaces() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        store
+            .set_meta("engine_version:basalt", "0.10.0")
+            .expect("set");
+        store
+            .set_meta("engine_version:basalt", "0.11.0")
+            .expect("replace");
+        let conn = store.lock().expect("lock");
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'engine_version:basalt'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("row");
+        assert_eq!(value, "0.11.0");
     }
 
     #[test]

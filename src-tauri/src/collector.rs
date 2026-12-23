@@ -1,15 +1,18 @@
 //! Engine collectors: Engine seam of ADR-0002 (reservation 3).
 //!
-//! All Basalt-specific knowledge — Prometheus families, `/v1/status`,
-//! `/slots`, `/api/monitor` ring — lives here; store and future server stay
-//! engine-agnostic. [`EngineCollector`] is the trait runtime registry
-//! ([`create`]) selects from; [`BasaltCollector`] only registered impl in v1.
+//! All engine-specific knowledge — Basalt's Prometheus families,
+//! `/v1/status`, `/slots`, `/api/monitor` ring; Ollama's `/api/ps`,
+//! `/api/tags`, `/api/version` — lives here; store and future server
+//! stay engine-agnostic. [`EngineCollector`] is the trait runtime
+//! registry ([`create`]) selects from; registered impls:
+//! [`BasaltCollector`], [`OllamaCollector`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use regex::Regex;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -19,7 +22,7 @@ use crate::store::{Store, Tick, Turn, now_secs, round3};
 /// One poll pass's output: gauge Tick, turn records harvested same pass
 /// (best-effort: empty when engine's request ring unavailable), raw
 /// `/v1/status` payload whose fields poll loop exposes through
-/// [`Poller::snapshot`].
+/// [`Poller::snapshot`], and meta-table entries the poll loop records.
 #[derive(Debug)]
 pub struct Harvest {
     /// Gauge tick, `ts` stamped at harvest time.
@@ -28,13 +31,19 @@ pub struct Harvest {
     pub turns: Vec<Turn>,
     /// Raw engine-status payload of successful pass.
     pub status: Value,
+    /// Meta-table entries to record this pass (spec #57 churn guard:
+    /// engine version lives in meta, #85): `(key, value)` pairs the
+    /// poll loop persists through [`Store::set_meta`]; key convention
+    /// `engine_version:<engine-id>`. Empty when an Engine records
+    /// nothing.
+    pub meta: Vec<(String, String)>,
 }
 
 /// Engine-collector trait (ADR-0002 seam 3): one impl per engine, selected
 /// at runtime from registry by [`create`]. `Send + Sync`: poll loop and
 /// server's handler threads share collector's home through [`Poller`], so
-/// impls must be thread-safe (BasaltCollector's ureq agent, regexes, and
-/// strings are).
+/// impls must be thread-safe (the collectors' ureq agents and strings
+/// are).
 pub trait EngineCollector: Send + Sync {
     /// Registry name; [`ENGINES`] is the `--engine` and `[[engines]]` vocabulary.
     fn name(&self) -> &'static str;
@@ -68,16 +77,16 @@ pub enum CollectorError {
     /// Engine id outside registry vocabulary.
     #[error("unknown engine \"{0}\"")]
     UnknownEngine(String),
-    /// Known engine id whose collector has not landed yet (#85-88):
+    /// Known engine id whose collector has not landed yet (#86-88):
     /// the run refuses at startup naming the Engine — a declared
     /// Engine is never silently dropped (ticket #60's rule).
-    #[error("collector for engine \"{0}\" has not landed yet (#85-88)")]
+    #[error("collector for engine \"{0}\" has not landed yet (#86-88)")]
     NotImplemented(String),
 }
 
 /// Known engine ids (spec #57 registry): the `--engine` and `[[engines]]`
 /// vocabulary. The config layer validates against this list; collectors
-/// exist for `basalt` today — #85–88 land the rest.
+/// exist for `basalt` and `ollama`; #86–88 land the rest.
 pub const ENGINES: &[&str] = &[
     "basalt",
     "ollama",
@@ -104,21 +113,22 @@ pub fn liveness_path(engine: &str) -> Option<&'static str> {
 }
 
 /// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
-/// registry; [`BasaltCollector`] only impl in v1).
+/// registry; [`BasaltCollector`] and [`OllamaCollector`] registered).
 ///
 /// # Errors
 ///
 /// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`],
 /// [`CollectorError::NotImplemented`] for known ids whose collector has
-/// not landed yet (#85–88), or pattern compilation failure (const
+/// not landed yet (#86–88), or pattern compilation failure (const
 /// patterns — unreachable in practice).
 pub fn create(
     engine: &str,
-    basalt_url: &str,
+    url: &str,
     http_timeout_s: f64,
 ) -> Result<Box<dyn EngineCollector>, CollectorError> {
     match engine {
-        "basalt" => Ok(Box::new(BasaltCollector::new(basalt_url, http_timeout_s)?)),
+        "basalt" => Ok(Box::new(BasaltCollector::new(url, http_timeout_s)?)),
+        "ollama" => Ok(Box::new(OllamaCollector::new(url, http_timeout_s))),
         other if ENGINES.contains(&other) => Err(CollectorError::NotImplemented(other.to_owned())),
         other => Err(CollectorError::UnknownEngine(other.to_owned())),
     }
@@ -163,6 +173,9 @@ impl EnginePoller {
                 self.store
                     .upsert_turns(&h.turns)
                     .map_err(|e| e.to_string())?;
+                for (key, value) in &h.meta {
+                    self.store.set_meta(key, value).map_err(|e| e.to_string())?;
+                }
                 Ok(h)
             });
         let mut g = self.lock_state();
@@ -320,7 +333,23 @@ const PROM_LINE_PATTERN: &str =
 /// Prometheus label pair `name="value"`; Python-era `_PROM_LABEL`.
 const PROM_LABEL_PATTERN: &str = r#"(\w+)="([^"]*)""#;
 
-/// Basalt's collector: only registered Engine impl in v1.
+/// Shared ureq agent: per-request global timeout. Config validates the
+/// timeout (finite, > 0); the guard keeps public constructors panic-free
+/// for out-of-contract values.
+fn http_agent(http_timeout_s: f64) -> ureq::Agent {
+    let timeout_s = if http_timeout_s.is_finite() && http_timeout_s > 0.0 {
+        http_timeout_s
+    } else {
+        DEFAULT_HTTP_TIMEOUT_S
+    };
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
+        .build()
+        .into()
+}
+
+/// Basalt's collector: Prometheus families + `/v1/status`, `/slots`,
+/// `/api/monitor` ring polling.
 pub struct BasaltCollector {
     agent: ureq::Agent,
     base_url: String,
@@ -336,17 +365,7 @@ impl BasaltCollector {
     ///
     /// Pattern compilation failure — const patterns, unreachable in practice.
     pub fn new(basalt_url: &str, http_timeout_s: f64) -> Result<Self, CollectorError> {
-        // Config validates timeout (finite, > 0); guard keeps public
-        // constructor panic-free for out-of-contract values.
-        let timeout_s = if http_timeout_s.is_finite() && http_timeout_s > 0.0 {
-            http_timeout_s
-        } else {
-            DEFAULT_HTTP_TIMEOUT_S
-        };
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
-            .build()
-            .into();
+        let agent = http_agent(http_timeout_s);
         Ok(Self {
             agent,
             base_url: basalt_url.to_owned(),
@@ -412,6 +431,7 @@ impl EngineCollector for BasaltCollector {
             tick,
             turns,
             status,
+            meta: Vec::new(),
         })
     }
 }
@@ -678,11 +698,145 @@ fn opt_i64(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_i64)
 }
 
+/// Ollama's collector: `/api/ps` + `/api/tags` + `/api/version` — the
+/// entire shipping surface (spec #57 poll plan, source #48). No
+/// `/metrics` exists (PR ollama/ollama#16998 unmerged — standalone
+/// watch #56), so throughput/latency columns stay NULL: a documented
+/// gap, never an error. GPU state is whatever Ollama discovered at its
+/// own startup (`size_vram`); a backend install needs an Ollama restart
+/// to take effect (#48) — the monitor polls passively, never probes.
+pub struct OllamaCollector {
+    agent: ureq::Agent,
+    base_url: String,
+}
+
+/// `/api/version` payload: the server's version string.
+#[derive(Deserialize)]
+struct OllamaVersion {
+    version: String,
+}
+
+/// `/api/ps` payload: models loaded in memory right now.
+#[derive(Deserialize)]
+struct OllamaPs {
+    models: Vec<OllamaLoadedModel>,
+}
+
+/// One loaded model: name plus the VRAM it occupies — Ollama's own
+/// startup GPU discovery (#48), read passively.
+#[derive(Deserialize)]
+struct OllamaLoadedModel {
+    name: String,
+    /// VRAM bytes; f64 matches the tick column, JSON integers exact below 2^53.
+    #[serde(default)]
+    size_vram: Option<f64>,
+}
+
+/// `/api/tags` payload: models installed on disk.
+#[derive(Deserialize)]
+struct OllamaTags {
+    models: Vec<OllamaTaggedModel>,
+}
+
+#[derive(Deserialize)]
+struct OllamaTaggedModel {
+    name: String,
+}
+
+impl OllamaCollector {
+    /// Construct collector for Ollama at `base_url` (no trailing slash),
+    /// with per-request HTTP timeout.
+    pub fn new(base_url: &str, http_timeout_s: f64) -> Self {
+        Self {
+            agent: http_agent(http_timeout_s),
+            base_url: base_url.to_owned(),
+        }
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CollectorError> {
+        let base = &self.base_url;
+        Ok(serde_json::from_str(
+            &self
+                .agent
+                .get(format!("{base}{path}"))
+                .header("Accept", "application/json")
+                .call()?
+                .body_mut()
+                .read_to_string()?,
+        )?)
+    }
+}
+
+impl EngineCollector for OllamaCollector {
+    fn name(&self) -> &'static str {
+        "ollama"
+    }
+
+    fn harvest(&self) -> Result<Harvest, CollectorError> {
+        // Version is the liveness probe (the shell's connection test
+        // probes the same path): an unreachable server fails the pass
+        // here, never silently.
+        let version: OllamaVersion = self.get_json("/api/version")?;
+        let ps: OllamaPs = self.get_json("/api/ps")?;
+        // Installed models are inventory: a broken listing never fails
+        // the pass (Basalt's slots/ring bonus pattern).
+        let tags: Option<Vec<String>> = self
+            .get_json::<OllamaTags>("/api/tags")
+            .ok()
+            .map(|t| t.models.into_iter().map(|m| m.name).collect());
+
+        // gpu_used = the VRAM loaded models occupy (`size_vram`, bytes);
+        // device-level totals are not exposed, so gpu_total and friends
+        // stay NULL.
+        let vram: Vec<f64> = ps.models.iter().filter_map(|m| m.size_vram).collect();
+        let gpu_used = (!vram.is_empty()).then(|| vram.iter().copied().sum());
+        let loaded: Vec<String> = ps.models.into_iter().map(|m| m.name).collect();
+        let first_model = loaded.first().map(String::as_str);
+
+        let tick = Tick {
+            ts: now_secs(),
+            // Ollama exposes no request activity: loaded models read
+            // idle, none read unloaded — never "busy" (no visibility).
+            model_state: Some(
+                (if loaded.is_empty() {
+                    "unloaded"
+                } else {
+                    "idle"
+                })
+                .to_owned(),
+            ),
+            gpu_used,
+            ..Tick::default()
+        };
+
+        let status = json!({
+            // Frozen monitor keys: what the dashboard reads. `engine`
+            // carries the version (ADR-0002's Basalt convention).
+            "model": first_model,
+            "engine": version.version.as_str(),
+            "loaded": !loaded.is_empty(),
+            // Additive keys: the full listings for per-engine consumers.
+            "models": loaded,
+            "tags": tags,
+        });
+
+        Ok(Harvest {
+            tick,
+            turns: Vec::new(),
+            status,
+            // Version into meta (spec #57 churn guard): the store's
+            // meta table records it; the status payload surfaces it.
+            meta: vec![("engine_version:ollama".to_owned(), version.version)],
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::MIN_TICK_S;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tiny_http::{Response, Server};
     #[test]
     fn parse_prometheus_reads_names_labels_and_values() {
         let text = "# HELP basalt_decode_tokens_per_second tok/s\n\
@@ -810,7 +964,7 @@ basalt_quoted \"5\"\n";
     }
 
     #[test]
-    fn registry_constructs_the_basalt_collector() {
+    fn registry_constructs_the_registered_collectors() {
         assert_eq!(
             ENGINES,
             [
@@ -825,8 +979,10 @@ basalt_quoted \"5\"\n";
         assert!(ENGINES.contains(&crate::config::DEFAULT_ENGINE));
         let c = create("basalt", "http://127.0.0.1:9", 3.0).expect("basalt");
         assert_eq!(c.name(), "basalt");
-        // Known id without a collector yet (#85-88): refuses until it
-        // lands — honestly distinguished from an id outside the
+        let o = create("ollama", "http://127.0.0.1:9", 3.0).expect("ollama");
+        assert_eq!(o.name(), "ollama");
+        // Known ids without a collector yet (#86-88): refuses until
+        // they land — honestly distinguished from an id outside the
         // registry vocabulary.
         assert!(matches!(
             create("llama.cpp", "http://127.0.0.1:9", 3.0),
@@ -890,6 +1046,7 @@ basalt_quoted \"5\"\n";
                     "activity": {"requests": 7},
                     "context": {"native": 1024},
                 }),
+                meta: Vec::new(),
             })
         }
     }
@@ -1019,5 +1176,314 @@ basalt_quoted \"5\"\n";
         let slow_passes = slow.attempts.load(Ordering::SeqCst);
         assert!(fast_passes >= 4, "fast Engine starved: {fast_passes}");
         assert!(slow_passes >= 1, "slow Engine never passed: {slow_passes}");
+    }
+
+    /// Fake Ollama HTTP surface: routes (path → status + JSON body) served
+    /// from an ephemeral-port server; every requested path is recorded so
+    /// a test can prove what a pass polled. Paths without a route answer
+    /// 404 — `/metrics` stays absent exactly as the real server's does
+    /// (PR ollama/ollama#16998 unmerged; #48).
+    struct FakeOllama {
+        url: String,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeOllama {
+        fn start(routes: &[(&str, u16, Value)]) -> Self {
+            let server = Server::http("127.0.0.1:0").expect("bind fake ollama");
+            let port = match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            };
+            let url = format!("http://127.0.0.1:{port}");
+            let routes: Vec<(String, u16, Value)> = routes
+                .iter()
+                .map(|(path, status, body)| ((*path).to_owned(), *status, body.clone()))
+                .collect();
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            let logged = Arc::clone(&paths);
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    let path = request
+                        .url()
+                        .split_once('?')
+                        .map_or(request.url(), |(p, _)| p)
+                        .to_owned();
+                    logged.lock().expect("paths lock").push(path.clone());
+                    let response = match routes.iter().find(|(p, _, _)| *p == path) {
+                        Some((_, status, body)) => {
+                            Response::from_data(serde_json::to_vec(body).expect("fixture body"))
+                                .with_status_code(*status)
+                        }
+                        None => Response::from_data(Vec::new()).with_status_code(404),
+                    };
+                    let _ = request.respond(response);
+                }
+            });
+            Self { url, paths }
+        }
+
+        /// Requested paths, in order.
+        fn paths(&self) -> Vec<String> {
+            self.paths.lock().expect("paths lock").clone()
+        }
+    }
+
+    /// `/api/version` fixture (docs.ollama.com/api/version shape).
+    fn version_fixture() -> Value {
+        json!({"version": "0.14.5"})
+    }
+
+    /// `/api/ps` fixture: two loaded models with per-model VRAM
+    /// (docs.ollama.com/api/ps shape; the #48 live capture's fields).
+    fn ps_loaded_fixture() -> Value {
+        json!({"models": [
+            {
+                "name": "qwen3:1.7b",
+                "model": "qwen3:1.7b",
+                "size": 1123710976,
+                "digest": "a80c4f17acd5516948290ca633ae177b26c8b44b1e8c5064286dc",
+                "details": {
+                    "format": "gguf",
+                    "family": "qwen3",
+                    "families": ["qwen3"],
+                    "parameter_size": "1.7B",
+                    "quantization_level": "Q4_K_M"
+                },
+                "expires_at": "2026-12-23T14:32:15.935358-07:00",
+                "size_vram": 1782579200
+            },
+            {
+                "name": "llama3.2:3b",
+                "model": "llama3.2:3b",
+                "size": 2039924320,
+                "digest": "500a1f067a90d644bfd293e11a5b0e2fdc9190a6c7b6e8f9d0c1b2a39485766f",
+                "details": {
+                    "format": "gguf",
+                    "family": "llama",
+                    "families": ["llama"],
+                    "parameter_size": "3.2B",
+                    "quantization_level": "Q4_K_M"
+                },
+                "expires_at": "2026-12-23T14:40:02.118244-07:00",
+                "size_vram": 537265168
+            }
+        ]})
+    }
+
+    /// `/api/tags` fixture: installed models (docs.ollama.com/api/tags shape).
+    fn tags_fixture() -> Value {
+        json!({"models": [
+            {
+                "name": "qwen3:1.7b",
+                "modified_at": "2026-12-01T18:32:15.935358-07:00",
+                "size": 1123710976,
+                "digest": "a80c4f17acd5516948290ca633ae177b26c8b44b1e8c5064286dc",
+                "details": {"format": "gguf", "family": "qwen3"}
+            },
+            {
+                "name": "llama3.2:3b",
+                "modified_at": "2026-11-14T18:32:15.935358-07:00",
+                "size": 2039924320,
+                "digest": "500a1f067a90d644bfd293e11a5b0e2fdc9190a6c7b6e8f9d0c1b2a39485766f",
+                "details": {"format": "gguf", "family": "llama"}
+            },
+            {
+                "name": "nomic-embed-text:latest",
+                "modified_at": "2026-10-02T09:12:44.118244-07:00",
+                "size": 274226560,
+                "digest": "b85506f86fce2a4c1dcbf7de437c9ba6bbf1e4ee0d276f2d2c8ba4db64e50640",
+                "details": {"format": "gguf", "family": "nomic-bert"}
+            }
+        ]})
+    }
+
+    /// The three-endpoint pass maps onto the tick superset: loaded models
+    /// and their VRAM populate `model_state`/`gpu_used`; the surface
+    /// Ollama does not expose (throughput, latency, KV, hardware,
+    /// counters — no `/metrics` exists, #48/#56) reads NULL, never
+    /// fabricated. The status payload carries the listings.
+    #[test]
+    fn ollama_harvest_maps_the_superset_and_nulls_the_gaps() {
+        let fake = FakeOllama::start(&[
+            ("/api/version", 200, version_fixture()),
+            ("/api/ps", 200, ps_loaded_fixture()),
+            ("/api/tags", 200, tags_fixture()),
+        ]);
+        let collector = OllamaCollector::new(&fake.url, 3.0);
+        let h = collector.harvest().expect("harvest");
+
+        assert!(h.tick.ts > 0.0);
+        assert_eq!(h.tick.model_state.as_deref(), Some("idle"));
+        assert_eq!(h.tick.gpu_used, Some(1782579200.0 + 537265168.0));
+
+        // Documented gaps: NULL, never an error.
+        assert_eq!(h.tick.prefill_tok_s, None);
+        assert_eq!(h.tick.decode_tok_s, None);
+        assert_eq!(h.tick.slot_tok_s, None);
+        assert_eq!(h.tick.kv_used, None);
+        assert_eq!(h.tick.kv_capacity, None);
+        assert_eq!(h.tick.kv_peak, None);
+        assert_eq!(h.tick.max_context, None);
+        assert_eq!(h.tick.cache_pct, None);
+        assert_eq!(h.tick.gpu_total, None);
+        assert_eq!(h.tick.gpu_util, None);
+        assert_eq!(h.tick.gpu_temp, None);
+        assert_eq!(h.tick.gpu_power, None);
+        assert_eq!(h.tick.ram_used, None);
+        assert_eq!(h.tick.ram_total, None);
+        assert_eq!(h.tick.running, None);
+        assert_eq!(h.tick.waiting, None);
+        assert_eq!(h.tick.slots, None);
+        assert_eq!(h.tick.prompt_tokens_total, None);
+        assert_eq!(h.tick.generation_tokens_total, None);
+        assert_eq!(h.tick.uptime_s, None);
+        assert_eq!(h.tick.requests_total, None);
+        assert_eq!(h.tick.in_flight, None);
+
+        // Status: frozen monitor keys carry model + version (ADR-0002:
+        // Basalt's `engine` field is its version); additive keys carry
+        // the full listings.
+        assert_eq!(h.status["model"], json!("qwen3:1.7b"));
+        assert_eq!(h.status["engine"], json!("0.14.5"));
+        assert_eq!(h.status["loaded"], json!(true));
+        assert_eq!(h.status["models"], json!(["qwen3:1.7b", "llama3.2:3b"]));
+        assert_eq!(
+            h.status["tags"],
+            json!(["qwen3:1.7b", "llama3.2:3b", "nomic-embed-text:latest"])
+        );
+        assert!(h.turns.is_empty());
+    }
+
+    /// Nothing loaded: "unloaded" state, no VRAM, null model — the
+    /// engine is up (version answered), the memory is empty.
+    #[test]
+    fn ollama_harvest_with_nothing_loaded_reads_unloaded() {
+        let fake = FakeOllama::start(&[
+            ("/api/version", 200, version_fixture()),
+            ("/api/ps", 200, json!({"models": []})),
+            ("/api/tags", 200, tags_fixture()),
+        ]);
+        let collector = OllamaCollector::new(&fake.url, 3.0);
+        let h = collector.harvest().expect("harvest");
+        assert_eq!(h.tick.model_state.as_deref(), Some("unloaded"));
+        assert_eq!(h.tick.gpu_used, None);
+        assert_eq!(h.status["model"], Value::Null);
+        assert_eq!(h.status["loaded"], json!(false));
+        assert_eq!(h.status["models"], json!([]));
+    }
+
+    /// GPU discovery is Ollama's own startup business (#48) — the
+    /// monitor never probes for it: a pass polls exactly the three
+    /// plan endpoints, and the absent `/metrics` surface (PR #16998
+    /// unmerged, watch #56) is a documented gap, never an error.
+    #[test]
+    fn ollama_harvest_polls_only_the_three_plan_endpoints() {
+        let fake = FakeOllama::start(&[
+            ("/api/version", 200, version_fixture()),
+            ("/api/ps", 200, ps_loaded_fixture()),
+            ("/api/tags", 200, tags_fixture()),
+        ]);
+        let collector = OllamaCollector::new(&fake.url, 3.0);
+        collector.harvest().expect("first pass");
+        collector.harvest().expect("second pass");
+
+        let mut paths = fake.paths();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ps",
+                "/api/ps",
+                "/api/tags",
+                "/api/tags",
+                "/api/version",
+                "/api/version",
+            ]
+        );
+    }
+
+    /// A broken tags listing is inventory noise, never a failed pass
+    /// (Basalt's bonus-endpoint pattern): state and version still land.
+    #[test]
+    fn ollama_tags_failure_never_fails_the_pass() {
+        let fake = FakeOllama::start(&[
+            ("/api/version", 200, version_fixture()),
+            ("/api/ps", 200, ps_loaded_fixture()),
+            ("/api/tags", 500, Value::Null),
+        ]);
+        let collector = OllamaCollector::new(&fake.url, 3.0);
+        let h = collector
+            .harvest()
+            .expect("harvest survives a tags failure");
+        assert_eq!(h.tick.model_state.as_deref(), Some("idle"));
+        assert_eq!(h.status["tags"], Value::Null);
+    }
+
+    /// Engine-down detection: an unreachable server fails the pass, and
+    /// the poller records liveness-down with the error text — no tick
+    /// persists, and another Engine's state is never touched.
+    #[test]
+    fn ollama_engine_down_is_detected_by_the_poller() {
+        // Bind an ephemeral port, then release it: connections refuse.
+        let port = {
+            let server = Server::http("127.0.0.1:0").expect("bind");
+            match server.server_addr() {
+                tiny_http::ListenAddr::IP(addr) => addr.port(),
+                tiny_http::ListenAddr::Unix(_) => panic!("unix listen address"),
+            }
+        };
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["ollama"]).expect("open"),
+        );
+        let collector = OllamaCollector::new(&format!("http://127.0.0.1:{port}"), 0.5);
+        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+
+        poller.poll_once();
+        let s = poller.snapshot();
+        assert_eq!(s["up"], json!(false));
+        assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(store.db_info().expect("db info").ticks, 0);
+    }
+
+    /// The pass records the engine version in the store's meta table
+    /// (`engine_version:<id>`, spec #57 churn guard), and the frozen
+    /// monitor keys surface it in the snapshot.
+    #[test]
+    fn ollama_poll_records_engine_version_in_meta() {
+        let fake = FakeOllama::start(&[
+            ("/api/version", 200, version_fixture()),
+            ("/api/ps", 200, ps_loaded_fixture()),
+            ("/api/tags", 200, tags_fixture()),
+        ]);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("monitor.db");
+        let store = Arc::new(Store::open(&db_path, "test-node", &["ollama"]).expect("open"));
+        let poller = Poller::new(
+            vec![Box::new(OllamaCollector::new(&fake.url, 3.0))],
+            Arc::clone(&store),
+            1.0,
+        );
+        poller.poll_once();
+
+        // Meta table: the version row landed (read directly — the table
+        // is the observable seam; parity whitelists it, ADR-0002).
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'engine_version:ollama'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("version row");
+        assert_eq!(version, "0.14.5");
+
+        // Snapshot: the frozen monitor keys carry Ollama's state.
+        let s = poller.snapshot();
+        assert_eq!(s["engine"], json!("0.14.5"));
+        assert_eq!(s["model"], json!("qwen3:1.7b"));
+        assert_eq!(s["loaded"], json!(true));
+        assert_eq!(store.db_info().expect("db info").ticks, 1);
     }
 }
