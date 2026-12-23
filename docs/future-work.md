@@ -550,3 +550,20 @@
   #100 owns the bounded buffer + Storage-box failover that caps outage
   windows. Trigger: #100 lands, or a long outage shows a flush large
   enough to matter → chunk the backlog or bound the replay window.
+- **Stamp shapes settled at #84, feel not yet exercised** — the
+  structural-stamping split is wired: Bridge posts carry the reserved
+  `◆ ` marker (`slack::post_bridge`), agent posts the bracketed repo
+  prefix (`slack::stamp_agent`, applied in the MCP tool wrapper). The
+  spec pins only the marker; the `[repo] ` prefix shape is this
+  ticket's decision. Trigger: #46's feel pass or #105's routing wants
+  a different agent-prefix shape → change `stamp_agent` in one place
+  and re-capture the prototype.
+- **MCP Slack tool placement decided at #84** — a subcommand of the
+  monitor binary (`mcp-slack`), spawned by the harness per agent
+  session; stdout _is_ the protocol, so the mode installs no logging
+  subscriber (like `stub`/`dispatcher`). In-process was rejected:
+  log-vs-protocol stdout collision plus lifecycle mismatch (the agent
+  session's life ≠ the monitor's). Trigger: a harness that cannot
+  spawn a stdio child, or an in-process tool request → revisit the
+  seam (ADR-0009 rejected the Bridge as an extension; the tool side
+  would need a new decision).

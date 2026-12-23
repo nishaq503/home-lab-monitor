@@ -462,6 +462,20 @@ impl Bridge {
         write_frame(&self.sessions, repo, frame)
     }
 
+    /// Mid-turn steer relay: inject guidance into the live session. Wire
+    /// shape verified against omp 19.8.10 (re-probed at #84; #52 probe):
+    /// `{"type":"steer","message":…}` → `success:true`, delivered at the
+    /// turn's next safe point.
+    pub fn steer(&self, repo: &str, message: &str) -> Result<(), BridgeError> {
+        self.send_command(repo, &json!({"type": "steer", "message": message}))
+    }
+
+    /// Mid-turn abort relay: stop the in-flight turn — ~30 ms
+    /// harness-side (#52 probe), then `prompt_result status:"aborted"`.
+    pub fn abort(&self, repo: &str) -> Result<(), BridgeError> {
+        self.send_command(repo, &json!({"type": "abort"}))
+    }
+
     /// Spawn one repo's supervisor thread.
     fn spawn_supervisor(
         &self,
@@ -835,6 +849,9 @@ elif [ -n "$HLM_FAKE_INFOONLY" ]; then
 fi
 if [ -n "$HLM_FAKE_SETTLE" ]; then printf '%s\n' '{"type":"session_settled"}'; fi
 while IFS= read -r line; do
+  if [ -n "$HLM_FAKE_RELAY_LOG" ]; then
+    printf '%s %s\n' "$(date +%s%3N)" "$line" >> "$HLM_FAKE_RELAY_LOG"
+  fi
   case "$line" in
     *get_state*)
       if [ "${HLM_FAKE_STATE:-0}" = 1 ]; then
@@ -1390,6 +1407,44 @@ exit 0
             file_contains(&transcript, "flushed"),
             "pipe must stay intact through the write"
         );
+    }
+
+    #[test]
+    fn steer_and_abort_relay_land_in_the_live_session_mid_turn() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let relay_log = dir.path().join("relay.log");
+        let relay_s = relay_log.display().to_string();
+        let script = fake_child(
+            dir.path(),
+            "fake-omp.sh",
+            &[
+                ("HLM_FAKE_MODE", "rpc"),
+                ("HLM_FAKE_RELAY_LOG", relay_s.as_str()),
+            ],
+        );
+        let bridge = Bridge::new(test_cfg(dir.path(), &script), Arc::new(LogSink));
+        bridge.start();
+        assert!(
+            wait_until(Duration::from_secs(5), || relay_log.exists()),
+            "child never came up"
+        );
+        // Mid-turn relay: the live session is reading its pipe; steer +
+        // abort must land immediately. The harness-side abort is ~30 ms
+        // (#52 probe); the 500 ms deadline measures the pipe path with
+        // generous margin.
+        bridge
+            .steer("home", "prefer the smaller model")
+            .expect("steer");
+        bridge.abort("home").expect("abort");
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                file_contains(&relay_log, "\"type\":\"steer\"")
+                    && file_contains(&relay_log, "prefer the smaller model")
+                    && file_contains(&relay_log, "\"type\":\"abort\"")
+            }),
+            "steer/abort must land in the live session's stdin mid-turn"
+        );
+        bridge.stop();
     }
 
     #[test]

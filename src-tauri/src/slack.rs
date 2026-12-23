@@ -32,6 +32,23 @@ pub const CHANNEL_LOGS: &str = "logs";
 /// The `#fleet` control bus.
 pub const CHANNEL_FLEET: &str = "fleet";
 
+/// The reserved marker glyph: every Bridge-originated post is prefixed
+/// with it (spec #57 structural stamping; ADR-0009 — system commands
+/// always distinguishable from agent prose).
+pub const BRIDGE_MARKER: &str = "◆ ";
+
+/// Stamp a Bridge-originated post with the reserved marker glyph.
+pub fn stamp_bridge(text: &str) -> String {
+    format!("{BRIDGE_MARKER}{text}")
+}
+
+/// Stamp an agent-originated post with its repo prefix — attribution at
+/// wiring time in the Slack-tool wrapper (ADR-0009: cannot be talked out
+/// of). The bracketed prefix can never collide with [`BRIDGE_MARKER`].
+pub fn stamp_agent(repo: &str, text: &str) -> String {
+    format!("[{repo}] {text}")
+}
+
 /// The Slack channel a repo's chat lives in: `#repo-<name>`, sanitized to
 /// Slack's channel-name alphabet (lowercase; anything outside
 /// `[a-z0-9-_]` becomes `-`).
@@ -373,6 +390,19 @@ impl SlackTransport {
         Ok(())
     }
 
+    /// Bridge-originated post: stamps the reserved `◆ ` marker, then
+    /// `chat.postMessage` — every Bridge post rides this seam, so system
+    /// commands stay distinguishable from agent prose (structural
+    /// stamping, ADR-0009).
+    pub fn post_bridge(
+        &self,
+        channel_name: &str,
+        text: &str,
+        thread_ts: Option<&str>,
+    ) -> Result<(), SlackError> {
+        self.post(channel_name, &stamp_bridge(text), thread_ts)
+    }
+
     /// Record the Slack thread a repo's questions live in: crash recovery
     /// re-posts there and reply polling watches it. Nothing records
     /// threads yet — the interaction (#104) and goal-mapping (#107)
@@ -494,7 +524,7 @@ impl SlackTransport {
 impl RecoverySink for SlackTransport {
     fn re_post_question(&self, question: &RepostedQuestion) {
         let thread = lock(&self.threads).get(&question.repo).cloned();
-        if let Err(e) = self.post(
+        if let Err(e) = self.post_bridge(
             &repo_channel(&question.repo),
             &question.question,
             thread.as_deref(),
@@ -507,14 +537,14 @@ impl RecoverySink for SlackTransport {
         let session = session_id.unwrap_or("(none yet)");
         let text =
             format!("re-covered after recovery: repo `{repo}` (session `{session}`) — {detail}");
-        if let Err(e) = self.post(CHANNEL_ALERTS, &text, None) {
+        if let Err(e) = self.post_bridge(CHANNEL_ALERTS, &text, None) {
             tracing::error!(error = %e, repo, "slack: re-covered note failed");
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -522,25 +552,25 @@ mod tests {
 
     /// One recorded Web API call: method + JSON params.
     #[derive(Debug, Clone)]
-    struct Call {
-        method: String,
-        params: Value,
+    pub(crate) struct Call {
+        pub(crate) method: String,
+        pub(crate) params: Value,
     }
 
     /// Loopback fake Slack Web API state: listed/created channels, canned
     /// histories and replies, recorded calls, and a scripted 429 for one
     /// method.
     #[derive(Default)]
-    struct FakeState {
-        listed: Mutex<Vec<(String, String)>>,
-        created: Mutex<Vec<String>>,
-        calls: Mutex<Vec<Call>>,
-        histories: Mutex<BTreeMap<String, Vec<Value>>>,
-        replies: Mutex<BTreeMap<String, Vec<Value>>>,
+    pub(crate) struct FakeState {
+        pub(crate) listed: Mutex<Vec<(String, String)>>,
+        pub(crate) created: Mutex<Vec<String>>,
+        pub(crate) calls: Mutex<Vec<Call>>,
+        pub(crate) histories: Mutex<BTreeMap<String, Vec<Value>>>,
+        pub(crate) replies: Mutex<BTreeMap<String, Vec<Value>>>,
         /// `(method, remaining 429s)` — the first `remaining` calls to
         /// `method` answer 429.
-        throttle: Mutex<Option<(String, usize)>>,
-        retry_after: Mutex<String>,
+        pub(crate) throttle: Mutex<Option<(String, usize)>>,
+        pub(crate) retry_after: Mutex<String>,
     }
 
     impl FakeState {
@@ -687,15 +717,15 @@ mod tests {
     }
 
     /// A loopback fake Slack Web API.
-    struct FakeSlack {
-        base_url: String,
-        state: Arc<FakeState>,
+    pub(crate) struct FakeSlack {
+        pub(crate) base_url: String,
+        pub(crate) state: Arc<FakeState>,
         stopping: Arc<AtomicBool>,
         accept: Option<std::thread::JoinHandle<()>>,
     }
 
     impl FakeSlack {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake slack");
             listener.set_nonblocking(true).expect("nonblocking");
             let addr = listener.local_addr().expect("addr");
@@ -740,15 +770,15 @@ mod tests {
         }
     }
 
-    fn token() -> Secret {
+    pub(crate) fn token() -> Secret {
         Secret::new("xoxb-test-token")
     }
 
-    fn msg(ts: &str) -> Value {
+    pub(crate) fn msg(ts: &str) -> Value {
         json!({ "ts": ts, "text": format!("message {ts}") })
     }
 
-    fn test_cfg(fake: &FakeSlack, repos: Vec<String>) -> SlackConfig {
+    pub(crate) fn test_cfg(fake: &FakeSlack, repos: Vec<String>) -> SlackConfig {
         SlackConfig {
             base_url: fake.base_url.clone(),
             repos,
@@ -759,7 +789,7 @@ mod tests {
         }
     }
 
-    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    pub(crate) fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             if cond() {
@@ -772,7 +802,7 @@ mod tests {
         }
     }
 
-    fn calls_of(state: &FakeState, method: &str) -> Vec<Call> {
+    pub(crate) fn calls_of(state: &FakeState, method: &str) -> Vec<Call> {
         state
             .calls
             .lock()
@@ -784,12 +814,20 @@ mod tests {
     }
 
     /// Calls for one method, narrowed to a single channel id.
-    fn channel_calls(state: &FakeState, method: &str, channel: &str) -> Vec<Call> {
+    pub(crate) fn channel_calls(state: &FakeState, method: &str, channel: &str) -> Vec<Call> {
         calls_of(state, method)
             .into_iter()
             .filter(|c| c.params["channel"] == json!(channel))
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slack::fake::{
+        FakeSlack, calls_of, channel_calls, msg, test_cfg, token, wait_until,
+    };
 
     #[test]
     fn provisioning_creates_missing_channels_and_keeps_existing() {
@@ -907,14 +945,14 @@ mod tests {
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[0].params["channel"], json!("Crepo-webapp"));
         assert_eq!(posts[0].params["thread_ts"], json!("111.222"));
-        assert_eq!(posts[0].params["text"], json!("Pick one [a / b]"));
+        assert_eq!(posts[0].params["text"], json!("◆ Pick one [a / b]"));
         assert_eq!(posts[1].params["channel"], json!("Calerts"));
+        let note = posts[1].params["text"].as_str().expect("text");
         assert!(
-            posts[1].params["text"]
-                .as_str()
-                .expect("text")
-                .contains("re-covered after recovery")
+            note.starts_with(BRIDGE_MARKER),
+            "Bridge posts carry the reserved marker glyph: {note}"
         );
+        assert!(note.contains("re-covered after recovery"));
         transport.stop();
     }
 
@@ -937,6 +975,21 @@ mod tests {
         assert!(posts[0].params.get("thread_ts").is_none());
         assert_eq!(posts[1].params["thread_ts"], json!("9.9"));
         transport.stop();
+    }
+
+    #[test]
+    fn bridge_and_agent_posts_carry_distinguishable_stamps() {
+        let bridge = stamp_bridge("question pending");
+        let agent = stamp_agent("webapp", "tests are green");
+        assert_eq!(bridge, format!("{BRIDGE_MARKER}question pending"));
+        assert_eq!(agent, "[webapp] tests are green");
+        // Always distinguishable: the Bridge stamp is the reserved glyph,
+        // the agent stamp the bracketed repo prefix — neither output can
+        // ever carry the other's prefix.
+        assert!(bridge.starts_with(BRIDGE_MARKER));
+        assert!(!bridge.starts_with('['));
+        assert!(agent.starts_with("[webapp] "));
+        assert!(!agent.starts_with(BRIDGE_MARKER));
     }
 
     #[test]

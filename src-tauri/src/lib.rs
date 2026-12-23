@@ -17,6 +17,7 @@ pub mod dispatcher;
 pub mod download;
 pub mod footprint;
 pub mod hub;
+pub mod mcp_slack;
 pub mod secrets;
 pub mod server;
 pub mod shell;

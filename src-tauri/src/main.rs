@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Tool subcommands (the stub fixture server, the footprint sampler)
-    // dispatch before the config boundary and logging: an interface, not
-    // a monitor mode; the stub's URL line on stdout is the contract.
+    // Tool subcommands (the stub fixture server, the footprint sampler,
+    // the Slack MCP tool) dispatch before the config boundary and
+    // logging: an interface, not a monitor mode; the stub's URL line on
+    // stdout is the contract — mcp-slack's stdout *is* the protocol.
     match args.first().map(String::as_str) {
         Some("stub") => {
             return home_lab_monitor::stub::cmd_stub(&args[1..])
@@ -22,6 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("dispatcher") => {
             return home_lab_monitor::dispatcher::cmd_dispatcher()
+                .map_err(|e| -> Box<dyn std::error::Error> { e });
+        }
+        Some("mcp-slack") => {
+            return home_lab_monitor::mcp_slack::cmd_mcp_slack()
                 .map_err(|e| -> Box<dyn std::error::Error> { e });
         }
         Some("sample") | Some("measure") => {
