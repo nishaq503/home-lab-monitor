@@ -232,6 +232,66 @@ body.kiosk .topbar {
   color: var(--muted);
 }
 
+/* persistent alerts strip (ADR-0006): the sole "what is wrong now" surface,
+ * under the banner. Border tint mirrors the banner's ok/warn/bad pattern;
+ * CRITICAL rides the --crit token (#89). No animation (wave constraint). */
+.strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: baseline;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  background: var(--card);
+}
+.strip.careful {
+  border-color: #6e5a2e;
+}
+.strip.warning {
+  border-color: #6e3535;
+}
+.strip.critical {
+  border-color: #74282a;
+}
+.strip .s-quiet {
+  color: var(--muted);
+}
+.strip .s-count {
+  font-weight: 700;
+}
+.strip .s-count.careful {
+  color: var(--warn);
+}
+.strip .s-count.warning {
+  color: var(--bad);
+}
+.strip .s-count.critical {
+  color: var(--crit);
+}
+.strip .s-ev {
+  display: inline-flex;
+  gap: 6px;
+  align-items: baseline;
+}
+.strip .s-ev b {
+  font-weight: 600;
+}
+.strip .s-ev b.careful {
+  color: var(--warn);
+}
+.strip .s-ev b.warning {
+  color: var(--bad);
+}
+.strip .s-ev b.critical {
+  color: var(--crit);
+}
+.s-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+
 #rows {
   display: flex;
   flex-direction: column;
@@ -618,6 +678,34 @@ tbody tr:hover td {
 .st.running {
   color: var(--warn);
   background: #2b2416;
+}
+
+/* alert tier + episode-state pills (ADR-0006): CAREFUL≈warn, WARNING≈bad,
+ * CRITICAL rides the --crit token (#89). The pill text carries the tier —
+ * colour never stands alone. */
+.st.ok {
+  color: var(--ok);
+  background: #16281c;
+}
+.st.careful {
+  color: var(--warn);
+  background: #2b2416;
+}
+.st.warning {
+  color: var(--bad);
+  background: #2c1a1a;
+}
+.st.critical {
+  color: var(--crit);
+  background: #33161a;
+}
+.st.ongoing {
+  color: var(--fg);
+  background: #262b36;
+}
+.st.resolved {
+  color: var(--muted);
+  background: #1c212b;
 }
 
 /* ------------------------------------------------ turn more-info dialog */

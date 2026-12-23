@@ -354,6 +354,7 @@ const GROUPS = [
 	["memory", "Memory tiers"],
 	["hardware", "Hardware"],
 	["turns", "Turns"],
+	["events", "Events"],
 ];
 
 // 3-tier IA (spec #57, Family 1): nav tier headings with groups nested.
@@ -361,7 +362,7 @@ const GROUPS = [
 const TIERS = [
 	["Core", ["serving", "throughput"]],
 	["Operational", ["queue", "cache", "memory", "hardware"]],
-	["Diagnostic", ["turns"]],
+	["Diagnostic", ["turns", "events"]],
 ];
 
 // Bootstrap mirror of the backend's default ladder stops; loadSnapshot()
@@ -511,6 +512,38 @@ function bannerState(c) {
 	if (b.some((x) => x.level === "bad")) return { cls: "warn", title: "Partially degraded service", sub: b.map((x) => x.text).join(" · ") };
 	if (b.length) return { cls: "warn", title: "Partially degraded service", sub: b.map((x) => x.text).join(" · ") };
 	return { cls: "ok", title: "All operational", sub: "" };
+}
+
+/** Persistent alerts strip (ADR-0006): the sole "what is wrong now" surface
+ * under the banner — the ongoing count plus the latest ongoing episodes.
+ * History lives in the Diagnostic tier's Events row; the banner keeps the
+ * whole-page verdict. */
+const TIER_RANK = { ok: 0, careful: 1, warning: 2, critical: 3 };
+
+const worstTier = (list) => list.reduce((w, a) => (TIER_RANK[a.tier] > TIER_RANK[w] ? a.tier : w), "ok");
+
+/** Episode duration: the resolved span when resolved, elapsed-since-open
+ * while ongoing (snapshot `now`); "–" without a clock. */
+const episodeDur = (a, now) => (a.resolved_at != null ? dur(a.duration_s) : now != null ? dur(now - a.opened_at) : "–");
+
+function stripHtml(c) {
+	const al = c.snap?.alerts;
+	if (!al) return `<span class="s-quiet">alert feed unavailable</span>`;
+	const ongoing = al.ongoing || [];
+	if (!ongoing.length) return `<span class="s-quiet">no ongoing alerts</span>`;
+	// The store returns oldest first; the strip shows the newest.
+	const latest = [...ongoing].sort((a, b) => b.opened_at - a.opened_at).slice(0, 3);
+	const more = ongoing.length - latest.length;
+	return (
+		`<span class="s-count ${worstTier(ongoing)}">${ongoing.length} ongoing</span>` +
+		latest
+			.map(
+				(a) =>
+					`<span class="s-ev"><b class="${a.tier}">${a.rule}</b><span class="s-meta">${a.engine} · ${tstr(a.opened_at)} · ${episodeDur(a, c.snap.now)}</span></span>`,
+			)
+			.join("") +
+		(more > 0 ? `<span class="s-meta">+${more} more</span>` : "")
+	);
 }
 
 /** Stat tiles per group: value + tier color + optional meter (0-1) + spark. */
@@ -1064,6 +1097,40 @@ function turnsBlock(c, filter) {
 	);
 }
 
+/** Events-history section (ADR-0006, Diagnostic tier): alert episodes in
+ * Glances semantics — ongoing/resolved state, target, tier, start, duration —
+ * newest first from the snapshot `alerts.recent` feed (capped at 50).
+ * History only: the strip under the banner is the now surface. */
+const EVENT_COLS = [
+	[
+		"state",
+		(a) => {
+			const st = a.resolved_at != null ? "resolved" : "ongoing";
+			return `<span class="st ${st}">${st}</span>`;
+		},
+		true,
+	],
+	["target", (a) => a.engine, true],
+	["rule", (a) => a.rule, true],
+	["tier", (a) => `<span class="st ${a.tier}">${a.tier.toUpperCase()}</span>`, true],
+	["start", (a) => tstr(a.opened_at), true],
+	["duration", (a, now) => episodeDur(a, now)],
+];
+
+const alertRowHtml = (a, now) => "<tr>" + EVENT_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(a, now)}</td>`).join("") + "</tr>";
+
+function eventsBlock(c) {
+	const al = c.snap?.alerts;
+	if (!al) return `<div class="empty">alert feed unavailable</div>`;
+	const rows = al.recent || [];
+	if (!rows.length) return `<div class="empty">no alert episodes recorded</div>`;
+	const head = "<thead><tr>" + EVENT_COLS.map(([h, , left]) => `<th${left ? ' class="l"' : ""}>${h}</th>`).join("") + "</tr></thead>";
+	return (
+		`<div class="tablewrap"><table id="events-table">${head}<tbody>${rows.map((a) => alertRowHtml(a, c.snap.now)).join("")}</tbody></table></div>` +
+		`<div class="s-meta">newest ${rows.length} episode${rows.length === 1 ? "" : "s"}</div>`
+	);
+}
+
 /** Turn waterfall geometry: prefill + decode as % of the bar total (wall
  * clock, or their sum when wall is missing). No queue phase — queue wait is
  * not in the ring records (#32 flagged it unverified). null → no timing. */
@@ -1296,6 +1363,13 @@ function renderBanner() {
 	$("banner").innerHTML = `<span class="b-title">${b.title}</span><span class="b-sub">${b.sub}</span>`;
 }
 
+function renderStrip() {
+	const ongoing = snap?.alerts?.ongoing || [];
+	const el = $("strip");
+	el.className = ongoing.length ? "strip " + worstTier(ongoing) : "strip";
+	el.innerHTML = stripHtml(ctx());
+}
+
 function renderNav() {
 	const counts = {};
 	const worst = {};
@@ -1355,13 +1429,17 @@ function renderRows() {
 		const br = all.filter((b) => b.group === k);
 		const badge = br.length ? `<span class="rowbadge${br.some((b) => b.level === "bad") ? "" : " warn"}">${br.length}</span>` : "";
 		const body =
-			k === "turns" ? turnsBlock(c, filter) : `<div class="tiles">${tilesHtml(c, k)}</div>` + (k === "queue" ? queueTimeBlocked() : "") + chartsHtml(c, k);
+			k === "turns"
+				? turnsBlock(c, filter)
+				: k === "events"
+					? eventsBlock(c)
+					: `<div class="tiles">${tilesHtml(c, k)}</div>` + (k === "queue" ? queueTimeBlocked() : "") + chartsHtml(c, k);
 		const isOpen = kiosk || open["row-" + k] !== false;
 		return `<details class="row" id="row-${k}"${isOpen ? " open" : ""}><summary>${label}${badge}</summary><div class="rowbody">${body}</div></details>`;
 	});
 	$("rows").innerHTML = rows.join("");
 	for (const [k] of GROUPS) {
-		if (k !== "turns") {
+		if (k !== "turns" && k !== "events") {
 			wireCharts(c, k);
 			wireSparks(c, k);
 		}
@@ -1373,6 +1451,7 @@ function renderRows() {
 function render() {
 	renderStatus();
 	renderBanner();
+	renderStrip();
 	renderRows();
 	renderNav();
 }

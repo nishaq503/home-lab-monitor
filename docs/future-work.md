@@ -761,3 +761,13 @@
   untested headless (CI has no display); platform permission prompts
   (macOS, Windows toasts) are unverified. Trigger: a user reports
   missing tray notifications → check plugin permissions per platform.
+- **Alerts strip / events-history edges (#96)** — two deferred edges of
+  the ADR-0006 frontend: (1) the strip's "+N more" is plain text — past
+  three ongoing episodes the overflow has no jump target into the Events
+  row. Trigger: users report they cannot reach the overflow from the
+  strip → make it a button that scrolls to `#row-events`. (2) The events
+  section reads the snapshot `alerts.recent` feed, capped at 50 episodes;
+  older rows stay in the alerts table until Prune but are unreachable
+  from the dashboard. Trigger: users need episodes older than 50 → add a
+  limit param to the feed or a dedicated endpoint (rides #106's
+  drill-down seam).
