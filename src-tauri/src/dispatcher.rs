@@ -47,8 +47,9 @@ use crate::ssh::{HubSsh, SshError, SshTarget};
 
 /// Dispatcher protocol version. Pinned per Node at provisioning, checked
 /// by the Hub at connect; moves when the verb set or wire shape changes
-/// (adding a verb is a protocol change, ADR-0008).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// (adding a verb is a protocol change, ADR-0008). v2: `load`/`unload`
+/// registered with their per-engine adapters (#79).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The fixed remote command for one Dispatcher session — template text
 /// carrying no Node data (#38). With the `command=` forced-command line
@@ -66,14 +67,13 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// Grace period for an engine process to exit after SIGTERM before
 /// restart reports it as still running.
-const RESTART_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RESTART_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The closed verb allowlist (ADR-0008). The ADR's full set also carries
-/// `load`/`unload` (adapters, #79), `download` (#81), `archive`/
-/// `pull-back` (#102), and `box-cleanup-delete` (#93/#102) — each
-/// registers here together with its handler and validation when its
-/// ticket lands (incremental freeze: no stub handlers, no fake success
-/// responses).
+/// The closed verb allowlist (ADR-0008). The ADR's full set still carries
+/// `download` (#81), `archive`/`pull-back` (#102), and
+/// `box-cleanup-delete` (#93/#102) — each registers here together with
+/// its handler and validation when its ticket lands (incremental freeze:
+/// no stub handlers, no fake success responses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
     /// Version handshake: protocol + app version.
@@ -90,6 +90,10 @@ pub enum Verb {
     Configure,
     /// Disk-space pre-flight under the models dir.
     Df,
+    /// Load a model into the Engine (per-engine adapter, #79).
+    Load,
+    /// Unload a model from the Engine (per-engine adapter, #79).
+    Unload,
 }
 
 impl Verb {
@@ -103,6 +107,8 @@ impl Verb {
             Verb::Restart => "restart",
             Verb::Configure => "configure",
             Verb::Df => "df",
+            Verb::Load => "load",
+            Verb::Unload => "unload",
         }
     }
 
@@ -116,6 +122,8 @@ impl Verb {
             "restart" => Some(Verb::Restart),
             "configure" => Some(Verb::Configure),
             "df" => Some(Verb::Df),
+            "load" => Some(Verb::Load),
+            "unload" => Some(Verb::Unload),
             _ => None,
         }
     }
@@ -143,7 +151,7 @@ pub struct Response {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorBody {
     /// Stable machine-readable code (`bad_request`, `verb_not_allowed`,
-    /// `validation`, `unconfigured`, `unsupported`, `io`).
+    /// `validation`, `unconfigured`, `unsupported`, `io`, `engine`).
     pub code: String,
     /// Human-readable reason (output-safe: never carries key material).
     pub message: String,
@@ -201,6 +209,10 @@ pub enum NodeError {
     /// Filesystem or command failure.
     #[error("io: {0}")]
     Io(String),
+    /// The Engine's own API refused or could not be reached (status and
+    /// reason carried from the loopback call).
+    #[error("engine: {0}")]
+    Engine(String),
 }
 
 impl NodeError {
@@ -211,6 +223,7 @@ impl NodeError {
             NodeError::Unconfigured(_) => "unconfigured",
             NodeError::Unsupported(_) => "unsupported",
             NodeError::Io(_) => "io",
+            NodeError::Engine(_) => "engine",
         }
     }
 }
@@ -255,6 +268,8 @@ pub fn dispatch_with(request: &[u8], ctx: &NodeContext) -> Response {
         Verb::Restart => handle_restart(ctx, &args),
         Verb::Configure => handle_configure(ctx, &args),
         Verb::Df => handle_df(ctx, &args),
+        Verb::Load => handle_load(ctx, &args),
+        Verb::Unload => handle_unload(ctx, &args),
     };
     match result {
         Ok(data) => Response::ok(data),
@@ -680,6 +695,66 @@ fn handle_df(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
     }))
 }
 
+/// The `model` argument: a validated model name — the trust-boundary
+/// charset ([`validate_model_name`]) wired for its #79 consumers.
+fn model_arg(args: &Args) -> Result<String, NodeError> {
+    let model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| NodeError::Validation("args: model must be a string".into()))?;
+    validate_model_name(model)?;
+    Ok(model.to_owned())
+}
+
+/// Per-request ureq agent toward an Engine API: the `state` timeout
+/// policy, with statuses read off the response (an Engine refusal is
+/// data to carry back, not a transport error).
+fn http_agent(ctx: &NodeContext) -> ureq::Agent {
+    let timeout_s = if ctx.http_timeout_s.is_finite() && ctx.http_timeout_s > 0.0 {
+        ctx.http_timeout_s
+    } else {
+        crate::config::DEFAULT_HTTP_TIMEOUT_S
+    };
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// The declared Engine a verb targets: its authorization-checked id
+/// ([`engine_arg`]) plus the loopback base URL from the monitor config.
+fn engine_target(ctx: &NodeContext, args: &Args) -> Result<(String, String), NodeError> {
+    let engine = engine_arg(ctx, args)?;
+    let url = ctx
+        .engines
+        .iter()
+        .find(|e| e.id == engine)
+        .map(|e| e.url.clone())
+        .ok_or_else(|| {
+            NodeError::Unconfigured(format!("engine {engine:?} is declared without a url"))
+        })?;
+    Ok((engine, url))
+}
+
+/// `load`: load a Model into the Engine — one uniform UX over the
+/// per-engine adapters ([`crate::verb_adapters`]): dynamic Engines act
+/// without restart; vLLM/SGLang translate the swap into a restart
+/// sequence (stop → swap → start), #79.
+fn handle_load(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let (engine, url) = engine_target(ctx, args)?;
+    let model = model_arg(args)?;
+    crate::verb_adapters::load(&http_agent(ctx), &engine, &url, &model)
+}
+
+/// `unload`: unload a Model from the Engine — the inverse of
+/// [`handle_load`], same adapter seam.
+fn handle_unload(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let (engine, url) = engine_target(ctx, args)?;
+    let model = model_arg(args)?;
+    crate::verb_adapters::unload(&http_agent(ctx), &engine, &url, &model)
+}
+
 /// The `engine` argument: a registry-charset id declared in this
 /// Node's monitor config (the declared set is the authorization —
 /// #38 blast radius: one verb, one declared Engine).
@@ -714,7 +789,7 @@ fn engine_arg(ctx: &NodeContext, args: &Args) -> Result<String, NodeError> {
 /// (docs/research/engine-management-surfaces.md's process models: bare
 /// `bin/basalt serve`, `llama-server`, `vllm serve`, `sglang serve`,
 /// `ollama serve`).
-fn engine_tokens(id: &str) -> &'static [&'static str] {
+pub(crate) fn engine_tokens(id: &str) -> &'static [&'static str] {
     match id {
         "basalt" => &["basalt"],
         "ollama" => &["ollama"],
@@ -749,7 +824,7 @@ fn current_uid() -> Result<u32, NodeError> {
 /// carries one of the Engine's binary tokens (basename match). Linux
 /// only — /proc is the process table; other platforms answer
 /// `unsupported` rather than pretending.
-fn find_engine_pids(tokens: &[&str]) -> Result<Vec<i32>, NodeError> {
+pub(crate) fn find_engine_pids(tokens: &[&str]) -> Result<Vec<i32>, NodeError> {
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
@@ -799,7 +874,7 @@ fn process_uid(pid: i32) -> Option<u32> {
 
 /// Signal one pid (kill(1): the pid is numeric — no shell, no argv
 /// interpolation surface).
-fn signal_pid(pid: i32, sig: &str) -> Result<(), NodeError> {
+pub(crate) fn signal_pid(pid: i32, sig: &str) -> Result<(), NodeError> {
     let pid_str = pid.to_string();
     // The signal flag carries its own `-`: `kill 0 <pid>` would signal
     // the caller's whole process group (PID 0), not send signal 0.
@@ -819,7 +894,7 @@ fn signal_pid(pid: i32, sig: &str) -> Result<(), NodeError> {
 }
 
 /// The NUL-separated argv of `pid` as owned strings.
-fn read_proc_cmdline(pid: i32) -> Result<Vec<String>, NodeError> {
+pub(crate) fn read_proc_cmdline(pid: i32) -> Result<Vec<String>, NodeError> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline"))
         .map_err(|e| NodeError::Io(format!("/proc/{pid}/cmdline: {e}")))?;
     Ok(String::from_utf8_lossy(&raw)
@@ -831,7 +906,7 @@ fn read_proc_cmdline(pid: i32) -> Result<Vec<String>, NodeError> {
 
 /// The environment of `pid` (best effort: unreadable env degrades to
 /// empty — the respawn still rides argv/cwd).
-fn read_proc_environ(pid: i32) -> Vec<(String, String)> {
+pub(crate) fn read_proc_environ(pid: i32) -> Vec<(String, String)> {
     match std::fs::read(format!("/proc/{pid}/environ")) {
         Ok(raw) => String::from_utf8_lossy(&raw)
             .split('\0')
@@ -845,7 +920,7 @@ fn read_proc_environ(pid: i32) -> Vec<(String, String)> {
 }
 
 /// Wait until `pid` no longer exists in /proc, bounded by `timeout`.
-fn wait_exit(pid: i32, timeout: Duration) -> bool {
+pub(crate) fn wait_exit(pid: i32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if !Path::new(&format!("/proc/{pid}")).exists() {
@@ -861,7 +936,7 @@ fn wait_exit(pid: i32, timeout: Duration) -> bool {
 /// Respawn one recorded process: argv verbatim, recorded cwd/env,
 /// output to the null device (the engine daemonizes away from the
 /// Dispatcher session).
-fn respawn(
+pub(crate) fn respawn(
     argv: &[String],
     cwd: Option<&Path>,
     env: &[(String, String)],
@@ -915,8 +990,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Model-name charset validation (trust boundary, ADR-0008): the name
 /// addresses a model artifact — registry ids (`org/model`), file names,
-/// or relative paths under the models dir. Allowed: `[A-Za-z0-9._-]`
-/// within `/`-separated components; refused: empty names, empty/`.`/
+/// or relative paths under the models dir. Allowed: `[A-Za-z0-9._-:]`
+/// within `/`-separated components (the colon covers registry tags and
+/// quantization suffixes — `model:tag`, `user/repo:Q4_K_M`, #79);
+/// refused: empty names, empty/`.`/
 /// `..` components, leading/trailing `/`, `//`, control characters,
 /// names beyond 256 bytes. Consumers: load/unload (#79), download
 /// (#81), archive/pull-back (#102) — registered with their handlers.
@@ -942,10 +1019,10 @@ pub fn validate_model_name(name: &str) -> Result<(), NodeError> {
         }
         if !component
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
         {
             return Err(NodeError::Validation(format!(
-                "model name {name:?}: component {component:?} outside [A-Za-z0-9._-]"
+                "model name {name:?}: component {component:?} outside [A-Za-z0-9._-:]"
             )));
         }
     }
@@ -1311,7 +1388,6 @@ mod tests {
         for verb in [
             "rm",
             "version; rm -rf /",
-            "load",
             "download",
             "",
             "VERSION",
@@ -1355,6 +1431,8 @@ mod tests {
             Verb::Restart,
             Verb::Configure,
             Verb::Df,
+            Verb::Load,
+            Verb::Unload,
         ] {
             assert_eq!(Verb::parse(verb.wire()), Some(verb));
             let request = build_request(verb, &Map::new());
@@ -1411,6 +1489,8 @@ mod tests {
             "org/model/file.gguf",
             "model_v2.safetensors",
             "a",
+            "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M",
+            "llama3.2:latest",
         ] {
             assert!(validate_model_name(good).is_ok(), "{good:?} must pass");
         }
@@ -1707,6 +1787,8 @@ mod tests {
             Verb::Restart,
             Verb::Configure,
             Verb::Df,
+            Verb::Load,
+            Verb::Unload,
         ] {
             let envelope = build_request(verb, &Map::new());
             let parsed: Value = serde_json::from_slice(&envelope).expect("JSON");

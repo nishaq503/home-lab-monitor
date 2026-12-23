@@ -20,6 +20,7 @@ pub mod slack;
 pub mod ssh;
 pub mod store;
 pub mod stub;
+pub mod verb_adapters;
 
 /// Install global logging subscriber: human-readable fmt events on
 /// stdout, levels from `RUST_LOG` (default `info` when unset or

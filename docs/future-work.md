@@ -429,3 +429,29 @@
   turns. Trigger: reasoning turns become common or a user reconciles the
   histogram against usage totals → switch the field or split reasoning into
   its own series.
+- **Restart translation compares argv tokens, not served names** — #79's
+  vLLM/SGLang load compares the target model against the model argument in
+  the recorded launch argv; an Engine started with `--served-model-name`
+  (or a user naming an alias) mismatches, and the translation would write
+  the alias in as the model argument — the respawned Engine then fails to
+  start. Trigger: a Node runs served-name aliases, or the Model inventory
+  carries aliases → compare against `/v1/models` served ids (vLLM) /
+  `/model_info` (SGLang) before translating.
+- **Config-file launches refuse the swap translation** — #79's restart
+  translation needs the model argument in argv; a vLLM/SGLang launched with
+  `--config` carries no model token and refuses honestly (pointing at
+  `configure`). The config-write + restart swap path belongs to #80's
+  config history. Trigger: #80 lands → translate config-file launches via
+  configure write + restart instead of refusing.
+- **vLLM wake budget is unverified against live hardware** — #79 retries
+  `/wake_up` 3× at 100 ms; the OOM-fragile window on a shared card
+  (spec §Corrections, #50) is unmeasured, so the budget may be too tight
+  (wake fails during a busy window) or too loose. Trigger: the first live
+  wake on a shared-card Node → tune attempts/backoff against the observed
+  OOM window.
+- **SGLang fp8 restart-risk detection is name-based** — #79 warns when the
+  target model name contains "fp8" (case-insensitive); fp8 chosen via
+  launch flags, or fp8 weights under a non-fp8 name, escape the warning
+  (the swap still restarts — only the warning is missed). Trigger: a Node
+  where fp8 is flag-determined → read the quantization from the launch args
+  or `/model_info` instead of the name.
