@@ -1,5 +1,5 @@
 {
-  "finished_at": 1797995098.3137774,
+  "finished_at": 1798000669.534757,
   "fixture_sha256": {
     "metrics.prom": "6e6c1785a42562f93afe238e48ce7d92456c4ea5ca51c3cd770b78d36725e580",
     "monitor.json": "2d3dcc7024f301ee7357d2bc7a8e06710df69a7e4b9a1d1dbc26e5ab20cdae69",
@@ -12,9 +12,9 @@
     "/home/nishaq-omen/projects-home/home-lab-monitor/src-tauri/target/debug/home-lab-monitor",
     "--headless"
   ],
-  "monitor_port": 42983,
+  "monitor_port": 44811,
   "platform": "linux",
-  "started_at": 1797995097.1162572,
-  "stub_basalt_url": "http://127.0.0.1:41849",
+  "started_at": 1798000668.3135028,
+  "stub_basalt_url": "http://127.0.0.1:35345",
   "tick_s": 0.5
 }

@@ -22,9 +22,19 @@
 
   then `systemctl --user enable --now home-lab-monitor`.
 
-- **Counter resets** — Basalt's cumulative counters restart when Basalt
-  restarts; charts of raw counters dip. Store per-tick deltas or detect
-  resets and rebaseline.
+- **Counter-reset safety — landed (#75), ratio re-warm guard still open** —
+  `store::counter_deltas` is the one reset-safe delta mechanism (uptime-drop
+  re-baselines all counters, negative per-counter delta re-baselines that
+  counter, straddling window → null); `/api/history` now carries a per-bucket
+  `events` SUM payload and the dashboard pressure chart / banner read it. Two residuals:
+  (1) the minimum-sample re-warm guard for ratio panels (`cache_pct` /
+  `draft_acc_pct` / `expert_hit_pct`) is deferred by spec #57 — hold time damps
+  post-restart noise but a ratio can still compute from a handful of post-
+  restart samples; Trigger: a ratio rule (#89) fires spuriously right after an
+  engine restart → add the min-sample guard there. (2) `event_counts` walks
+  every raw tick in the window per `/api/history` call (a second full scan
+  beside the AVG query); Trigger: history latency grows with retention or tick
+  cadence → pre-aggregate deltas at write time or cache the walk.
 - **PCIe share** — Basalt's `/metrics` JSON carries `requests[].pcie_share`
   and per-GPU `pcie_rx_mb`/`pcie_tx_mb` history; not collected yet. The
   server-console `done` line's `pcie=` share is the same number per request.

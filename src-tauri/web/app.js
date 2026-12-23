@@ -326,9 +326,11 @@ function percentile(vals, p) {
 	return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
 }
 
-/** Per-bucket delta of a cumulative counter; first bucket null. */
-function rate(points, name) {
-	return points.map((p, i) => [p.t, i && p[name] != null && points[i - 1][name] != null ? p[name] - points[i - 1][name] : null]);
+/** Per-bucket event counts from /api/history's reset-safe events payload:
+ * the backend SUMs counter deltas per bucket, null where a counter had no
+ * computable delta in the bucket (spec #57 Family 2, #47). */
+function eventsOf(points, name) {
+	return points.map((p) => [p.t, p.events?.[name] ?? null]);
 }
 
 const sum2 = (a, b) => a.map(([t, v], i) => [t, v == null || b[i][1] == null ? null : v + b[i][1]]);
@@ -375,9 +377,9 @@ function breaches(c) {
 	const vramPct = vramPctOf(t);
 	if (t.preempted_now > 0)
 		out.push({ group: "queue", text: `preemptions now: ${int(t.preempted_now)}`, level: p95 != null && p95 > THRESH.ttft[1] ? "bad" : "warn" });
-	const kvRef = lastOf(sum2(c.rate("kv_refused_admit"), c.rate("kv_refused_grow")));
+	const kvRef = lastOf(sum2(c.events("kv_refused_admit"), c.events("kv_refused_grow")));
 	if (kvRef > 0) out.push({ group: "queue", text: `KV refusals +${kvRef} last bucket`, level: "warn" });
-	const qRef = lastOf(sum2(c.rate("queue_refused_full"), c.rate("queue_refused_timeout")));
+	const qRef = lastOf(sum2(c.events("queue_refused_full"), c.events("queue_refused_timeout")));
 	if (qRef > 0) out.push({ group: "queue", text: `queue refusals +${qRef} last bucket`, level: "warn" });
 	if (kvPct != null && kvPct >= THRESH.kv[1]) out.push({ group: "cache", text: `KV fill ${Math.round(kvPct)}% ≥ ${THRESH.kv[1]}%`, level: "bad" });
 	if (t.cache_pct != null && t.cache_pct <= THRESH.cache[1])
@@ -558,9 +560,9 @@ function chartsFor(key, c) {
 					unit: "",
 					height: 200,
 					series: [
-						{ name: "preemptions", color: PAL.c4, points: c.rate("preemptions_total") },
-						{ name: "kv refused", color: PAL.c2, points: sum2(c.rate("kv_refused_admit"), c.rate("kv_refused_grow")) },
-						{ name: "queue refused", color: PAL.c6, points: sum2(c.rate("queue_refused_full"), c.rate("queue_refused_timeout")) },
+						{ name: "preemptions", color: PAL.c4, points: c.events("preemptions_total") },
+						{ name: "kv refused", color: PAL.c2, points: sum2(c.events("kv_refused_admit"), c.events("kv_refused_grow")) },
+						{ name: "queue refused", color: PAL.c6, points: sum2(c.events("queue_refused_full"), c.events("queue_refused_timeout")) },
 					],
 				},
 			},
@@ -601,10 +603,10 @@ function chartsFor(key, c) {
 					unit: "",
 					height: 200,
 					series: [
-						{ name: "vram", color: PAL.c1, points: c.rate("look_vram") },
-						{ name: "ram", color: PAL.c2, points: c.rate("look_ram") },
-						{ name: "ssd", color: PAL.c3, points: c.rate("look_ssd") },
-						{ name: "peer", color: PAL.c6, points: c.rate("look_peer") },
+						{ name: "vram", color: PAL.c1, points: c.events("look_vram") },
+						{ name: "ram", color: PAL.c2, points: c.events("look_ram") },
+						{ name: "ssd", color: PAL.c3, points: c.events("look_ssd") },
+						{ name: "peer", color: PAL.c6, points: c.events("look_peer") },
 					],
 				},
 			},
@@ -924,7 +926,7 @@ const ctx = () => ({
 	turns: turnsData,
 	col: (name) => points.map((p) => [p.t, p[name] ?? null]),
 	gibCol: (name) => points.map((p) => [p.t, p[name] == null ? null : p[name] / 2 ** 30]),
-	rate: (name) => rate(points, name),
+	events: (name) => eventsOf(points, name),
 });
 
 // -------------------------------------------------------------- url state

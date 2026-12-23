@@ -216,11 +216,28 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
         }
     } else if rel == "api/history.json" {
         // bucket boundary `t` is wall-clock derived; the bucket values carry
-        // the parity signal
+        // the parity signal. The `events` payload's values are wall-clock
+        // phase dependent too — the static stub's constant counters make
+        // every post-first delta 0, but whether the window's first Tick
+        // shares a bucket with the rest varies per run (null bucket vs
+        // zero bucket) — so normalize each counter's value away and keep
+        // the key set: the events shape is the parity contract, the sums
+        // are unit-tested in store.rs.
         for doc in [&mut *a, &mut *b] {
             if let Some(pts) = doc.get_mut("points") {
                 if pts.is_array() {
                     strip_key(pts, "t");
+                    if let Some(list) = pts.as_array_mut() {
+                        for point in list {
+                            if let Some(events) =
+                                point.get_mut("events").and_then(Value::as_object_mut)
+                            {
+                                for value in events.values_mut() {
+                                    *value = Value::Null;
+                                }
+                            }
+                        }
+                    }
                     dedupe_sorted(pts);
                 }
             }

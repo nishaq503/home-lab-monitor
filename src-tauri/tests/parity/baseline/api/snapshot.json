@@ -1,7 +1,7 @@
 {
   "db": {
     "file_bytes": 3040376,
-    "newest_ts": 1797995098.2043245,
+    "newest_ts": 1798000669.3974411,
     "oldest_ts": 1797804904.7297509,
     "ticks": 3,
     "turns": 100
@@ -12,7 +12,7 @@
       "last_request_at": 1797807387,
       "requests": 923
     },
-    "age_s": 0.05101156234741211,
+    "age_s": 0.05162763595581055,
     "asleep": false,
     "concurrency": {
       "preempted": 0,
@@ -28,15 +28,23 @@
       "native": 262144
     },
     "engine": "0.10.0",
+    "engines": {
+      "basalt": {
+        "age_s": 0.05162191390991211,
+        "error": null,
+        "last_ok_at": 1798000669.411771,
+        "up": true
+      }
+    },
     "error": null,
-    "last_ok_at": 1797995098.2190313,
+    "last_ok_at": 1798000669.411771,
     "loaded": true,
     "loading": false,
     "model": "qwen4",
     "up": true,
     "uptime_s": 18902
   },
-  "now": 1797995098.2700417,
+  "now": 1798000669.4633894,
   "tick": {
     "cache_pct": 87.845,
     "conv_bytes": 899315172.0,
@@ -88,7 +96,7 @@
     "slot_reused": null,
     "slot_tok_s": 0.0,
     "slots": 1.0,
-    "ts": 1797995098.2043245,
+    "ts": 1798000669.3974411,
     "uptime_s": 18902.0,
     "waiting": 0.0
   },
@@ -144,7 +152,7 @@
       "slot_reused": null,
       "slot_tok_s": 0.0,
       "slots": 1.0,
-      "ts": 1797995098.2043245,
+      "ts": 1798000669.3974411,
       "uptime_s": 18902.0,
       "waiting": 0.0
     }

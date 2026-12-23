@@ -52,7 +52,12 @@ in. The stub also runs standalone —
 Run-dependent artifacts are normalized away (two correct runs never agree on them):
 wall-clock timestamps (`ts`, `now`, `last_ok_at`, `age_s`, `oldest_ts`, `newest_ts`,
 history bucket `t`), file sizes, and tick counts that vary with run duration. Tick
-rows are deduped — against static fixtures every tick shares one value row.
+rows are deduped — against static fixtures every tick shares one value row. The
+history `events` payload's counter _values_ are normalized to null too: the static
+stub's constant counters make every post-first delta 0, but whether the window's
+first tick shares a bucket with the rest is wall-clock phase — so the `events`
+_shape_ (every bucket carries every counter key) is the parity contract, and the
+sums are unit-tested in `store.rs`.
 
 The reserved seams are whitelisted: ADR-0002 — `node` columns (rows and schema),
 composite PKs, the additive `node_name` API field, and the `meta` table; ADR-0005 /

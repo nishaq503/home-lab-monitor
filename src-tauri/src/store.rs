@@ -15,6 +15,7 @@
 //! Engine; Node name stamped exactly once — caller-supplied name seeds only
 //! DBs lacking one, identity thereafter read from DB.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -304,6 +305,87 @@ pub struct Tick {
     pub in_flight: Option<f64>,
 }
 
+/// Cumulative event-counter columns: their per-Tick deltas sum into
+/// `/api/history`'s per-bucket `events` payload (spec #57 Family 2 —
+/// #47 reset safety, #35 event feed). Gauges and ratios average
+/// ([`HISTORY_COLUMNS`]); these count.
+const EVENT_COUNTERS: [&str; 15] = [
+    "preemptions_total",
+    "kv_refused_admit",
+    "kv_refused_grow",
+    "queue_refused_full",
+    "queue_refused_timeout",
+    "look_vram",
+    "look_ram",
+    "look_ssd",
+    "look_peer",
+    "conv_parked",
+    "conv_restores",
+    "conv_evictions",
+    "requests_total",
+    "draft_total",
+    "draft_accepted",
+];
+
+/// One counter's value on a Tick, by [`EVENT_COUNTERS`] name.
+fn counter_value(tick: &Tick, name: &str) -> Option<f64> {
+    match name {
+        "preemptions_total" => tick.preemptions_total,
+        "kv_refused_admit" => tick.kv_refused_admit,
+        "kv_refused_grow" => tick.kv_refused_grow,
+        "queue_refused_full" => tick.queue_refused_full,
+        "queue_refused_timeout" => tick.queue_refused_timeout,
+        "look_vram" => tick.look_vram,
+        "look_ram" => tick.look_ram,
+        "look_ssd" => tick.look_ssd,
+        "look_peer" => tick.look_peer,
+        "conv_parked" => tick.conv_parked,
+        "conv_restores" => tick.conv_restores,
+        "conv_evictions" => tick.conv_evictions,
+        "requests_total" => tick.requests_total,
+        "draft_total" => tick.draft_total,
+        "draft_accepted" => tick.draft_accepted,
+        // Names come from EVENT_COUNTERS; the guard test
+        // every_event_counter_maps_to_a_tick_field keeps the table total.
+        _ => None,
+    }
+}
+
+/// Reset-safe per-counter deltas between two consecutive Engine samples —
+/// the one mechanism every monitor-computed delta path shares (spec #57
+/// Family 2, #47): raw counters are kept, deltas are computed at
+/// evaluation time, and a window straddling a detected reset yields
+/// `None` — never a count from zero.
+///
+/// Detection: an `uptime_s` drop in `cur` is an Engine restart — every
+/// counter re-baselines, so every delta is `None`. A counter below its
+/// previous value re-baselines that counter alone — its delta is `None`,
+/// the rest still delta. `prev: None` (first sample) deltas everything
+/// `None`; a counter NULL on either side deltas `None`.
+pub fn counter_deltas(prev: Option<&Tick>, cur: &Tick) -> BTreeMap<&'static str, Option<f64>> {
+    let restarted = match (prev.and_then(|p| p.uptime_s), cur.uptime_s) {
+        (Some(before), Some(after)) => after < before,
+        _ => false,
+    };
+    EVENT_COUNTERS
+        .iter()
+        .map(|&name| {
+            let delta = match (prev, restarted) {
+                (None, _) | (_, true) => None,
+                (_, false) => match (
+                    prev.map(|p| counter_value(p, name)),
+                    counter_value(cur, name),
+                ) {
+                    (Some(Some(before)), Some(after)) if after < before => None,
+                    (Some(Some(before)), Some(after)) => Some(after - before),
+                    _ => None,
+                },
+            };
+            (name, delta)
+        })
+        .collect()
+}
+
 /// One persisted Basalt request record: `turns` row minus `node` (store
 /// stamps that). Mirrors `/api/monitor` turn fields; `None` is SQL NULL.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -427,6 +509,11 @@ pub struct HistoryPoint {
     pub waiting: Option<f64>,
     /// AVG of `draft_acc_pct` in the bucket.
     pub draft_acc_pct: Option<f64>,
+    /// Per-bucket event counters: SUM of the reset-safe per-Tick deltas
+    /// ([`counter_deltas`]) over the bucket's ticks (spec #57 Family 2
+    /// event feed). `None` per counter when the bucket has no computable
+    /// delta for it — never sampled, or every delta straddling a reset.
+    pub events: BTreeMap<&'static str, Option<f64>>,
 }
 
 /// `/api/db` payload: database size on disk and row counts/spans.
@@ -642,12 +729,19 @@ impl Store {
         let since = now - span;
         let bucket = (span / f64::from(max_points.max(1))).max(1.0);
         let mut stmt = conn.prepare(&history_sql())?;
-        let points = stmt
+        let mut points = stmt
             .query_map(
                 rusqlite::params![bucket, bucket, self.node.as_str(), engine, since],
                 row_to_point,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Event feed (spec #57 Family 2): per-bucket SUM of reset-safe
+        // counter deltas over the same window's raw ticks — the same
+        // bucket sequence the AVG query grouped, oldest first.
+        let events = event_counts(&conn, self.node.as_str(), engine, since, bucket)?;
+        for (point, (_, counts)) in points.iter_mut().zip(events) {
+            point.events = counts;
+        }
         Ok(History {
             window_s: Some(span),
             bucket_s: bucket,
@@ -1058,7 +1152,81 @@ fn row_to_point(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryPoint> {
         running: avg3(row, 24)?,
         waiting: avg3(row, 25)?,
         draft_acc_pct: avg3(row, 26)?,
+        events: BTreeMap::new(),
     })
+}
+
+/// Per-bucket event counters for one Engine's window (spec #57 Family 2):
+/// walks the window's raw ticks oldest-first, deltas each through
+/// [`counter_deltas`], and sums the deltas landing in each bucket — SQL
+/// SUM semantics over the mechanism's nulls: nulls are skipped, and a
+/// counter with no computable delta in a bucket (never sampled, or every
+/// delta straddling a reset) reports `None`. Returns one `(t, counts)`
+/// per bucket, oldest first — the same bucket sequence and order as the
+/// AVG query's points, so callers align the two by position.
+fn event_counts(
+    conn: &Connection,
+    node: &str,
+    engine: &str,
+    since: f64,
+    bucket: f64,
+) -> Result<Vec<(f64, BTreeMap<&'static str, Option<f64>>)>, StoreError> {
+    #[derive(Clone, Copy, Default)]
+    struct Acc {
+        sum: f64,
+        seen: bool,
+    }
+    let cols = TICK_COLUMNS
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? AND ts >= ? ORDER BY ts"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params![node, engine, since], row_to_tick)?;
+    let finish = |acc: &[Acc; EVENT_COUNTERS.len()]| {
+        EVENT_COUNTERS
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| {
+                (
+                    name,
+                    if acc[i].seen {
+                        Some(round3(acc[i].sum))
+                    } else {
+                        None
+                    },
+                )
+            })
+            .collect()
+    };
+    let mut out: Vec<(f64, BTreeMap<&'static str, Option<f64>>)> = Vec::new();
+    let mut prev: Option<Tick> = None;
+    let mut key: Option<i64> = None;
+    let mut acc = [Acc::default(); EVENT_COUNTERS.len()];
+    for tick in rows {
+        let tick = tick?;
+        let k = (tick.ts / bucket).trunc() as i64;
+        if key != Some(k) {
+            if let Some(pk) = key.replace(k) {
+                out.push((pk as f64 * bucket, finish(&acc)));
+            }
+            acc = [Acc::default(); EVENT_COUNTERS.len()];
+        }
+        let deltas = counter_deltas(prev.as_ref(), &tick);
+        prev = Some(tick);
+        for (i, &name) in EVENT_COUNTERS.iter().enumerate() {
+            if let Some(delta) = deltas[name] {
+                acc[i].sum += delta;
+                acc[i].seen = true;
+            }
+        }
+    }
+    if let Some(pk) = key {
+        out.push((pk as f64 * bucket, finish(&acc)));
+    }
+    Ok(out)
 }
 
 /// Unix seconds from system clock.
@@ -1505,6 +1673,155 @@ mod tests {
         assert_eq!(hist.points[1].prefill_tok_s, Some(30.0));
         // Columns without samples in bucket stay None.
         assert_eq!(hist.points[0].decode_tok_s, None);
+    }
+
+    #[test]
+    fn counter_deltas_null_across_restart_then_no_false_spike() {
+        // First sample: no baseline — never count from zero.
+        let first = Tick {
+            ts: 100.0,
+            uptime_s: Some(1000.0),
+            preemptions_total: Some(5.0),
+            ..Tick::default()
+        };
+        assert_eq!(counter_deltas(None, &first)["preemptions_total"], None);
+
+        // Steady growth deltas plainly.
+        let second = Tick {
+            ts: 101.0,
+            uptime_s: Some(1001.0),
+            preemptions_total: Some(8.0),
+            ..Tick::default()
+        };
+        assert_eq!(
+            counter_deltas(Some(&first), &second)["preemptions_total"],
+            Some(3.0)
+        );
+
+        // Engine restart — uptime drops: the straddling window's delta is
+        // null for every counter (re-baseline ALL).
+        let restarted = Tick {
+            ts: 102.0,
+            uptime_s: Some(3.0),
+            preemptions_total: Some(0.0),
+            ..Tick::default()
+        };
+        assert_eq!(
+            counter_deltas(Some(&second), &restarted)["preemptions_total"],
+            None
+        );
+
+        // First post-restart tick: small valid delta — no false spike.
+        let after = Tick {
+            ts: 103.0,
+            uptime_s: Some(4.0),
+            preemptions_total: Some(1.0),
+            ..Tick::default()
+        };
+        assert_eq!(
+            counter_deltas(Some(&restarted), &after)["preemptions_total"],
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn counter_deltas_negative_counter_rebaselines_it_only() {
+        let prev = Tick {
+            ts: 100.0,
+            uptime_s: Some(1000.0),
+            preemptions_total: Some(10.0),
+            kv_refused_admit: Some(4.0),
+            ..Tick::default()
+        };
+        // kv_refused_admit goes backwards without an uptime drop (the
+        // fallback detection): that counter re-baselines, preemptions
+        // keeps counting.
+        let cur = Tick {
+            ts: 101.0,
+            uptime_s: Some(1001.0),
+            preemptions_total: Some(12.0),
+            kv_refused_admit: Some(1.0),
+            ..Tick::default()
+        };
+        let deltas = counter_deltas(Some(&prev), &cur);
+        assert_eq!(deltas["kv_refused_admit"], None);
+        assert_eq!(deltas["preemptions_total"], Some(2.0));
+    }
+
+    #[test]
+    fn every_event_counter_maps_to_a_tick_field() {
+        // Guard against a stringly-typed seam: every name in
+        // EVENT_COUNTERS must read a real counter field, never the
+        // unmapped fallback.
+        let full = Tick {
+            preemptions_total: Some(1.0),
+            kv_refused_admit: Some(1.0),
+            kv_refused_grow: Some(1.0),
+            queue_refused_full: Some(1.0),
+            queue_refused_timeout: Some(1.0),
+            look_vram: Some(1.0),
+            look_ram: Some(1.0),
+            look_ssd: Some(1.0),
+            look_peer: Some(1.0),
+            conv_parked: Some(1.0),
+            conv_restores: Some(1.0),
+            conv_evictions: Some(1.0),
+            requests_total: Some(1.0),
+            draft_total: Some(1.0),
+            draft_accepted: Some(1.0),
+            ..Tick::default()
+        };
+        for name in EVENT_COUNTERS {
+            assert_eq!(counter_value(&full, name), Some(1.0), "{name} is unmapped");
+        }
+    }
+
+    #[test]
+    fn history_events_sum_counter_deltas_per_bucket() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+
+        let base = now_secs().floor();
+        // Buckets floor(base-3) / floor(base-2) / floor(base-1); the deltas
+        // straddle an Engine restart at base-2, and queue_refused_full is
+        // never sampled.
+        for (ts, uptime, pre, kv) in [
+            (base - 3.0, 100.0, 5.0, 1.0), // first sample: deltas null
+            (base - 2.5, 100.5, 7.0, 3.0), // +2 / +2
+            (base - 2.0, 90.0, 0.0, 0.0),  // uptime drop: restart, all null
+            (base - 1.0, 91.0, 1.0, 2.0),  // +1 / +2
+            (base - 0.5, 91.5, 2.0, 2.0),  // +1 / +0
+        ] {
+            store
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts,
+                        uptime_s: Some(uptime),
+                        preemptions_total: Some(pre),
+                        kv_refused_admit: Some(kv),
+                        ..Tick::default()
+                    },
+                )
+                .expect("record tick");
+        }
+
+        let hist = store.history("basalt", Some(10.0), 600).expect("history");
+        assert_eq!(hist.points.len(), 3);
+        // Bucket floor(base-3): the first sample's null delta is skipped,
+        // the second tick's +2 sums — SUM semantics, never from zero.
+        assert_eq!(hist.points[0].events["preemptions_total"], Some(2.0));
+        assert_eq!(hist.points[0].events["kv_refused_admit"], Some(2.0));
+        // Bucket floor(base-2): the restart straddles it — no delta counts.
+        assert_eq!(hist.points[1].events["preemptions_total"], None);
+        // Bucket floor(base-1): post-restart deltas sum; queue_refused_full
+        // was never sampled — NULL, not zero.
+        assert_eq!(hist.points[2].events["preemptions_total"], Some(2.0));
+        assert_eq!(hist.points[2].events["kv_refused_admit"], Some(2.0));
+        assert_eq!(hist.points[2].events["queue_refused_full"], None);
+        // A counter with no data anywhere stays NULL in every bucket.
+        assert!(hist.points.iter().all(|p| p.events["look_vram"].is_none()));
     }
 
     #[test]

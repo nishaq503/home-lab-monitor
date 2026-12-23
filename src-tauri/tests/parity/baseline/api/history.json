@@ -6,6 +6,23 @@
       "conv_bytes": 899315172.0,
       "decode_tok_s": 0.0,
       "draft_acc_pct": 58.343,
+      "events": {
+        "conv_evictions": 0.0,
+        "conv_parked": 0.0,
+        "conv_restores": 0.0,
+        "draft_accepted": 0.0,
+        "draft_total": 0.0,
+        "kv_refused_admit": 0.0,
+        "kv_refused_grow": 0.0,
+        "look_peer": 0.0,
+        "look_ram": 0.0,
+        "look_ssd": 0.0,
+        "look_vram": 0.0,
+        "preemptions_total": 0.0,
+        "queue_refused_full": 0.0,
+        "queue_refused_timeout": 0.0,
+        "requests_total": 0.0
+      },
       "expert_hit_pct": 97.372,
       "expert_slots": 6164.0,
       "gpu_experts": 10909384704.0,
@@ -27,7 +44,7 @@
       "running": 0.0,
       "slot_ctx": 86328.0,
       "slot_tok_s": 0.0,
-      "t": 1797995094.0,
+      "t": 1798000668.0,
       "waiting": 0.0
     }
   ],
