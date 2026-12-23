@@ -395,3 +395,10 @@
   a form's HTML through as-is and #73 posts it verbatim; Slack mrkdwn
   does not render HTML. Trigger: #104's interaction UX lands → render
   frames to mrkdwn at the transport seam.
+- **Phase-mean queue segment is derived, not verified** — #76 computes
+  queue = ttft − prefill from stored turn fields; the means can go
+  negative on inconsistent records and are unverified against the
+  engine's real queue wait (Engine ask A1 never landed this wave). The
+  band stays hatched and labelled derived until then. Trigger: A1 lands
+  (per-turn queue wait in the ring records) → swap the derived means for
+  the stored field and drop the hatch flag.

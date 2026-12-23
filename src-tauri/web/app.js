@@ -40,6 +40,7 @@ const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digi
 // ------------------------------------------------------------ SVG charts
 
 const NS = "http://www.w3.org/2000/svg";
+let hatchSeq = 0; // hatched (derived) band pattern ids stay document-unique
 const PAL = {
 	c1: "#5cc8ff",
 	c2: "#ffc861",
@@ -71,7 +72,7 @@ function renderChart(container, spec) {
 	container.innerHTML = "";
 	const series = (spec.series || []).filter((s) => s.points && s.points.length);
 	if (!series.length) {
-		container.innerHTML = '<div class="empty">no data yet</div>';
+		container.innerHTML = `<div class="empty">${spec.empty || "no data yet"}</div>`;
 		return;
 	}
 	const W = Math.max(320, Math.round(container.clientWidth) || 600),
@@ -154,6 +155,27 @@ function renderChart(container, spec) {
 				}),
 			);
 		}
+		// Hatch fill flags a derived/unverified band (spec #57 #76: the queue
+		// means stay flagged until Engine ask A1 lands).
+		let defs = null;
+		const hatchIds = new Map();
+		const fillOf = (s) => {
+			if (!s.hatch) return s.color;
+			let id = hatchIds.get(s);
+			if (!id) {
+				id = `hatch-${++hatchSeq}`;
+				hatchIds.set(s, id);
+				if (!defs) {
+					defs = svgEl("defs", {});
+					svg.appendChild(defs);
+				}
+				const pat = svgEl("pattern", { id, width: 5, height: 5, patternUnits: "userSpaceOnUse", patternTransform: "rotate(-45)" });
+				pat.appendChild(svgEl("rect", { width: 5, height: 5, fill: s.color, "fill-opacity": 0.12 }));
+				pat.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 5, stroke: s.color, "stroke-width": 2.2, "stroke-opacity": 0.55 }));
+				defs.appendChild(pat);
+			}
+			return `url(#${id})`;
+		};
 		for (let j = 0; j < series.length; j++) {
 			const top = levels[j];
 			const bot = j > 0 ? levels[j - 1] : null;
@@ -171,8 +193,8 @@ function renderChart(container, spec) {
 			svg.appendChild(
 				svgEl("path", {
 					d,
-					fill: series[j].color,
-					"fill-opacity": 0.5,
+					fill: fillOf(series[j]),
+					"fill-opacity": series[j].hatch ? 1 : 0.5,
 					stroke: series[j].color,
 					"stroke-width": 0.8,
 					"stroke-opacity": 0.9,
@@ -242,7 +264,7 @@ function renderChart(container, spec) {
 		const item = document.createElement("span");
 		const chip = document.createElement("span");
 		chip.className = "chip";
-		chip.style.background = s.color;
+		chip.style.background = s.hatch ? `repeating-linear-gradient(-45deg, ${s.color} 0 1.5px, ${s.color}33 1.5px 4px)` : s.color;
 		item.appendChild(chip);
 		item.appendChild(document.createTextNode(s.name + " "));
 		const b = document.createElement("b");
@@ -515,18 +537,65 @@ function wireSparksFrom(list, key) {
 const tilesHtml = (c, key) => tilesFrom(tilesFor(key, c), key);
 const wireSparks = (c, key) => wireSparksFrom(tilesFor(key, c), key);
 
+/** Per-bucket means of turn timings in seconds, turn-derived (spec #57
+ * Family 1): prefill = prompt_ms, decode = predicted_ms, queue = ttft −
+ * prefill. Queue is derived and unverified until Engine ask A1 lands —
+ * #76 flags the segment; it does not verify it. Each turn lands in the
+ * history bucket holding its started_at; a bucket with no turns is null. */
+function phaseMeans(c) {
+	const pts = c.points;
+	const acc = pts.map(() => ({ q: [], p: [], d: [] }));
+	for (const t of windowTurns(c.turns)) {
+		const ts = t.started_at || 0;
+		let i = -1;
+		for (let j = pts.length - 1; j >= 0; j--)
+			if (pts[j].t <= ts) {
+				i = j;
+				break;
+			}
+		if (i < 0) continue; // turn predates the first history bucket
+		const pre = t.prompt_ms != null ? t.prompt_ms / 1000 : null;
+		if (pre != null) acc[i].p.push(pre);
+		if (t.predicted_ms != null) acc[i].d.push(t.predicted_ms / 1000);
+		if (pre != null && t.first_token_s != null) acc[i].q.push(t.first_token_s - pre);
+	}
+	const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+	const col = (k) => pts.map((p, i) => [p.t, mean(acc[i][k])]);
+	return { queue: col("q"), prefill: col("p"), decode: col("d") };
+}
+
 /** Chart specs per group: [{title, spec}] fed to renderChart. */
 function chartsFor(key, c) {
 	const G = 2 ** 30;
 	if (key === "serving") {
 		const asc = [...c.turns].sort((a, b) => (a.started_at || 0) - (b.started_at || 0));
 		const pt = (k) => asc.map((x) => [x.started_at, x[k]]);
+		// Turn timings are Basalt-only: with no Basalt Engine in the snapshot
+		// the panel is marked, not filled (#69 marking; full scope is #101).
+		const basaltOnly = !!c.snap?.ticks && !("basalt" in c.snap.ticks);
+		const pm = basaltOnly ? null : phaseMeans(c);
 		return [
 			{
 				title: "Time-to-first-token per turn (s) · red line = 2 s SLO",
 				spec: { unit: " s", height: 210, refs: [{ v: 2, label: "SLO 2 s" }], series: [{ name: "TTFT", color: PAL.c1, points: pt("first_token_s") }] },
 			},
 			{ title: "Wall clock per turn (s)", spec: { unit: " s", height: 210, series: [{ name: "wall clock", color: PAL.c2, points: pt("wallclock_s") }] } },
+			{
+				title: "Phase means per bucket — queue · prefill · decode (s)",
+				spec: {
+					stacked: true,
+					unit: " s",
+					height: 200,
+					empty: basaltOnly ? "Basalt-only — no Basalt Engine configured; turn timings are not recorded" : undefined,
+					series: pm
+						? [
+								{ name: "queue (derived — unverified until A1)", color: PAL.c4, hatch: true, points: pm.queue },
+								{ name: "prefill", color: PAL.c1, points: pm.prefill },
+								{ name: "decode", color: PAL.c2, points: pm.decode },
+							]
+						: [],
+				},
+			},
 		];
 	}
 	if (key === "throughput")
