@@ -33,6 +33,12 @@ use crate::store::{Store, now_secs};
 /// Python era's `server_version`: every response identifies the monitor.
 const SERVER: &str = "home-lab-monitor/0.1";
 
+/// Recent management events the `/api/snapshot` audit feed carries
+/// (#82, spec #57 Family 6): newest first, capped — the drill-down's
+/// recent-management-events source; the filterable events view
+/// (#96/#106) reads this feed, deeper history stays in the table.
+const AUDIT_FEED_LIMIT: i64 = 50;
+
 /// Frozen dashboard, embedded at compile time: headless and desktop
 /// serve the same bytes. Assets live under `src-tauri/web/` (moved
 /// from the retired Python package's tree, #24).
@@ -271,12 +277,16 @@ fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
         ticks.insert(engine.clone(), to_value(latest)?);
     }
     let db = to_value(store.db_info().map_err(|e| e.to_string())?)?;
+    let audit = store
+        .audit_events(AUDIT_FEED_LIMIT)
+        .map_err(|e| e.to_string())?;
     Ok(json!({
         "now": now_secs(),
         "monitor": poller.snapshot(),
         "tick": to_value(tick)?,
         "ticks": ticks,
         "db": db,
+        "audit": to_value(audit)?,
     }))
 }
 
@@ -434,7 +444,7 @@ fn header(resp: ResponseBox, name: &'static str, value: &'static str) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Tick, Turn};
+    use crate::store::{AuditRow, Tick, Turn};
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -945,5 +955,68 @@ mod tests {
         assert!(origin_allowed("http://127.0.0.1:8090", "127.0.0.1:8090"));
         assert!(!origin_allowed("http://127.0.0.1:8091", "127.0.0.1:8090"));
         assert!(!origin_allowed("null", "127.0.0.1:8090"));
+    }
+
+    #[test]
+    fn snapshot_carries_recent_management_events() {
+        let f = fixture();
+        // Empty store: the additive audit feed (#82) is an empty array.
+        let (status, _, body) = get(f.port, "/api/snapshot");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["audit"], json!([]));
+
+        f.store
+            .record_audit(&AuditRow {
+                ts: 10.0,
+                surface: "hub-ui".to_owned(),
+                verb: Some("kill".to_owned()),
+                node: "gpu-box".to_owned(),
+                target: Some("llama.cpp".to_owned()),
+                result: "ok".to_owned(),
+            })
+            .expect("audit");
+        f.store
+            .record_audit(&AuditRow {
+                ts: 20.0,
+                surface: "chat".to_owned(),
+                verb: Some("load".to_owned()),
+                node: "gpu-box".to_owned(),
+                target: None,
+                result: "refused".to_owned(),
+            })
+            .expect("audit");
+        let (_, _, body) = get(f.port, "/api/snapshot");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        // Newest first, full row shape.
+        assert_eq!(
+            v["audit"],
+            json!([
+                { "ts": 20.0, "surface": "chat", "verb": "load", "node": "gpu-box", "target": null, "result": "refused" },
+                { "ts": 10.0, "surface": "hub-ui", "verb": "kill", "node": "gpu-box", "target": "llama.cpp", "result": "ok" }
+            ])
+        );
+    }
+
+    #[test]
+    fn snapshot_audit_feed_is_capped_newest_first() {
+        let f = fixture();
+        for i in 0..55 {
+            f.store
+                .record_audit(&AuditRow {
+                    ts: f64::from(i),
+                    surface: "auto".to_owned(),
+                    verb: Some("state".to_owned()),
+                    node: "test-node".to_owned(),
+                    target: None,
+                    result: "ok".to_owned(),
+                })
+                .expect("audit");
+        }
+        let (_, _, body) = get(f.port, "/api/snapshot");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        let audit = v["audit"].as_array().expect("audit array");
+        assert_eq!(audit.len(), 50);
+        assert_eq!(audit[0]["ts"], json!(54.0));
     }
 }

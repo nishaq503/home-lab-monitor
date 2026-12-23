@@ -62,6 +62,10 @@ const API_FILES: &[&str] = &[
 ];
 const ROW_FILES: &[&str] = &["db/ticks.json", "db/turns.json"];
 
+/// Tables whitelisted as additive schema divergences: ADR-0002 `meta`,
+/// #82 `audit` (the committed baseline predates both).
+const RESERVED_TABLES: [&str; 2] = ["meta", "audit"];
+
 fn load(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     serde_json::from_str(&text).map_err(|e| e.to_string())
@@ -197,6 +201,10 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
         // `ticks` map — its values' wall-clock `ts` is volatile like `tick`'s.
         extra.insert("node_name");
         extra.insert("ticks");
+        // #82: the additive audit feed (recent management events) —
+        // run-dependent like the liveness map; no verbs execute during
+        // capture, and the feed's contract is unit-tested in server.rs.
+        extra.insert("audit");
         for doc in [&mut *a, &mut *b] {
             if let Some(tick) = doc.get_mut("tick") {
                 strip_obj_key(tick, "node");
@@ -374,8 +382,8 @@ fn diff_schema(a: &Value, b: &Value, out: &mut Vec<String>) {
         }
     }
     for name in tb.keys() {
-        if !ta.contains_key(name) && name != "meta" {
-            // ADR-0002: meta table reserved
+        if !ta.contains_key(name) && !RESERVED_TABLES.contains(&name.as_str()) {
+            // ADR-0002: meta table; #82: the additive audit table.
             out.push(format!(
                 "db/schema.json tables.{name}: undeclared new table"
             ));

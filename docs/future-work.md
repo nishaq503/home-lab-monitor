@@ -510,3 +510,30 @@
   `download::sse_verdict` matches the event name loosely per line.
   Trigger: the first live router download shows framing drift → pin the
   framing from a recorded stream.
+- **Audit feed is capped at 50 rows on `/api/snapshot`** — #82 ships the
+  data path: the additive `audit` feed carries the newest management
+  events, newest first. The filterable events view (#96/#106) may want
+  server-side filtering or deeper history than the feed holds. Trigger:
+  the events view needs rows beyond the cap or filters the feed can't
+  serve → add a dedicated additive route (query params included); the
+  table already holds everything.
+- **Audit writes are best-effort** — `audit::AuditedVerbs` logs and
+  continues when the store write fails, so an audit gap never takes
+  management down (the verb result still flows; ADR-0004 log carries the
+  gap). Trigger: an audit gap becomes unacceptable (security/compliance
+  review) → spool rows while the store is down or fail the invocation.
+- **Provisioning version pin rides above the audited seam** —
+  `HubDispatcher::pin_version` uses the raw session (a provisioning
+  handshake, not a management verb), so pins write no audit row. Trigger:
+  provisioning (#31) lands and needs a pin trail → route it through the
+  audited seam or write explicit rows.
+- **Timing-dependent tests flake under parallel load** —
+  `shell::tests::probe_reports_owner_when_port_is_free` (ephemeral-port
+  race; noted in the #57 contract) and the verb_adapters process-timing
+  tests (`vllm_swap_restarts_visibly_and_wake_retries`,
+  `llama_router_mode_is_required_and_dynamic` — wake-retry counts and
+  fake-engine process timing drift when the machine is loaded). All
+  pass in isolation; the verb_adapters pair surfaced during #82's gate
+  runs and is untouched by #82. Trigger: any of them flakes in CI →
+  serialize them or derive the verdicts from recorded call sequences
+  instead of wall-clock timing.

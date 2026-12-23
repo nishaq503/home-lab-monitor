@@ -40,13 +40,16 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::audit::{AuditedVerbs, Surface};
 use crate::dispatcher::{Args, DispError, HubDispatcher, Verb, sha256_hex};
 use crate::secrets::{HubSecrets, Secret, SecretError};
 use crate::ssh::SshTarget;
+use crate::store::Store;
 
 /// The GitHub Contents API root.
 const DEFAULT_API_BASE: &str = "https://api.github.com";
@@ -215,14 +218,16 @@ pub struct ConfigHistory<D: NodeVerbs = HubDispatcher> {
     agent: ureq::Agent,
 }
 
-impl ConfigHistory<HubDispatcher> {
+impl ConfigHistory<AuditedVerbs<HubDispatcher>> {
     /// Store rooted at `base` (the config-dir-like directory the
     /// Dispatcher and secrets stores share): verbs over the real
-    /// [`HubDispatcher`], the PAT from [`HubSecrets`], the public GitHub
-    /// API.
-    pub fn open(base: &Path, repo: &str) -> Self {
+    /// [`HubDispatcher`] behind the audit seam (#82 — every invocation
+    /// records as [`Surface::HubUi`]), the PAT from [`HubSecrets`], the
+    /// public GitHub API. `audit_store` is the Hub store the audit
+    /// rows ride.
+    pub fn open(base: &Path, repo: &str, audit_store: Arc<Store>) -> Self {
         Self::with_verbs(
-            HubDispatcher::open(base),
+            AuditedVerbs::new(HubDispatcher::open(base), audit_store, Surface::HubUi),
             HubSecrets::open(base),
             repo,
             DEFAULT_API_BASE,

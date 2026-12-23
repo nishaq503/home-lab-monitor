@@ -21,14 +21,17 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::audit::{AuditedVerbs, Surface};
 use crate::config_history::NodeVerbs;
 use crate::dispatcher::{DispError, HubDispatcher, NodeContext, NodeError, Verb};
 use crate::secrets::{NodeSecrets, Secret};
 use crate::ssh::SshTarget;
+use crate::store::Store;
 
 /// Silence budget for the router's SSE stream: a download that emits no
 /// event for this long is dead — abort there. There is no total budget
@@ -290,12 +293,14 @@ pub struct Downloads<D: NodeVerbs = HubDispatcher> {
     verbs: D,
 }
 
-impl Downloads<HubDispatcher> {
+impl Downloads<AuditedVerbs<HubDispatcher>> {
     /// Store rooted at `base` (the platform config dir, like
-    /// [`HubDispatcher`]).
-    pub fn open(base: &Path) -> Self {
+    /// [`HubDispatcher`]); `audit_store` is the Hub store the audit
+    /// rows ride (#82 — every invocation records as
+    /// [`Surface::HubUi`]).
+    pub fn open(base: &Path, audit_store: Arc<Store>) -> Self {
         Self {
-            verbs: HubDispatcher::open(base),
+            verbs: AuditedVerbs::new(HubDispatcher::open(base), audit_store, Surface::HubUi),
         }
     }
 }

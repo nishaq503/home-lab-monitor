@@ -14,6 +14,11 @@
 //! (pre-engine) rebuild the same way, stamped with the first configured
 //! Engine; Node name stamped exactly once — caller-supplied name seeds only
 //! DBs lacking one, identity thereafter read from DB.
+//!
+//! The additive management audit table (#82, spec #57 Family 6) shares
+//! the DB: one row per verb execution, created idempotently on every
+//! open, exempt from Prune (Tick/Turn-only), riding Hub snapshots to
+//! the Storage box.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -167,6 +172,13 @@ const INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_turns_started ON turns (
 /// parity diffs by ADR-0002).
 const META_SQL: &str =
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+/// Management audit table (#82, spec #57 Family 6): additive, created
+/// idempotently on every open — outside the rebuild migrations and
+/// exempt from Prune (Tick/Turn-only), so rows persist and ride Hub
+/// snapshots to the Storage box. `verb`/`target` stay nullable for row
+/// kinds beyond verb executions (#103 agent rows).
+const AUDIT_SQL: &str = "CREATE TABLE IF NOT EXISTS audit (\n    ts REAL NOT NULL,\n    surface TEXT NOT NULL,\n    verb TEXT,\n    node TEXT NOT NULL,\n    target TEXT,\n    result TEXT NOT NULL\n);";
 
 /// `node_name` key in meta table.
 const NODE_KEY: &str = "node_name";
@@ -438,6 +450,29 @@ pub struct Turn {
     pub draft_n_accepted: Option<i64>,
 }
 
+/// One management audit row (#82, spec #57 Family 6): the GLOSSARY's
+/// **Management event** — one recorded verb execution. Metadata only
+/// (spec #57): `target` is the verb's most specific argument, never
+/// token material; `surface` distinguishes the invocation path
+/// (`hub-ui` / `chat` / `auto`; #103 adds `agent`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuditRow {
+    /// Unix seconds the row was recorded.
+    pub ts: f64,
+    /// Invocation surface wire name.
+    pub surface: String,
+    /// Verb wire name; `None` for row kinds that are not verb
+    /// executions (#103 lifecycle rows).
+    pub verb: Option<String>,
+    /// The Node the verb targeted.
+    pub node: String,
+    /// Most specific verb argument (model, else engine); `None` when
+    /// the verb targets the Node as a whole.
+    pub target: Option<String>,
+    /// Outcome: `ok`, `refused`, or `error`.
+    pub result: String,
+}
+
 /// `/api/history` payload: window points span (`window_s` parameter echoed
 /// for empty stores), bucket width in seconds, bucketed points, oldest
 /// first.
@@ -603,6 +638,9 @@ impl Store {
             stamp_node_name(&conn, node_name)?;
             conn.execute_batch(&format!("PRAGMA user_version = {MIGRATION_VERSION}"))?;
         }
+        // Additive audit table (#82): idempotent on every open, so
+        // every migration path above lands it without a version bump.
+        conn.execute_batch(AUDIT_SQL)?;
         let node = if let Some(name) = stored_node_name(&conn)? {
             name
         } else {
@@ -694,6 +732,54 @@ impl Store {
         ))?;
         let rows = stmt
             .query_map(rusqlite::params![self.node.as_str(), limit], row_to_turn)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Record one management audit row (#82). Append-only: the store
+    /// API never updates or deletes audit rows.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn record_audit(&self, row: &AuditRow) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO audit (ts, surface, verb, node, target, result) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                row.ts,
+                row.surface,
+                row.verb,
+                row.node,
+                row.target,
+                row.result
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The newest management audit rows, newest `ts` first, capped at
+    /// `limit` (#82 audit feed).
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn audit_events(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT ts, surface, verb, node, target, result FROM audit \
+             ORDER BY ts DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![limit], |row| {
+                Ok(AuditRow {
+                    ts: row.get(0)?,
+                    surface: row.get(1)?,
+                    verb: row.get(2)?,
+                    node: row.get(3)?,
+                    target: row.get(4)?,
+                    result: row.get(5)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -2232,5 +2318,124 @@ mod tests {
                 .points
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn audit_rows_roundtrip_newest_first_with_cap() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        assert!(store.audit_events(10).expect("empty").is_empty());
+        for i in 0..3 {
+            store
+                .record_audit(&AuditRow {
+                    ts: 100.0 + f64::from(i),
+                    surface: "hub-ui".to_owned(),
+                    verb: Some("kill".to_owned()),
+                    node: "gpu-box".to_owned(),
+                    target: Some("llama.cpp".to_owned()),
+                    result: "ok".to_owned(),
+                })
+                .expect("record audit");
+        }
+        // A verb that targets the Node as a whole carries no target.
+        store
+            .record_audit(&AuditRow {
+                ts: 50.0,
+                surface: "auto".to_owned(),
+                verb: Some("df".to_owned()),
+                node: "gpu-box".to_owned(),
+                target: None,
+                result: "refused".to_owned(),
+            })
+            .expect("record audit");
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0],
+            AuditRow {
+                ts: 102.0,
+                surface: "hub-ui".to_owned(),
+                verb: Some("kill".to_owned()),
+                node: "gpu-box".to_owned(),
+                target: Some("llama.cpp".to_owned()),
+                result: "ok".to_owned(),
+            }
+        );
+        assert_eq!(rows[3].ts, 50.0);
+        assert_eq!(rows[3].target, None);
+        // The cap keeps only the newest `limit` rows.
+        assert_eq!(store.audit_events(2).expect("capped").len(), 2);
+    }
+
+    #[test]
+    fn audit_rows_survive_prune() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        store
+            .upsert_turns(&[Turn {
+                id: "t1".to_owned(),
+                started_at: Some(100.0),
+                ..Turn::default()
+            }])
+            .expect("turns");
+        store
+            .record_audit(&AuditRow {
+                ts: 100.0,
+                surface: "chat".to_owned(),
+                verb: Some("load".to_owned()),
+                node: "test-node".to_owned(),
+                target: Some("m1".to_owned()),
+                result: "ok".to_owned(),
+            })
+            .expect("audit");
+        let result = store.prune(1_000.0).expect("prune");
+        assert_eq!(result.deleted_ticks, 1);
+        assert_eq!(result.deleted_turns, 1);
+        // Prune stays Tick/Turn-only (#82): audit rows persist.
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].surface, "chat");
+    }
+
+    #[test]
+    fn audit_table_is_added_to_existing_dbs_on_open() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+        {
+            // A v2-era DB: engine-dimension schema, no audit table.
+            let conn = rusqlite::Connection::open(&path).expect("create");
+            conn.execute_batch(&format!(
+                "{}{}{}PRAGMA user_version = 2;",
+                ticks_ddl("ticks"),
+                turns_ddl("turns"),
+                META_SQL
+            ))
+            .expect("v2 schema");
+        }
+        let store = Store::open(&path, "test-node", &["basalt"]).expect("open");
+        // The additive table lands on open without a rebuild, and rows
+        // read back through it.
+        store
+            .record_audit(&AuditRow {
+                ts: 1.0,
+                surface: "hub-ui".to_owned(),
+                verb: Some("state".to_owned()),
+                node: "test-node".to_owned(),
+                target: None,
+                result: "ok".to_owned(),
+            })
+            .expect("audit");
+        assert_eq!(store.audit_events(1).expect("events").len(), 1);
     }
 }
