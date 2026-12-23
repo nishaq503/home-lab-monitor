@@ -97,7 +97,7 @@ pub enum BridgeError {
 
 /// Lock a mutex, recovering from poison — a crashed supervisor must
 /// not brick the registry.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -788,7 +788,7 @@ fn respawn_delay(attempt: u32, base: Duration, cap: Duration) -> Duration {
 
 /// Sleep `delay` in ≤50 ms chunks, bailing out early when the Bridge
 /// stops; `false` means the stop interrupted.
-fn sleep_chunked(delay: Duration, stopping: &AtomicBool) -> bool {
+pub(crate) fn sleep_chunked(delay: Duration, stopping: &AtomicBool) -> bool {
     let mut left = delay;
     while !left.is_zero() {
         if stopping.load(Ordering::SeqCst) {

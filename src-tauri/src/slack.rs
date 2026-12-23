@@ -1,0 +1,960 @@
+//! Slack transport: HTTPS polling inbound + `chat.postMessage` outbound
+//! (ticket #73, umbrella #57 Family 7; ADR-0009).
+//!
+//! One Slack app, one shared bot token provisioned into each Node's 0600
+//! store ([`crate::secrets::NodeSecrets`], ADR-0007 pattern — never argv,
+//! logs, or config.toml). Inbound polls `conversations.history` per
+//! managed channel and `conversations.replies` per recorded question
+//! thread on an adaptive ~2–3 s cadence, honoring `Retry-After` on 429.
+//! Outbound is plain `chat.postMessage` — no Block Kit buttons (dead
+//! under polling, #53) and no WebSocket (Socket Mode rejected, #53 /
+//! ADR-0009): ureq only.
+//!
+//! Channels: every declared repo gets `#repo-<name>`; `#alerts`, `#logs`,
+//! and `#fleet` are provisioned alongside. [`SlackTransport`] implements
+//! [`RecoverySink`]: crash-recovery question re-posts land in their repo
+//! thread and the re-covered note in `#alerts` (#65's criterion-4 seam).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::bridge::{RecoverySink, RepostedQuestion, lock, sleep_chunked};
+use crate::secrets::Secret;
+
+/// The `#alerts` sink channel (push — user-side channel setting).
+pub const CHANNEL_ALERTS: &str = "alerts";
+/// The `#logs` sink channel (muted; raw tool_call/token/subagent dumps).
+pub const CHANNEL_LOGS: &str = "logs";
+/// The `#fleet` control bus.
+pub const CHANNEL_FLEET: &str = "fleet";
+
+/// The Slack channel a repo's chat lives in: `#repo-<name>`, sanitized to
+/// Slack's channel-name alphabet (lowercase; anything outside
+/// `[a-z0-9-_]` becomes `-`).
+pub fn repo_channel(repo: &str) -> String {
+    let mut out = String::with_capacity(repo.len() + "repo-".len());
+    out.push_str("repo-");
+    for c in repo.chars().flat_map(char::to_lowercase) {
+        out.push(if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else {
+            '-'
+        });
+    }
+    out
+}
+
+/// Transport failure: HTTP, Web API refusal, rate limit, or an
+/// unprovisioned channel.
+#[derive(Debug, thiserror::Error)]
+pub enum SlackError {
+    /// Transport-level failure (connection, timeout, protocol).
+    #[error("slack transport: {0}")]
+    Http(#[from] ureq::Error),
+    /// A non-200, non-429 status the Web API refused with.
+    #[error("slack {method}: http {status}")]
+    Status {
+        /// Web API method that failed.
+        method: String,
+        /// HTTP status code.
+        status: u16,
+    },
+    /// `ok: false` from the Web API.
+    #[error("slack {method} refused: {error}")]
+    Api {
+        /// Web API method that refused.
+        method: String,
+        /// The API's `error` string.
+        error: String,
+    },
+    /// 429 rate limit; [`SlackError::Throttled::retry_after`] is the
+    /// `Retry-After` header when present.
+    #[error("slack {method} throttled (retry after {retry_after:?})")]
+    Throttled {
+        /// Web API method that was throttled.
+        method: String,
+        /// `Retry-After` seconds, when the header said so.
+        retry_after: Option<Duration>,
+    },
+    /// The channel was never provisioned or listed.
+    #[error("unknown slack channel {0:?}")]
+    UnknownChannel(String),
+    /// A response that was not JSON.
+    #[error("slack response not JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The poll thread could not spawn.
+    #[error("slack poll thread: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// What the transport needs: the declared repo names (each gets a
+/// `#repo-<name>` channel), the Web API base URL (tests point it at a
+/// loopback fake), and the polling/throttle timings.
+#[derive(Debug, Clone)]
+pub struct SlackConfig {
+    /// Web API base URL, no trailing slash.
+    pub base_url: String,
+    /// Declared repo names; each is provisioned as `#repo-<name>`.
+    pub repos: Vec<String>,
+    /// Cadence after a round that saw new messages (the ~2 s end).
+    pub poll_min: Duration,
+    /// Cadence after a quiet round (the ~3 s end).
+    pub poll_max: Duration,
+    /// Wait when a 429 carries no `Retry-After`.
+    pub throttle_default: Duration,
+    /// Ceiling on any throttle wait.
+    pub throttle_cap: Duration,
+}
+
+impl SlackConfig {
+    /// Production Slack Web API base.
+    pub const DEFAULT_BASE_URL: &'static str = "https://slack.com/api";
+    /// Production inbound cadence floor: ~2 s adaptive (spec #57).
+    pub const DEFAULT_POLL_MIN: Duration = Duration::from_secs(2);
+    /// Production inbound cadence ceiling: ~3 s adaptive (spec #57).
+    pub const DEFAULT_POLL_MAX: Duration = Duration::from_secs(3);
+    /// Production throttle wait when `Retry-After` is absent.
+    pub const DEFAULT_THROTTLE_DEFAULT: Duration = Duration::from_secs(5);
+    /// Production throttle-wait ceiling.
+    pub const DEFAULT_THROTTLE_CAP: Duration = Duration::from_secs(60);
+
+    /// Production config for the declared repos: the real API base, the
+    /// ~2–3 s adaptive band, 5 s/60 s throttle bounds.
+    pub fn production(repos: Vec<String>) -> Self {
+        Self {
+            base_url: Self::DEFAULT_BASE_URL.to_owned(),
+            repos,
+            poll_min: Self::DEFAULT_POLL_MIN,
+            poll_max: Self::DEFAULT_POLL_MAX,
+            throttle_default: Self::DEFAULT_THROTTLE_DEFAULT,
+            throttle_cap: Self::DEFAULT_THROTTLE_CAP,
+        }
+    }
+}
+
+/// Adaptive cadence: fast while messages keep arriving, slow when quiet —
+/// both ends of the ~2–3 s band.
+pub fn poll_interval(active: bool, cfg: &SlackConfig) -> Duration {
+    if active { cfg.poll_min } else { cfg.poll_max }
+}
+
+/// 429 backoff: honor `Retry-After`, else [`SlackConfig::throttle_default`],
+/// never past [`SlackConfig::throttle_cap`].
+pub fn throttle_wait(retry_after: Option<Duration>, cfg: &SlackConfig) -> Duration {
+    retry_after
+        .unwrap_or(cfg.throttle_default)
+        .min(cfg.throttle_cap)
+}
+
+/// One Slack Web API caller: ureq POST JSON with the bot token as Bearer.
+/// The token never appears in errors or logs ([`Secret`] is redacted).
+pub struct SlackClient {
+    agent: ureq::Agent,
+    base_url: String,
+    token: Secret,
+}
+
+impl SlackClient {
+    /// Build against `base_url` with the bot token.
+    pub fn new(base_url: &str, token: Secret) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            // 429s must reach the loop as a response, not an error, so the
+            // Retry-After header survives.
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Self {
+            agent,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            token,
+        }
+    }
+
+    /// One Web API call (`method` without the base). `ok: false` bodies
+    /// become [`SlackError::Api`]; 429s become [`SlackError::Throttled`]
+    /// carrying `Retry-After`.
+    pub fn call(&self, method: &str, params: &Value) -> Result<Value, SlackError> {
+        let url = format!("{}/{}", self.base_url, method);
+        let auth = format!("Bearer {}", self.token.expose());
+        let body = serde_json::to_string(params)?;
+        let mut response = self
+            .agent
+            .post(&url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .send(body)?;
+        let status = response.status().as_u16();
+        if status == 429 {
+            let retry_after = response
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            return Err(SlackError::Throttled {
+                method: method.to_owned(),
+                retry_after,
+            });
+        }
+        if status != 200 {
+            return Err(SlackError::Status {
+                method: method.to_owned(),
+                status,
+            });
+        }
+        let text = response.body_mut().read_to_string()?;
+        let body: Value = serde_json::from_str(&text)?;
+        if body.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(SlackError::Api {
+                method: method.to_owned(),
+                error: body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            });
+        }
+        Ok(body)
+    }
+}
+
+/// Provision the managed channels: list what exists, create what's
+/// missing (`#repo-<name>` per declared repo, then the fixed sinks). A
+/// single failed create is logged and skipped — one bad channel must not
+/// take the whole transport down.
+fn provision(
+    client: &SlackClient,
+    repos: &[String],
+) -> Result<BTreeMap<String, String>, SlackError> {
+    let listed = client.call(
+        "conversations.list",
+        &json!({ "types": "public_channel", "limit": 1000 }),
+    )?;
+    let mut map = BTreeMap::new();
+    if let Some(channels) = listed.get("channels").and_then(Value::as_array) {
+        for channel in channels {
+            if let (Some(name), Some(id)) = (
+                channel.get("name").and_then(Value::as_str),
+                channel.get("id").and_then(Value::as_str),
+            ) {
+                map.insert(name.to_owned(), id.to_owned());
+            }
+        }
+    }
+    let mut required: Vec<String> = repos.iter().map(|r| repo_channel(r)).collect();
+    required.extend(
+        [CHANNEL_ALERTS, CHANNEL_LOGS, CHANNEL_FLEET]
+            .iter()
+            .map(|s| (*s).to_owned()),
+    );
+    for name in required {
+        if map.contains_key(&name) {
+            continue;
+        }
+        match client.call("conversations.create", &json!({ "name": name })) {
+            Ok(body) => {
+                if let Some(id) = body.pointer("/channel/id").and_then(Value::as_str) {
+                    map.insert(name, id.to_owned());
+                }
+            }
+            Err(e) => tracing::warn!(
+                channel = %name,
+                error = %e,
+                "slack: channel provisioning failed; skipped"
+            ),
+        }
+    }
+    Ok(map)
+}
+
+/// The greatest `ts` in a response's `messages` array (numeric compare on
+/// the seconds/fraction split — Slack ts strings are not same-width).
+fn newest_ts(body: &Value) -> Option<String> {
+    fn key(ts: &str) -> (u64, u64) {
+        let (secs, frac) = ts.split_once('.').unwrap_or((ts, "0"));
+        (secs.parse().unwrap_or(0), frac.parse().unwrap_or(0))
+    }
+    body.get("messages")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|m| m.get("ts").and_then(Value::as_str))
+        .max_by(|a, b| key(a).cmp(&key(b)))
+        .map(str::to_owned)
+}
+
+/// The live transport: provisioned channel map, per-channel ts cursors,
+/// recorded question threads, and the polling thread. The Bridge rides it
+/// as its [`RecoverySink`]; [`SlackTransport::post`] is the send side for
+/// Bridge-originated posts.
+pub struct SlackTransport {
+    cfg: SlackConfig,
+    client: Arc<SlackClient>,
+    /// Channel name → id (provisioned at start).
+    channels: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Channel name → latest ts seen (poll cursor).
+    cursors: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Repo → the question thread's ts.
+    threads: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Repo → latest ts seen in that thread (poll cursor).
+    thread_cursors: Arc<Mutex<BTreeMap<String, String>>>,
+    stopping: Arc<AtomicBool>,
+    poll_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SlackTransport {
+    /// Build against the live API: provision channels, then spawn the
+    /// polling thread.
+    pub fn start(cfg: SlackConfig, token: Secret) -> Result<Arc<Self>, SlackError> {
+        let client = Arc::new(SlackClient::new(&cfg.base_url, token));
+        let channels = Arc::new(Mutex::new(provision(&client, &cfg.repos)?));
+        let transport = Arc::new(Self {
+            cfg,
+            client,
+            channels,
+            cursors: Arc::new(Mutex::new(BTreeMap::new())),
+            threads: Arc::new(Mutex::new(BTreeMap::new())),
+            thread_cursors: Arc::new(Mutex::new(BTreeMap::new())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            poll_thread: Mutex::new(None),
+        });
+        let this = Arc::clone(&transport);
+        let handle = std::thread::Builder::new()
+            .name("slack-poll".to_owned())
+            .spawn(move || this.poll_loop())?;
+        *lock(&transport.poll_thread) = Some(handle);
+        Ok(transport)
+    }
+
+    /// Stop polling: signal the poll thread, then join it. Idempotent.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(handle) = std::mem::take(&mut *lock(&self.poll_thread)) {
+            if let Err(e) = handle.join() {
+                tracing::error!(error = ?e, "slack: poll thread failed");
+            }
+        }
+    }
+
+    /// The provisioned id of a managed channel.
+    ///
+    /// # Errors
+    /// [`SlackError::UnknownChannel`] when the channel was never
+    /// provisioned or listed.
+    pub fn channel_id(&self, channel_name: &str) -> Result<String, SlackError> {
+        lock(&self.channels)
+            .get(channel_name)
+            .cloned()
+            .ok_or_else(|| SlackError::UnknownChannel(channel_name.to_owned()))
+    }
+
+    /// `chat.postMessage`: a Bridge-originated post to a managed channel,
+    /// optionally threaded — digests, notes, and re-posts all ride it.
+    ///
+    /// # Errors
+    /// [`SlackError::UnknownChannel`] for an unprovisioned channel, or
+    /// whatever the Web API refused with.
+    pub fn post(
+        &self,
+        channel_name: &str,
+        text: &str,
+        thread_ts: Option<&str>,
+    ) -> Result<(), SlackError> {
+        let channel_id = self.channel_id(channel_name)?;
+        let mut params = json!({ "channel": channel_id, "text": text });
+        if let Some(ts) = thread_ts {
+            params["thread_ts"] = json!(ts);
+        }
+        self.client.call("chat.postMessage", &params)?;
+        Ok(())
+    }
+
+    /// Record the Slack thread a repo's questions live in: crash recovery
+    /// re-posts there and reply polling watches it. Nothing records
+    /// threads yet — the interaction (#104) and goal-mapping (#107)
+    /// tickets feed this seam as threads open; until then re-posts land
+    /// top-level in the repo channel.
+    pub fn record_question_thread(&self, repo: &str, thread_ts: &str) {
+        *lock(&self.threads).entry(repo.to_owned()).or_default() = thread_ts.to_owned();
+    }
+
+    /// The poll loop: history per channel, replies per recorded question
+    /// thread, adaptive cadence, `Retry-After` backoff on 429.
+    fn poll_loop(&self) {
+        loop {
+            if self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut active = false;
+            // A throttle or error wait overrides the cadence for this round.
+            let mut wait: Option<Duration> = None;
+            let names: Vec<String> = lock(&self.channels).keys().cloned().collect();
+            for name in &names {
+                if self.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                match self.poll_channel(name) {
+                    Ok(new) => active |= new > 0,
+                    Err(SlackError::Throttled { retry_after, .. }) => {
+                        wait = Some(throttle_wait(retry_after, &self.cfg));
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(channel = %name, error = %e, "slack: channel poll failed");
+                        wait = Some(self.cfg.poll_max);
+                        break;
+                    }
+                }
+            }
+            if wait.is_none() {
+                let repos: Vec<String> = lock(&self.threads).keys().cloned().collect();
+                for repo in repos {
+                    if self.stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match self.poll_thread(&repo) {
+                        Ok(_) => {}
+                        Err(SlackError::Throttled { retry_after, .. }) => {
+                            wait = Some(throttle_wait(retry_after, &self.cfg));
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(repo = %repo, error = %e, "slack: thread poll failed");
+                            wait = Some(self.cfg.poll_max);
+                            break;
+                        }
+                    }
+                }
+            }
+            let delay = wait.unwrap_or_else(|| poll_interval(active, &self.cfg));
+            if !sleep_chunked(delay, &self.stopping) {
+                break;
+            }
+        }
+        tracing::debug!("slack: poll loop stopped");
+    }
+
+    /// One `conversations.history` pass: advance the channel cursor past
+    /// messages newer than it. The first pass seeds the cursor without
+    /// counting backlog as activity.
+    fn poll_channel(&self, name: &str) -> Result<usize, SlackError> {
+        let channel_id = self.channel_id(name)?;
+        let cursor = lock(&self.cursors).get(name).cloned();
+        // shortcut: limit 100 per round; a round with >100 new messages
+        // would skip the middle — raise when a cadence sustaining that
+        // appears.
+        let mut params = json!({ "channel": channel_id, "limit": 100 });
+        if let Some(ts) = &cursor {
+            params["oldest"] = json!(ts);
+            params["inclusive"] = json!(false);
+        }
+        let body = self.client.call("conversations.history", &params)?;
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if let Some(newest) = newest_ts(&body) {
+            *lock(&self.cursors).entry(name.to_owned()).or_default() = newest;
+        }
+        Ok(usize::from(cursor.is_some()) * messages)
+    }
+
+    /// One `conversations.replies` pass for a recorded question thread:
+    /// advance its cursor past newer replies. The first pass seeds the
+    /// cursor without counting the thread backlog as activity.
+    fn poll_thread(&self, repo: &str) -> Result<usize, SlackError> {
+        let Some(thread_ts) = lock(&self.threads).get(repo).cloned() else {
+            return Ok(0);
+        };
+        let channel_id = self.channel_id(&repo_channel(repo))?;
+        let cursor = lock(&self.thread_cursors).get(repo).cloned();
+        let mut params = json!({ "channel": channel_id, "ts": thread_ts, "limit": 100 });
+        if let Some(ts) = &cursor {
+            params["oldest"] = json!(ts);
+            params["inclusive"] = json!(false);
+        }
+        let body = self.client.call("conversations.replies", &params)?;
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if let Some(newest) = newest_ts(&body) {
+            *lock(&self.thread_cursors)
+                .entry(repo.to_owned())
+                .or_default() = newest;
+        }
+        Ok(usize::from(cursor.is_some()) * messages)
+    }
+}
+
+impl RecoverySink for SlackTransport {
+    fn re_post_question(&self, question: &RepostedQuestion) {
+        let thread = lock(&self.threads).get(&question.repo).cloned();
+        if let Err(e) = self.post(
+            &repo_channel(&question.repo),
+            &question.question,
+            thread.as_deref(),
+        ) {
+            tracing::error!(error = %e, repo = %question.repo, "slack: question re-post failed");
+        }
+    }
+
+    fn note_recovered(&self, repo: &str, session_id: Option<&str>, detail: &str) {
+        let session = session_id.unwrap_or("(none yet)");
+        let text =
+            format!("re-covered after recovery: repo `{repo}` (session `{session}`) — {detail}");
+        if let Err(e) = self.post(CHANNEL_ALERTS, &text, None) {
+            tracing::error!(error = %e, repo, "slack: re-covered note failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    /// One recorded Web API call: method + JSON params.
+    #[derive(Debug, Clone)]
+    struct Call {
+        method: String,
+        params: Value,
+    }
+
+    /// Loopback fake Slack Web API state: listed/created channels, canned
+    /// histories and replies, recorded calls, and a scripted 429 for one
+    /// method.
+    #[derive(Default)]
+    struct FakeState {
+        listed: Mutex<Vec<(String, String)>>,
+        created: Mutex<Vec<String>>,
+        calls: Mutex<Vec<Call>>,
+        histories: Mutex<BTreeMap<String, Vec<Value>>>,
+        replies: Mutex<BTreeMap<String, Vec<Value>>>,
+        /// `(method, remaining 429s)` — the first `remaining` calls to
+        /// `method` answer 429.
+        throttle: Mutex<Option<(String, usize)>>,
+        retry_after: Mutex<String>,
+    }
+
+    impl FakeState {
+        fn dispatch(&self, method: &str, params: &Value) -> (u16, String, String) {
+            self.calls.lock().expect("calls").push(Call {
+                method: method.to_owned(),
+                params: params.clone(),
+            });
+            let mut throttle = self.throttle.lock().expect("throttle");
+            if let Some((m, left)) = &mut *throttle {
+                if m.as_str() == method && *left > 0 {
+                    *left -= 1;
+                    let retry_after = self.retry_after.lock().expect("ra").clone();
+                    return (
+                        429,
+                        format!("Retry-After: {retry_after}\r\n"),
+                        r#"{"ok":false,"error":"ratelimited"}"#.to_owned(),
+                    );
+                }
+            }
+            match method {
+                "conversations.list" => {
+                    let listed = self.listed.lock().expect("listed");
+                    let channels: Vec<Value> = listed
+                        .iter()
+                        .map(|(name, id)| json!({ "name": name, "id": id }))
+                        .collect();
+                    (
+                        200,
+                        String::new(),
+                        json!({ "ok": true, "channels": channels }).to_string(),
+                    )
+                }
+                "conversations.create" => {
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    self.created.lock().expect("created").push(name.clone());
+                    (
+                        200,
+                        String::new(),
+                        json!({ "ok": true, "channel": { "id": format!("C{name}"), "name": name } })
+                            .to_string(),
+                    )
+                }
+                "conversations.history" => {
+                    let id = params["channel"].as_str().unwrap_or_default().to_owned();
+                    let messages = self
+                        .histories
+                        .lock()
+                        .expect("hist")
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    (
+                        200,
+                        String::new(),
+                        json!({ "ok": true, "messages": messages }).to_string(),
+                    )
+                }
+                "conversations.replies" => {
+                    let ts = params["ts"].as_str().unwrap_or_default().to_owned();
+                    let messages = self
+                        .replies
+                        .lock()
+                        .expect("replies")
+                        .get(&ts)
+                        .cloned()
+                        .unwrap_or_default();
+                    (
+                        200,
+                        String::new(),
+                        json!({ "ok": true, "messages": messages }).to_string(),
+                    )
+                }
+                "chat.postMessage" => (
+                    200,
+                    String::new(),
+                    r#"{"ok":true,"ts":"0000000000.000001"}"#.to_owned(),
+                ),
+                other => (
+                    200,
+                    String::new(),
+                    json!({ "ok": false, "error": format!("unknown method {other}") }).to_string(),
+                ),
+            }
+        }
+    }
+
+    /// Serve one connection until the client hangs up: read a request,
+    /// dispatch, answer. Keep-alive friendly (ureq pools connections).
+    fn serve_conn(stream: TcpStream, state: Arc<FakeState>) {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut writer = stream;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                    break;
+                }
+                let header = header.trim_end();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                break;
+            }
+            let method = path.split("/api/").nth(1).unwrap_or_default().to_owned();
+            let params: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let (status, extra, resp) = state.dispatch(&method, &params);
+            let reason = if status == 429 {
+                "Too Many Requests"
+            } else {
+                "OK"
+            };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n",
+                resp.len()
+            );
+            let written = writer
+                .write_all(head.as_bytes())
+                .and_then(|()| writer.write_all(resp.as_bytes()))
+                .and_then(|()| writer.flush());
+            if written.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// A loopback fake Slack Web API.
+    struct FakeSlack {
+        base_url: String,
+        state: Arc<FakeState>,
+        stopping: Arc<AtomicBool>,
+        accept: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeSlack {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake slack");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let state = Arc::new(FakeState::default());
+            let stopping = Arc::new(AtomicBool::new(false));
+            let thread_state = Arc::clone(&state);
+            let thread_stop = Arc::clone(&stopping);
+            let accept = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).expect("blocking");
+                            let conn_state = Arc::clone(&thread_state);
+                            std::thread::spawn(move || serve_conn(stream, conn_state));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}/api"),
+                state,
+                stopping,
+                accept: Some(accept),
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.accept.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for FakeSlack {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn token() -> Secret {
+        Secret::new("xoxb-test-token")
+    }
+
+    fn msg(ts: &str) -> Value {
+        json!({ "ts": ts, "text": format!("message {ts}") })
+    }
+
+    fn test_cfg(fake: &FakeSlack, repos: Vec<String>) -> SlackConfig {
+        SlackConfig {
+            base_url: fake.base_url.clone(),
+            repos,
+            poll_min: Duration::from_millis(10),
+            poll_max: Duration::from_millis(20),
+            throttle_default: Duration::from_millis(20),
+            throttle_cap: Duration::from_millis(100),
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn calls_of(state: &FakeState, method: &str) -> Vec<Call> {
+        state
+            .calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|c| c.method == method)
+            .cloned()
+            .collect()
+    }
+
+    /// Calls for one method, narrowed to a single channel id.
+    fn channel_calls(state: &FakeState, method: &str, channel: &str) -> Vec<Call> {
+        calls_of(state, method)
+            .into_iter()
+            .filter(|c| c.params["channel"] == json!(channel))
+            .collect()
+    }
+
+    #[test]
+    fn provisioning_creates_missing_channels_and_keeps_existing() {
+        let fake = FakeSlack::start();
+        fake.state.listed.lock().expect("listed").extend([
+            ("alerts".to_owned(), "A1".to_owned()),
+            ("fleet".to_owned(), "F1".to_owned()),
+        ]);
+        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
+            .expect("start");
+        assert_eq!(
+            &*fake.state.created.lock().expect("created"),
+            &["repo-webapp".to_owned(), "logs".to_owned()],
+            "only the missing channels are created"
+        );
+        assert_eq!(
+            transport.channel_id("repo-webapp").expect("id"),
+            "Crepo-webapp"
+        );
+        assert_eq!(transport.channel_id("alerts").expect("id"), "A1");
+        assert_eq!(transport.channel_id("logs").expect("id"), "Clogs");
+        assert_eq!(transport.channel_id("fleet").expect("id"), "F1");
+        transport.stop();
+    }
+
+    #[test]
+    fn polling_advances_the_per_channel_cursor() {
+        let fake = FakeSlack::start();
+        fake.state.histories.lock().expect("hist").insert(
+            "Crepo-webapp".to_owned(),
+            vec![msg("100.002"), msg("100.001")],
+        );
+        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
+            .expect("start");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                channel_calls(&fake.state, "conversations.history", "Crepo-webapp").len() >= 2
+            }),
+            "two history rounds for the repo channel"
+        );
+        let calls = channel_calls(&fake.state, "conversations.history", "Crepo-webapp");
+        assert!(
+            calls[0].params.get("oldest").is_none(),
+            "first pass seeds the cursor"
+        );
+        assert_eq!(calls[1].params["oldest"], json!("100.002"));
+        assert_eq!(calls[1].params["inclusive"], json!(false));
+        transport.stop();
+    }
+
+    #[test]
+    fn a_429_backs_off_and_recovers() {
+        let fake = FakeSlack::start();
+        fake.state
+            .histories
+            .lock()
+            .expect("hist")
+            .insert("Crepo-webapp".to_owned(), vec![msg("100.001")]);
+        *fake.state.throttle.lock().expect("throttle") =
+            Some(("conversations.history".to_owned(), 1));
+        *fake.state.retry_after.lock().expect("ra") = "0".to_owned();
+        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
+            .expect("start");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let calls = channel_calls(&fake.state, "conversations.history", "Crepo-webapp");
+                calls.len() >= 2 && calls[1].params.get("oldest").is_some()
+            }),
+            "polling continues past the 429 and the cursor advances"
+        );
+        let calls = channel_calls(&fake.state, "conversations.history", "Crepo-webapp");
+        assert_eq!(calls[1].params["oldest"], json!("100.001"));
+        transport.stop();
+    }
+
+    #[test]
+    fn recorded_question_threads_are_reply_polled() {
+        let fake = FakeSlack::start();
+        fake.state
+            .replies
+            .lock()
+            .expect("replies")
+            .insert("111.222".to_owned(), vec![msg("111.300"), msg("111.222")]);
+        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
+            .expect("start");
+        transport.record_question_thread("webapp", "111.222");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                calls_of(&fake.state, "conversations.replies").len() >= 2
+            }),
+            "two reply rounds"
+        );
+        let calls = calls_of(&fake.state, "conversations.replies");
+        assert_eq!(calls[0].params["ts"], json!("111.222"));
+        assert!(calls[0].params.get("oldest").is_none());
+        assert_eq!(calls[1].params["oldest"], json!("111.300"));
+        transport.stop();
+    }
+
+    #[test]
+    fn recovery_reposts_to_the_repo_thread_and_notes_alerts() {
+        let fake = FakeSlack::start();
+        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
+            .expect("start");
+        transport.record_question_thread("webapp", "111.222");
+        let question = RepostedQuestion {
+            repo: "webapp".to_owned(),
+            session_id: Some("s1".to_owned()),
+            question: "Pick one [a / b]".to_owned(),
+            frame: json!({}),
+        };
+        transport.re_post_question(&question);
+        transport.note_recovered("webapp", Some("s1"), "respawned");
+        let posts = calls_of(&fake.state, "chat.postMessage");
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].params["channel"], json!("Crepo-webapp"));
+        assert_eq!(posts[0].params["thread_ts"], json!("111.222"));
+        assert_eq!(posts[0].params["text"], json!("Pick one [a / b]"));
+        assert_eq!(posts[1].params["channel"], json!("Calerts"));
+        assert!(
+            posts[1].params["text"]
+                .as_str()
+                .expect("text")
+                .contains("re-covered after recovery")
+        );
+        transport.stop();
+    }
+
+    #[test]
+    fn post_reaches_postmessage_and_unknown_channels_are_refused() {
+        let fake = FakeSlack::start();
+        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
+            .expect("start");
+        transport.post("repo-webapp", "hello", None).expect("post");
+        transport
+            .post("repo-webapp", "threaded", Some("9.9"))
+            .expect("threaded post");
+        assert!(matches!(
+            transport.post("nope", "x", None),
+            Err(SlackError::UnknownChannel(_))
+        ));
+        let posts = calls_of(&fake.state, "chat.postMessage");
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].params["text"], json!("hello"));
+        assert!(posts[0].params.get("thread_ts").is_none());
+        assert_eq!(posts[1].params["thread_ts"], json!("9.9"));
+        transport.stop();
+    }
+
+    #[test]
+    fn cadence_and_backoff_policies_hold_the_spec_band() {
+        let cfg = SlackConfig::production(vec![]);
+        assert_eq!(poll_interval(true, &cfg), Duration::from_secs(2));
+        assert_eq!(poll_interval(false, &cfg), Duration::from_secs(3));
+        assert_eq!(
+            throttle_wait(Some(Duration::from_secs(7)), &cfg),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            throttle_wait(None, &cfg),
+            SlackConfig::DEFAULT_THROTTLE_DEFAULT
+        );
+        assert_eq!(
+            throttle_wait(Some(Duration::from_secs(999)), &cfg),
+            SlackConfig::DEFAULT_THROTTLE_CAP
+        );
+    }
+}

@@ -365,3 +365,19 @@
   `HubSsh::run`) has no live-sshd test. Trigger: the first live
   Node management run → smoke provision → `pin_version` → `call` against
   a real Node.
+- **Question-thread registry is recorded, not discovered** — #73's
+  `SlackTransport::record_question_thread` is the seam crash recovery
+  re-posts through, but nothing populates it yet: goal→thread mapping
+  (#107) and the interaction UX (#104) own opening threads. Until they
+  land, a re-posted question goes top-level in its repo channel.
+  Trigger: #104/#107 land → record each question's thread as it opens.
+- **Repo→channel sanitization can collide** — `repo_channel` lowercases
+  and maps anything outside `[a-z0-9-_]` to `-` (Slack's channel
+  alphabet), so "My Repo" and "my-repo" both provision `repo-my-repo`.
+  Trigger: two declared repos sanitize to the same name → the second
+  create collides → suffix it or reject the duplicate at config
+  validation.
+- **Form questions re-post as raw HTML** — #65's `render_request` passes
+  a form's HTML through as-is and #73 posts it verbatim; Slack mrkdwn
+  does not render HTML. Trigger: #104's interaction UX lands → render
+  frames to mrkdwn at the transport seam.

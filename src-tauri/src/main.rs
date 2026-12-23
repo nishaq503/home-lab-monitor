@@ -7,7 +7,7 @@
 
 mod gui;
 
-use home_lab_monitor::{bridge, collector, config, server, store};
+use home_lab_monitor::{bridge, collector, config, secrets, server, slack, store};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -94,9 +94,9 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // takes the EOF shutdown (<0.5 s, session flushed; #52).
     let bridge = if cfg.agent.enabled {
         match headless_bridge(cfg) {
-            Ok(bridge) => {
+            Ok((bridge, transport)) => {
                 bridge.start();
-                Some(bridge)
+                Some((bridge, transport))
             }
             Err(e) => {
                 tracing::error!("agent enabled but the bridge is unavailable: {e}");
@@ -108,29 +108,71 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     };
 
     server.serve()?;
-    if let Some(bridge) = &bridge {
+    if let Some((bridge, transport)) = &bridge {
         bridge.stop();
+        if let Some(transport) = transport {
+            transport.stop();
+        }
     }
     Ok(())
 }
 
 /// Build the Bridge from the resolved Node config: state file under the
 /// config dir (0600, ticket #63's convention), sessions under the data
-/// dir.
-fn headless_bridge(cfg: &config::Config) -> Result<bridge::Bridge, Box<dyn std::error::Error>> {
+/// dir. The Slack transport (#73) rides as the Bridge's
+/// [`bridge::RecoverySink`] when the Node's 0600 store holds the shared
+/// bot token; without one (or when provisioning fails) the Bridge rides
+/// [`bridge::LogSink`] — sessions must not be hostage to the chat cloud.
+fn headless_bridge(
+    cfg: &config::Config,
+) -> Result<(bridge::Bridge, Option<Arc<slack::SlackTransport>>), Box<dyn std::error::Error>> {
     let config_dir =
         config::config_dir().ok_or("no platform config dir for the bridge state file")?;
     let data_dir = config::data_dir().ok_or("no platform data dir for bridge sessions")?;
-    Ok(bridge::Bridge::new(
-        bridge::BridgeConfig {
-            omp_bin: cfg.agent.omp_bin.clone(),
-            repos: cfg.repos.clone(),
-            state_path: config_dir.join("bridge").join("state.json"),
-            session_dir: data_dir.join("omp-sessions"),
-            backoff_base: bridge::BridgeConfig::DEFAULT_BACKOFF_BASE,
-            backoff_cap: bridge::BridgeConfig::DEFAULT_BACKOFF_CAP,
-            healthy_after: bridge::BridgeConfig::DEFAULT_HEALTHY_AFTER,
-        },
-        Arc::new(bridge::LogSink),
+    let mut transport = None;
+    let sink: Arc<dyn bridge::RecoverySink> = match slack_transport(cfg)? {
+        Some(t) => {
+            let sink: Arc<dyn bridge::RecoverySink> = t.clone();
+            transport = Some(t);
+            sink
+        }
+        None => Arc::new(bridge::LogSink),
+    };
+    Ok((
+        bridge::Bridge::new(
+            bridge::BridgeConfig {
+                omp_bin: cfg.agent.omp_bin.clone(),
+                repos: cfg.repos.clone(),
+                state_path: config_dir.join("bridge").join("state.json"),
+                session_dir: data_dir.join("omp-sessions"),
+                backoff_base: bridge::BridgeConfig::DEFAULT_BACKOFF_BASE,
+                backoff_cap: bridge::BridgeConfig::DEFAULT_BACKOFF_CAP,
+                healthy_after: bridge::BridgeConfig::DEFAULT_HEALTHY_AFTER,
+            },
+            sink,
+        ),
+        transport,
     ))
+}
+
+/// The Slack transport for this Node, when its 0600 store holds the
+/// shared bot token (ADR-0009: manual per-Node provisioning; never argv,
+/// logs, or config.toml). `None` → chat stays dark and the Bridge logs.
+fn slack_transport(
+    cfg: &config::Config,
+) -> Result<Option<Arc<slack::SlackTransport>>, Box<dyn std::error::Error>> {
+    let Some(token) = secrets::NodeSecrets::open_default()?.slack_token()? else {
+        tracing::warn!(
+            "agent enabled but no slack bot token in the 0600 store; chat transport inert (#73)"
+        );
+        return Ok(None);
+    };
+    let repos: Vec<String> = cfg.repos.iter().map(|r| r.name.clone()).collect();
+    match slack::SlackTransport::start(slack::SlackConfig::production(repos), token) {
+        Ok(transport) => Ok(Some(transport)),
+        Err(e) => {
+            tracing::warn!(error = %e, "slack transport failed to start; the bridge rides the log sink");
+            Ok(None)
+        }
+    }
 }

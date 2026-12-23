@@ -426,6 +426,36 @@ impl NodeSecrets {
     pub fn engine_token(&self, engine: &str) -> Result<Option<Secret>, SecretError> {
         Ok(read_file(&self.engine_token_path(engine)?)?.map(Secret::new))
     }
+
+    /// Store the fleet's shared Slack bot token (ADR-0009): one token
+    /// across all Nodes, provisioned manually per Node into this 0600
+    /// store — never argv, logs, config.toml, or Hub distribution.
+    /// Rotation = regenerate the app token, put again (revoke playbook).
+    ///
+    /// # Errors
+    /// Empty token or filesystem failure.
+    pub fn put_slack_token(&self, token: &Secret) -> Result<(), SecretError> {
+        write_file(&self.dir.join("slack_token"), "slack token", token.expose())
+    }
+
+    /// The stored Slack bot token, `None` when absent — the Bridge then
+    /// rides [`crate::bridge::LogSink`] and chat stays dark (#73).
+    ///
+    /// # Errors
+    /// Filesystem failure.
+    pub fn slack_token(&self) -> Result<Option<Secret>, SecretError> {
+        Ok(read_file(&self.dir.join("slack_token"))?.map(Secret::new))
+    }
+
+    /// Revoke the stored Slack bot token: delete it. The fleet-wide
+    /// playbook (ADR-0009): regenerate the app token, then re-provision
+    /// every Node's store.
+    ///
+    /// # Errors
+    /// Filesystem failure.
+    pub fn revoke_slack_token(&self) -> Result<bool, SecretError> {
+        delete_file(&self.dir.join("slack_token"))
+    }
 }
 
 /// Box-side store: public halves only (ADR-0007) — no private material
@@ -504,6 +534,7 @@ mod tests {
         "-----BEGIN OPENSSH PRIVATE KEY-----\nblsk\n-----END OPENSSH PRIVATE KEY-----\n";
     const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI node@hub";
     const ENG: &str = "engtok-unique-value";
+    const SLACK: &str = "xoxb-SLACKVALUE-do-not-leak";
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().expect("tmp")
@@ -567,6 +598,28 @@ mod tests {
         assert!(store.hf_token().expect("read").is_none());
         assert!(store.box_key().expect("read").is_none());
         assert!(store.engine_token("vllm").expect("read").is_none());
+    }
+
+    #[test]
+    fn slack_token_roundtrip_revoke_and_0600() {
+        let dir = tmp();
+        let store = NodeSecrets::open(dir.path());
+        assert!(store.slack_token().expect("read").is_none());
+        store
+            .put_slack_token(&Secret::new(SLACK))
+            .expect("put slack");
+        assert_eq!(
+            store
+                .slack_token()
+                .expect("read")
+                .expect("present")
+                .expose(),
+            SLACK
+        );
+        #[cfg(unix)]
+        assert_eq!(mode(&dir.path().join("node/slack_token")), 0o600);
+        assert!(store.revoke_slack_token().expect("revoke"));
+        assert!(store.slack_token().expect("read").is_none());
     }
 
     #[test]
