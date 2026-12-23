@@ -39,7 +39,9 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpSe
 use crate::audit::Surface;
 use crate::collector::Poller;
 use crate::config::is_loopback;
+use crate::download::DownloadRequest;
 use crate::hub::{AuthDecision, HubContext, IngestBatch, IngestTick};
+use crate::manage::{ManageApi, ManageError};
 use crate::secrets::BasicCredential;
 use crate::store::{Store, Tick, now_secs};
 
@@ -75,6 +77,13 @@ const FLEET_HTML: &[u8] = include_bytes!("../web/fleet.html");
 const FLEET_JS: &[u8] = include_bytes!("../web/fleet.js");
 const FLEET_CSS: &[u8] = include_bytes!("../web/fleet.css");
 
+/// Hub management surface (#106, spec #57 Family 6 §Management UI):
+/// the Variant A console table. A NEW surface — not bound by ADR-0001's
+/// dashboard freeze — embedded like the dashboard's assets.
+const MANAGEMENT_HTML: &[u8] = include_bytes!("../web/management.html");
+const MANAGEMENT_JS: &[u8] = include_bytes!("../web/management.js");
+const MANAGEMENT_CSS: &[u8] = include_bytes!("../web/management.css");
+
 /// Served assets: request path (no leading slash) → bytes. Python era
 /// resolved paths under `web/` on disk; this is same file set.
 const WEB_FILES: &[(&str, &[u8])] = &[
@@ -84,6 +93,9 @@ const WEB_FILES: &[(&str, &[u8])] = &[
     ("fleet.html", FLEET_HTML),
     ("fleet.js", FLEET_JS),
     ("fleet.css", FLEET_CSS),
+    ("management.html", MANAGEMENT_HTML),
+    ("management.js", MANAGEMENT_JS),
+    ("management.css", MANAGEMENT_CSS),
 ];
 
 /// Why server could not start or serve.
@@ -130,6 +142,10 @@ pub struct Server {
     /// Dashboard HTTP Basic credential (#92): `Some` on a non-loopback
     /// bind (enforced on every request), `None` on loopback.
     basic: Option<BasicCredential>,
+    /// Management plane (#106): the verb/config/download orchestration
+    /// the management surface drives; `None` when this server carries no
+    /// management plane (the `/api/manage/*` routes do not exist).
+    manage: Option<Arc<ManageApi>>,
 }
 
 impl Server {
@@ -139,6 +155,8 @@ impl Server {
     /// see docs/future-work.md). A non-loopback bind without `basic` is
     /// refused the same way (#92): the dashboard never serves exposed
     /// without HTTP Basic.
+    /// `manage` carries the management plane (#106); `None` leaves the
+    /// management routes absent.
     pub fn bind(
         host: &str,
         port: u16,
@@ -146,6 +164,7 @@ impl Server {
         poller: Arc<Poller>,
         hub: Arc<HubContext>,
         basic: Option<BasicCredential>,
+        manage: Option<Arc<ManageApi>>,
     ) -> Result<Self, ServerError> {
         if !is_loopback(host) && basic.is_none() {
             return Err(ServerError::BasicMissing {
@@ -165,6 +184,7 @@ impl Server {
             host: host.to_owned(),
             hub,
             basic,
+            manage,
         })
     }
 
@@ -218,7 +238,10 @@ impl Server {
                     let store = Arc::clone(&self.store);
                     let poller = Arc::clone(&self.poller);
                     let hub = Arc::clone(&self.hub);
-                    std::thread::spawn(move || handle_request(request, &store, &poller, &hub));
+                    let manage = self.manage.clone();
+                    std::thread::spawn(move || {
+                        handle_request(request, &store, &poller, &hub, &manage)
+                    });
                 }
                 Err(e) => {
                     tracing::error!("server loop stopped: {e}");
@@ -232,7 +255,13 @@ impl Server {
 /// Dispatch one request: GET/POST routes, 501 for anything else (Python-era
 /// handler answered unsupported methods with HTML 501; frozen contract
 /// covers only routes, so empty 501 stands in).
-fn handle_request(mut request: Request, store: &Store, poller: &Poller, hub: &HubContext) {
+fn handle_request(
+    mut request: Request,
+    store: &Store,
+    poller: &Poller,
+    hub: &HubContext,
+    manage: &Option<Arc<ManageApi>>,
+) {
     let url = request.url().to_owned();
     let (path, query) = match url.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -245,7 +274,7 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller, hub: &Hu
             // the request in hand.
             route_export(store, hub, request_header(&request, "authorization"))
         }
-        Method::Get => route_get(path, query, store, poller, hub),
+        Method::Get => route_get(path, query, store, poller, hub, manage),
         Method::Post => {
             // Python-era do_POST reads body before dispatching:
             // malformed body is 400 even on unknown route.
@@ -256,6 +285,12 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller, hub: &Hu
                 route_ingest(&body, store, hub, request_header(&request, "authorization"))
             } else if path == "/api/pairing/mint" {
                 route_mint(hub)
+            } else if path.starts_with("/api/manage/") {
+                // Management plane (#106): absent without one.
+                match manage {
+                    Some(manage) => route_manage_post(&body, path, manage),
+                    None => not_found(),
+                }
             } else {
                 route_post(&body, path, store)
             }
@@ -429,14 +464,17 @@ fn route_get(
     store: &Store,
     poller: &Poller,
     hub: &HubContext,
+    manage: &Option<Arc<ManageApi>>,
 ) -> ResponseBox {
     if path.starts_with("/api/") {
-        return api_get(path, query, store, poller, hub);
+        return api_get(path, query, store, poller, hub, manage);
     }
     let name = if path == "/" {
         "index.html"
     } else if path == "/fleet" {
         "fleet.html"
+    } else if path == "/manage" {
+        "management.html"
     } else {
         path.trim_start_matches('/')
     };
@@ -456,6 +494,7 @@ fn api_get(
     store: &Store,
     poller: &Poller,
     hub: &HubContext,
+    manage: &Option<Arc<ManageApi>>,
 ) -> ResponseBox {
     match path {
         "/api/snapshot" => finish(snapshot_value(store, poller, hub)),
@@ -463,6 +502,14 @@ fn api_get(
         "/api/history" => finish(history_value(query, store)),
         "/api/turns" => finish(turns_value(query, store)),
         "/api/db" => finish(db_value(store)),
+        // Management surface GET routes (#106): absent without a plane.
+        "/api/manage"
+        | "/api/manage/events"
+        | "/api/manage/config"
+        | "/api/manage/config/history" => match manage {
+            Some(manage) => route_manage_get(manage, path, query),
+            None => not_found(),
+        },
         _ => not_found(),
     }
 }
@@ -681,6 +728,106 @@ fn route_post(body: &[u8], path: &str, store: &Store) -> ResponseBox {
 #[derive(serde::Deserialize)]
 struct PruneBody {
     before: f64,
+}
+
+/// The management surface's GET routes (#106): drill-down, events feed,
+/// config read, config history. Client-class refusals are 400;
+/// server-class failures follow the frozen 500 contract.
+fn route_manage_get(manage: &ManageApi, path: &str, query: Option<&str>) -> ResponseBox {
+    let outcome: Result<Value, ManageError> = match path {
+        "/api/manage" => match query_param(query, "node") {
+            Some(node) => manage.drill_down(node),
+            None => Err(ManageError::MissingArg("node")),
+        },
+        "/api/manage/events" => manage.events(),
+        "/api/manage/config" => match (query_param(query, "node"), query_param(query, "engine")) {
+            (Some(node), Some(engine)) => manage.config_read(node, engine),
+            _ => Err(ManageError::MissingArg("node")),
+        },
+        "/api/manage/config/history" => match query_param(query, "node") {
+            Some(node) => manage.config_history(node, query_param(query, "engine")),
+            None => Err(ManageError::MissingArg("node")),
+        },
+        _ => unreachable!("dispatched path is a management GET route"),
+    };
+    match outcome {
+        Ok(value) => json_response(&value, 200),
+        Err(error) => error_response(&error.to_string(), manage_error_status(&error, false)),
+    }
+}
+
+/// The management surface's POST routes (#106): action, config apply,
+/// config rollback, download. The frozen POST contract: every failure
+/// is 400 — the message carries the honest reason.
+fn route_manage_post(body: &[u8], path: &str, manage: &ManageApi) -> ResponseBox {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(error) => return error_response(&error.to_string(), 400),
+    };
+    let str_field = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let outcome: Result<Value, ManageError> = match path {
+        "/api/manage/action" => manage.action(&str_field("node"), &str_field("verb"), &parsed),
+        "/api/manage/config" => {
+            let expected = parsed.get("expected_hash").and_then(Value::as_str);
+            manage.config_apply(
+                &str_field("node"),
+                &str_field("engine"),
+                &str_field("content"),
+                expected,
+            )
+        }
+        "/api/manage/config/rollback" => {
+            manage.config_rollback(&str_field("node"), &str_field("commit_sha"))
+        }
+        "/api/manage/download" => {
+            let node = str_field("node");
+            let source = str_field("source");
+            let model = str_field("model");
+            if node.is_empty() || source.is_empty() || model.is_empty() {
+                Err(ManageError::MissingArg("node/source/model"))
+            } else {
+                manage.download(
+                    &node,
+                    &DownloadRequest {
+                        source,
+                        model,
+                        engine: parsed
+                            .get("engine")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        size_bytes: parsed.get("size_bytes").and_then(Value::as_u64),
+                    },
+                )
+            }
+        }
+        _ => unreachable!("dispatched path is a management POST route"),
+    };
+    match outcome {
+        Ok(value) => json_response(&value, 200),
+        Err(error) => error_response(&error.to_string(), manage_error_status(&error, true)),
+    }
+}
+
+/// The frozen error contract for management failures: client-class
+/// refusals (no target, verb outside the allowlist, missing argument,
+/// repo unconfigured, not the box) are 400 on both methods; server-class
+/// failures follow the method's contract (GET 500, POST 400).
+fn manage_error_status(error: &ManageError, post: bool) -> u16 {
+    match error {
+        ManageError::NoTarget { .. }
+        | ManageError::VerbNotAllowed(_)
+        | ManageError::MissingArg(_)
+        | ManageError::RepoNotConfigured
+        | ManageError::NotBox { .. } => 400,
+        _ if post => 400,
+        _ => 500,
+    }
 }
 
 /// Hub ingest (#83, ADR-0005; pairing #91): a Node's pushed tick batch
@@ -928,6 +1075,7 @@ mod tests {
         let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
         let hub = Arc::new(HubContext::new(30.0, registry));
         let token = hub.registry().mint().expect("mint").expose().to_owned();
+        let manage = Arc::new(ManageApi::open(Arc::clone(&store), dir.path(), None, None));
         let server = Server::bind(
             "127.0.0.1",
             0,
@@ -935,6 +1083,7 @@ mod tests {
             poller,
             Arc::clone(&hub),
             None,
+            Some(manage),
         )
         .expect("bind");
         let port = server.local_addr().expect("local addr").port();
@@ -970,6 +1119,7 @@ mod tests {
         let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
         let hub = Arc::new(HubContext::new(30.0, registry));
         let token = hub.registry().mint().expect("mint").expose().to_owned();
+        let manage = Arc::new(ManageApi::open(Arc::clone(&store), dir.path(), None, None));
         let basic = Some(
             crate::secrets::HubSecrets::open(dir.path())
                 .basic_auth_or_generate()
@@ -982,6 +1132,7 @@ mod tests {
             poller,
             Arc::clone(&hub),
             basic.clone(),
+            Some(manage),
         )
         .expect("bind");
         let port = server.local_addr().expect("local addr").port();
@@ -2124,5 +2275,82 @@ mod tests {
         assert_eq!(status, 200);
         let (status, _, _) = get(f.port, "/fleet.css");
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn the_manage_route_serves_the_management_surface() {
+        let f = fixture();
+        let (status, headers, _) = get(f.port, "/manage");
+        assert_eq!(status, 200);
+        assert_eq!(
+            header_of(&headers, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        let (status, _, _) = get(f.port, "/management.js");
+        assert_eq!(status, 200);
+        let (status, _, _) = get(f.port, "/management.css");
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn manage_routes_answer_the_frozen_error_contract() {
+        let f = fixture();
+        // The fixture carries no SSH target: every verb-routed GET is the
+        // client-class NoTarget refusal (400), never a 500.
+        let (status, _, body) = get(f.port, "/api/manage");
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        let (status, _, body) = get(f.port, "/api/manage?node=test-node");
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        let (status, _, body) = get(f.port, "/api/manage/config?node=test-node&engine=basalt");
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        // The events feed needs no target: it reads the Hub's own table.
+        let (status, _, body) = get(f.port, "/api/manage/events");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert!(v["events"].as_array().expect("events").is_empty());
+        assert!(v["box_node"].is_null());
+        // POST side: malformed body, verb outside the allowlist, and a
+        // targetless verb are all the frozen 400.
+        let (status, _, _) = post(f.port, "/api/manage/action", "{not json");
+        assert_eq!(status, 400);
+        let (status, _, body) = post(
+            f.port,
+            "/api/manage/action",
+            r#"{"node":"test-node","verb":"rm"}"#,
+        );
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        let (status, _, body) = post(
+            f.port,
+            "/api/manage/action",
+            r#"{"node":"test-node","verb":"kill","engine":"basalt"}"#,
+        );
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        let (status, _, body) = post(
+            f.port,
+            "/api/manage/download",
+            r#"{"node":"test-node","source":"hf"}"#,
+        );
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[test]
+    fn manage_events_feed_rides_the_audit_rows() {
+        let f = fixture();
+        f.store
+            .record_audit(&AuditRow {
+                ts: 10.0,
+                surface: "hub-ui".to_owned(),
+                verb: Some("kill".to_owned()),
+                node: "test-node".to_owned(),
+                target: Some("basalt".to_owned()),
+                result: "ok".to_owned(),
+            })
+            .expect("audit");
+        let (_, _, body) = get(f.port, "/api/manage/events");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        let events = v["events"].as_array().expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["verb"], "kill");
+        assert_eq!(events[0]["node"], "test-node");
     }
 }

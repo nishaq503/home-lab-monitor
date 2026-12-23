@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Manage · home-lab-monitor</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 8h3l2-5 3 10 2-5h4' fill='none' stroke='%235cc8ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="management.css" />
+  </head>
+  <body>
+    <!-- Hub management surface (#106, spec #57 Family 6 §Management UI):
+         Variant A console table — sidebar Node list, dense grouped table
+         per Node, modals for config / history / download / params. A NEW
+         surface, not bound by ADR-0001. Confirmations gate kill/restart
+         and box-cleanup-delete only (Hub dialog; no chat mirror —
+         ADR-0008: management is Hub-UI-only). -->
+    <div class="mg-app">
+      <aside class="mg-side">
+        <div class="mg-brand">
+          home-lab-monitor
+          <div class="mg-brand-sub">Hub · fleet management</div>
+        </div>
+        <nav class="mg-nav" id="node-nav" aria-label="Nodes"></nav>
+        <div class="mg-side-foot" id="side-foot">connecting…</div>
+      </aside>
+      <div class="mg-main">
+        <div class="mg-topbar">
+          <h2 id="node-title">—</h2>
+          <span class="spacer"></span>
+          <button id="btn-download" class="hidden">+ download model</button>
+          <a class="mg-btn" href="/fleet">fleet table</a>
+        </div>
+        <main id="node-view" class="mg-content" aria-live="polite">
+          <p class="mg-empty">connecting…</p>
+        </main>
+      </div>
+    </div>
+
+    <!-- Engine config modal: read → edit → drift-checked apply (#80). -->
+    <dialog id="dlg-cfg" aria-label="Engine config">
+      <form method="dialog" class="dlg-body">
+        <h3 id="cfg-title">config</h3>
+        <div class="hint" id="cfg-path"></div>
+        <label class="field">
+          <span>config file</span>
+          <textarea id="cfg-content" rows="14" spellcheck="false"></textarea>
+        </label>
+        <div class="hint" id="cfg-note"></div>
+        <div class="dlg-actions">
+          <span class="spacer"></span>
+          <button value="cancel" data-dlg="cancel">close</button>
+          <button id="cfg-history" type="button">history…</button>
+          <button id="cfg-apply" type="button" class="primary">apply (drift-checked)</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Config history modal: one commit per change; rollback re-applies
+         a past commit and restarts (#80). -->
+    <dialog id="dlg-hist" aria-label="Config history">
+      <form method="dialog" class="dlg-body">
+        <h3 id="hist-title">config history</h3>
+        <div class="hint" id="hist-note"></div>
+        <div id="hist-list" class="hist-list"></div>
+        <div class="dlg-actions">
+          <span class="spacer"></span>
+          <button value="cancel" data-dlg="cancel">close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Download modal: df pre-flight gates the launch (#81). -->
+    <dialog id="dlg-dl" aria-label="Download model">
+      <form method="dialog" class="dlg-body">
+        <h3 id="dl-title">download model</h3>
+        <label class="field">
+          <span>source</span>
+          <select id="dl-source">
+            <option value="hf">Hugging Face (hf download)</option>
+            <option value="ollama">Ollama registry (ollama pull)</option>
+            <option value="llamacpp">llama.cpp router (resumable POST /models)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>model / repo id</span>
+          <input type="text" id="dl-model" placeholder="meta-llama/Llama-3.1-8B-Instruct" />
+        </label>
+        <label class="field hidden" id="dl-engine-field">
+          <span>router engine (llamacpp source)</span>
+          <select id="dl-engine"></select>
+        </label>
+        <label class="field">
+          <span>expected size, GB (optional — capacity hint)</span>
+          <input type="number" id="dl-size" min="0" step="0.1" placeholder="19.2" />
+        </label>
+        <div class="hint">
+          The Node's free space is checked over SSH first (df pre-flight); a failed pre-flight refuses and the download never launches. HF_TOKEN stays
+          Node-local — it never crosses this surface.
+        </div>
+        <div class="hint err" id="dl-error"></div>
+        <div class="dlg-actions">
+          <span class="spacer"></span>
+          <button value="cancel" data-dlg="cancel">cancel</button>
+          <button id="dl-start" type="button" class="primary">start download</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Per-model params modal: params live in the engine's config file
+         layer and apply on load; this wave shows them read-only with a
+         jump to the config editor. -->
+    <dialog id="dlg-params" aria-label="Model params">
+      <form method="dialog" class="dlg-body">
+        <h3 id="params-title">model params</h3>
+        <div class="hint" id="params-note"></div>
+        <label class="field">
+          <span>per-model params — applies on load</span>
+          <textarea id="params-content" rows="4" readonly></textarea>
+        </label>
+        <div class="dlg-actions">
+          <span class="spacer"></span>
+          <button value="cancel" data-dlg="cancel">close</button>
+          <button id="params-config" type="button">open engine config…</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- The one confirmation dialog: kill / restart / box-cleanup-delete
+         only (spec #57 §Plane & security). Hub UI dialog — no chat mirror
+         (ADR-0008). -->
+    <dialog id="dlg-confirm" aria-label="Confirm">
+      <form method="dialog" class="dlg-body">
+        <h3 id="confirm-title">confirm</h3>
+        <div class="hint" id="confirm-body"></div>
+        <div class="dlg-actions">
+          <span class="spacer"></span>
+          <button value="cancel" data-dlg="cancel">cancel</button>
+          <button value="ok" id="confirm-ok" class="danger">confirm</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="mg-toast hidden" role="status"></div>
+    <script src="management.js"></script>
+  </body>
+</html>

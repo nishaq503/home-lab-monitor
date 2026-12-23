@@ -306,6 +306,13 @@ impl Downloads<AuditedVerbs<HubDispatcher>> {
 }
 
 impl<D: NodeVerbs> Downloads<D> {
+    /// Composition over an explicit verb seam — the test seam (the
+    /// [`crate::config_history::ConfigHistory::with_verbs`] precedent):
+    /// the production wiring is [`Downloads::open`].
+    pub fn with_verbs(verbs: D) -> Self {
+        Self { verbs }
+    }
+
     /// One download: the df pre-flight first — a failed pre-flight
     /// refuses and the download never launches — then the verb.
     ///

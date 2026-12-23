@@ -949,6 +949,27 @@ impl Store {
         Ok(rows)
     }
 
+    /// One Node's usage ledger rows (model, last_used), least-recently-
+    /// used first — the management drill-down's last-used column (#106).
+    /// The ledger is Node-local today: a remote Node's rows stay empty
+    /// until the ledger rides the Hub data path (docs/future-work.md).
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn model_usage_for_node(&self, node: &str) -> Result<Vec<(String, f64)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT model, last_used FROM model_usage WHERE node = ? \
+             ORDER BY last_used ASC, model ASC",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![node], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Record one key in the reserved `meta` table (insert-or-replace):
     /// engine metadata such as the per-Engine version
     /// (`engine_version:<id>`, #85). The table is parity-whitelisted

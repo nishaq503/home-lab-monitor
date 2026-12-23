@@ -957,3 +957,23 @@
   and drops; digest items instead stay queued and deliver after the
   window lifts. Trigger: a user wants suppressed pings held for
   later → hold them like the digest queue.
+- **Management targets await the provisioning registry (#106/#31)** —
+  the management plane resolves SSH targets only through the designated
+  box and the explicit test seam; every other Node refuses honestly
+  (`NoTarget`) because hub-assisted provisioning (#31) has not landed.
+  Trigger: #31 lands → wire the per-Node target registry into
+  `ManageApi` (the seam is `with_seams`' `targets`).
+- **Engine uptime and per-Model state are honest gaps (#106)** — the
+  drill-down renders `up –` and an `unknown` Model chip: the dispatcher's
+  list/state verbs report neither per-engine uptime nor per-Model load
+  state. Trigger: the verbs expose them → fill the drill-down rows.
+- **Box cleanup list awaits a box listing (#106)** — box-cleanup-delete
+  is allowlisted, box-gated and audited, but the box-full prompt
+  (archived Models LRU-first + snapshots beyond keep-last-N) has no
+  listing data path; the box Node view carries a banner instead.
+  Trigger: the box exposes archive/snapshot listings → build the
+  cleanup prompt on the box Node view.
+- **Per-Model params are read-only (#106)** — the params modal shows
+  the Model's params through the engine config (the config file layer
+  is the source of truth; params apply on load). Trigger: a per-Model
+  params store or verb lands → make the modal editable.

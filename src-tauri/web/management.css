@@ -1,0 +1,503 @@
+/* Hub management surface (#106, spec #57 Family 6 §Management UI) —
+ * Variant A console table. Tokens and table primitives come from
+ * style.css; this file is the surface's own layout. No motion this wave
+ * (spec #57 Family 5): static tints only. */
+
+.mg-app {
+  display: grid;
+  grid-template-columns: 232px 1fr;
+  min-height: 100dvh;
+}
+
+/* ------------------------------------------------------------- sidebar */
+
+.mg-side {
+  background: var(--card);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 16px 12px;
+  gap: 12px;
+}
+.mg-brand {
+  font-weight: 600;
+  font-size: 14px;
+  padding: 0 6px;
+}
+.mg-brand-sub {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+  margin-top: 2px;
+}
+.mg-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  flex: 1;
+}
+.mg-nav button {
+  all: unset;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--fg);
+}
+.mg-nav button:hover {
+  background: #1e232c;
+}
+.mg-nav button.active {
+  background: #1e232c;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.mg-nav .dot {
+  flex: none;
+}
+.mg-nav .role {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+.mg-side-foot {
+  color: var(--muted);
+  font-size: 11px;
+  padding: 0 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+/* ---------------------------------------------------------------- main */
+
+.mg-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.mg-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.mg-topbar h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.mg-content {
+  padding: 14px 20px 40px;
+  overflow-x: auto;
+}
+.spacer {
+  flex: 1;
+}
+.hidden {
+  display: none;
+}
+.mg-empty {
+  color: var(--muted);
+}
+.mg-empty code {
+  background: #232a36;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.muted {
+  color: var(--muted);
+}
+.mono {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+}
+
+/* --------------------------------------------------------------- chips */
+
+.chip {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.chip.up {
+  color: var(--ok);
+  border-color: #2c4a33;
+  background: #16241a;
+}
+.chip.down {
+  color: var(--bad);
+  border-color: #4a2c2c;
+  background: #241616;
+}
+.chip.warn {
+  color: var(--warn);
+  border-color: #4a3f2c;
+  background: #241f16;
+}
+
+/* ---------------------------------------------------------- grouped rows */
+
+.mg-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  margin-bottom: 10px;
+}
+.mg-row > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.mg-row > summary::-webkit-details-marker {
+  display: none;
+}
+.mg-row > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 11px;
+  transition: none;
+}
+.mg-row[open] > summary::before {
+  content: "▾";
+}
+.mg-row .ename {
+  font-weight: 600;
+  font-size: 13px;
+}
+.mg-row .emeta {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rowbody {
+  border-top: 1px solid var(--border);
+  padding: 10px 12px 12px;
+}
+.engbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.engbar .hint {
+  margin: 0;
+}
+
+/* ---------------------------------------------------------- model table */
+
+.mg-models {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.mg-models th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.mg-models td {
+  padding: 6px 8px;
+  border-bottom: 1px solid #1d222b;
+  vertical-align: middle;
+}
+.mg-models tr:last-child td {
+  border-bottom: none;
+}
+.mg-models .mid {
+  color: var(--muted);
+  font-size: 11px;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+.rowbtns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* -------------------------------------------------------------- buttons */
+
+.mg-btn,
+button {
+  background: #232a36;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  font-family: inherit;
+  text-decoration: none;
+  display: inline-block;
+}
+button:hover,
+.mg-btn:hover {
+  background: #2b3442;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button.danger {
+  background: #3a2323;
+  border-color: #5a3434;
+}
+button.danger:hover {
+  background: #4a2b2b;
+}
+button.ghost {
+  background: none;
+  border-color: transparent;
+  color: var(--muted);
+}
+button.ghost:hover {
+  color: var(--fg);
+  background: #1e232c;
+}
+button.primary {
+  background: #1d3a4d;
+  border-color: #2c5a75;
+}
+button.primary:hover {
+  background: #234a61;
+}
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+.mg-nav button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* --------------------------------------------------------------- banner */
+
+.mg-banner {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.mg-banner .b-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+.mg-banner .b-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.mg-banner.ok .b-title {
+  color: var(--ok);
+}
+
+/* --------------------------------------------------------------- modals */
+
+dialog {
+  background: var(--card);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0;
+  max-width: 640px;
+  width: calc(100vw - 48px);
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+.dlg-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dlg-body h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+.dlg-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.field input,
+.field select,
+.field textarea {
+  background: #232a36;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.field textarea {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+  resize: vertical;
+  width: 100%;
+}
+.hint {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 4px 0;
+}
+.hint.err {
+  color: var(--bad);
+}
+
+/* -------------------------------------------------------- history list */
+
+.hist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.hist-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+}
+.hist-item .msg {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hist-item .meta {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------- events panel */
+
+.mg-events {
+  margin-top: 16px;
+}
+.mg-events > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 2px;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mg-events > summary::-webkit-details-marker {
+  display: none;
+}
+.mg-events > summary::before {
+  content: "▾";
+  color: var(--muted);
+  font-size: 11px;
+}
+.ev-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+.ev-row {
+  display: flex;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  align-items: baseline;
+}
+.ev-row:nth-child(odd) {
+  background: #1a1e26;
+}
+.ev-row b {
+  font-weight: 600;
+}
+.ev-row .meta {
+  color: var(--muted);
+  font-size: 11px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.ev-row .res-ok {
+  color: var(--ok);
+}
+.ev-row .res-bad {
+  color: var(--bad);
+}
+
+/* ---------------------------------------------------------------- toast */
+
+.mg-toast {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #1e232c;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 13px;
+  max-width: 80vw;
+  z-index: 40;
+}
+.mg-toast.err {
+  border-color: #5a3434;
+  color: var(--bad);
+}
+
+/* ------------------------------------------------------------ responsive */
+
+@media (max-width: 760px) {
+  .mg-app {
+    grid-template-columns: 1fr;
+  }
+  .mg-side {
+    flex-direction: row;
+    align-items: center;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 10px 12px;
+  }
+  .mg-nav {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .mg-side-foot {
+    display: none;
+  }
+}

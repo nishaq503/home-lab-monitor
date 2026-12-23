@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use home_lab_monitor::{
-    archive, collector, config, delivery, hub, server, shell, storage_box, store,
+    archive, collector, config, delivery, hub, manage, server, shell, storage_box, store,
 };
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -295,6 +295,15 @@ fn start_backend(
     // Hub UI binding (#92): an exposed bind demands the HTTP Basic
     // credential from the 0600 store (ADR-0007).
     let basic = crate::basic_credential(&cfg.host, cfg.port)?;
+    // Management plane (#106): the verb/config/download orchestration
+    // the management surface drives; the target registry stays empty
+    // until hub-assisted provisioning (#31) lands.
+    let manage = Arc::new(manage::ManageApi::open(
+        Arc::clone(&store),
+        &config::config_dir().ok_or("no platform config dir")?,
+        cfg.config_history_repo.as_deref(),
+        manage::box_target(cfg),
+    ));
     let server = server::Server::bind(
         &cfg.host,
         cfg.port,
@@ -302,6 +311,7 @@ fn start_backend(
         poller,
         Arc::clone(hub_ctx),
         basic,
+        Some(manage),
     )?;
     // Node-push ingest (#83): inert unless hub_url is configured —
     // outbound-only; the pusher opens no listener.

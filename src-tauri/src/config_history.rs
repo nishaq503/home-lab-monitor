@@ -43,6 +43,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::audit::{AuditedVerbs, Surface};
@@ -52,7 +53,7 @@ use crate::ssh::SshTarget;
 use crate::store::Store;
 
 /// The GitHub Contents API root.
-const DEFAULT_API_BASE: &str = "https://api.github.com";
+pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 
 /// User-Agent the API requires (ureq's default satisfies GitHub, but a
 /// named agent keeps the traffic identifiable).
@@ -84,7 +85,7 @@ impl NodeVerbs for HubDispatcher {
 }
 
 /// The config file as the Node currently holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigRead {
     /// The file's drift hash (sha256, lowercase hex).
     pub hash: String,
@@ -95,7 +96,7 @@ pub struct ConfigRead {
 }
 
 /// One applied config edit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigWrite {
     /// The new drift hash the Node reported.
     pub hash: String,
@@ -106,7 +107,7 @@ pub struct ConfigWrite {
 }
 
 /// One history-repo commit, parsed from its message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitEntry {
     /// The commit sha.
     pub sha: String,
@@ -127,7 +128,7 @@ pub struct CommitEntry {
 }
 
 /// One rollback: what was re-applied and whether the Engine restarted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RollbackReport {
     /// The drift hash the Node reported after the re-apply.
     pub hash: String,

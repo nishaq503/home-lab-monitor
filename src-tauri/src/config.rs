@@ -213,6 +213,11 @@ pub struct Config {
     /// Archive config (`[archive]`, #102): the Node-side automatic
     /// archive bound + box designation; inert by default.
     pub archive: ArchiveConfig,
+    /// Config-history repo (`[config_history] repo`, #106): the
+    /// fleet-wide GitHub repo (owner/repo) every config change commits
+    /// to (#80); `None` leaves the config-history surface refusing
+    /// honestly until the operator sets it.
+    pub config_history_repo: Option<String>,
 }
 
 /// Storage box designation (spec #57 §Hub, ADR-0005): one
@@ -398,6 +403,22 @@ pub fn resolve(
     let storage_box = resolve_storage_box(file.storage_box.as_ref(), &mut warnings)?;
     // Archive (#102): the Node-side bound + box designation.
     let archive = resolve_archive(file.archive.as_ref(), &mut warnings)?;
+    // Config history (#80/#106): the fleet-wide repo the management
+    // surface commits config changes to.
+    let config_history_repo = file
+        .config_history
+        .as_ref()
+        .and_then(|s| s.repo.as_deref())
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+        .map(|repo| {
+            if !repo.contains('/') {
+                warnings.push(format!(
+                    "config_history.repo {repo:?} is not owner/repo shaped; the GitHub API will refuse the commits"
+                ));
+            }
+            repo.to_owned()
+        });
     let legacy_keys = file.engine.is_some() || file.basalt_url.is_some();
     let mut engines = match file.engines.as_deref() {
         // A storage-only Node is legitimate (spec #57 §Hub Node
@@ -680,6 +701,7 @@ pub fn resolve(
             delivery,
             storage_box,
             archive,
+            config_history_repo,
         },
         warnings,
         non_loopback_host,
@@ -1435,6 +1457,7 @@ struct FileConfig {
     delivery: Option<DeliveryFileSection>,
     storage_box: Option<StorageBoxFileSection>,
     archive: Option<ArchiveFileSection>,
+    config_history: Option<ConfigHistoryFileSection>,
 }
 
 /// One `[[engines]]` table: `id` and `url` both required, unknown keys
@@ -1495,6 +1518,14 @@ struct ArchiveFileSection {
     box_node: Option<String>,
     box_addr: Option<String>,
     box_user: Option<String>,
+}
+
+/// One `[config_history]` table (#106): every key optional, unknown
+/// keys rejected (the whole file degrades like any malformed one).
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigHistoryFileSection {
+    repo: Option<String>,
 }
 
 /// One `[alerts.<rule>]` table: every key optional (a missing key takes
@@ -1786,10 +1817,52 @@ mod tests {
                     url: None,
                     archive_dir: None,
                 },
+                config_history_repo: None,
             }
         );
         assert!(r.warnings.is_empty());
         assert!(!r.non_loopback_host);
+    }
+
+    #[test]
+    fn config_history_repo_parses_empty_drops_and_malformed_warns() {
+        let d = defaults();
+        // Absent → None: the history routes refuse honestly.
+        let r = resolve(Some("node_name = \"x\""), &Flags::default(), &d).expect("resolve");
+        assert_eq!(r.config.config_history_repo, None);
+        // Set → kept.
+        let r = resolve(
+            Some("[config_history]\nrepo = \"nishaq503/configs\"\n"),
+            &Flags::default(),
+            &d,
+        )
+        .expect("resolve");
+        assert_eq!(
+            r.config.config_history_repo.as_deref(),
+            Some("nishaq503/configs")
+        );
+        assert!(r.warnings.is_empty());
+        // Whitespace-only → None (inert, not an empty repo).
+        let r = resolve(
+            Some("[config_history]\nrepo = \"  \"\n"),
+            &Flags::default(),
+            &d,
+        )
+        .expect("resolve");
+        assert_eq!(r.config.config_history_repo, None);
+        // Not owner/repo shaped → kept, with a warning.
+        let r = resolve(
+            Some("[config_history]\nrepo = \"justone\"\n"),
+            &Flags::default(),
+            &d,
+        )
+        .expect("resolve");
+        assert_eq!(r.config.config_history_repo.as_deref(), Some("justone"));
+        assert!(
+            r.warnings.iter().any(|w| w.contains("owner/repo")),
+            "{:?}",
+            r.warnings
+        );
     }
 
     #[test]

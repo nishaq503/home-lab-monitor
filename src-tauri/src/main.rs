@@ -8,8 +8,8 @@
 mod gui;
 
 use home_lab_monitor::{
-    archive, bridge, collector, config, delivery, hub, interaction, routing, secrets, server,
-    slack, storage_box, store,
+    archive, bridge, collector, config, delivery, hub, interaction, manage, routing, secrets,
+    server, slack, storage_box, store,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -130,6 +130,15 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // Hub UI binding (#92): a non-loopback bind demands HTTP Basic; the
     // credential loads or generates in the 0600 store (ADR-0007).
     let basic = basic_credential(&cfg.host, cfg.port)?;
+    // Management plane (#106): the verb/config/download orchestration
+    // the management surface drives; the target registry stays empty
+    // until hub-assisted provisioning (#31) lands.
+    let manage = Arc::new(manage::ManageApi::open(
+        Arc::clone(&store),
+        &config::config_dir().ok_or("no platform config dir")?,
+        cfg.config_history_repo.as_deref(),
+        manage::box_target(cfg),
+    ));
     let server = server::Server::bind(
         &cfg.host,
         cfg.port,
@@ -137,6 +146,7 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         poller,
         Arc::clone(&hub_ctx),
         basic,
+        Some(manage),
     )?;
     // Node-push ingest (#83): inert unless hub_url is configured —
     // outbound-only; the pusher opens no listener.
