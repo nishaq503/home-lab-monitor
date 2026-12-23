@@ -58,9 +58,13 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
     }
 
-    // Hub ingest context (#83): presence signals + the default flush
-    // interval, shared by the server and the window focus signal.
-    let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s));
+    // Hub ingest context (#83, #91): presence signals + the default
+    // flush interval, the pairing registry, shared by the server and
+    // the window focus signal.
+    let hub_ctx = Arc::new(hub::HubContext::new(
+        cfg.flush_interval_s,
+        hub::TokenRegistry::open_default(),
+    ));
 
     // First-run gate (ADR-0003): the wizard runs exactly when no config
     // file exists; skipping it writes the defaults and takes the same
@@ -101,7 +105,9 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
             wizard_finish,
             settings_load,
             settings_save,
-            settings_set_autostart
+            settings_set_autostart,
+            pairing_list,
+            pairing_mint
         ])
         .setup(move |app| {
             if wizard {
@@ -604,6 +610,30 @@ fn settings_set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), St
     } else {
         manager.disable().map_err(|e| e.to_string())
     }
+}
+
+/// Pairing listing for the settings window (#91): minted tokens with
+/// their Node pins (null until the first ingest pins one).
+#[tauri::command]
+fn pairing_list(app: tauri::AppHandle) -> Result<Value, String> {
+    let hub = app.state::<Arc<hub::HubContext>>().inner().clone();
+    let tokens = hub
+        .registry()
+        .records()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| json!({ "token": r.token.expose(), "node": r.node }))
+        .collect::<Vec<_>>();
+    Ok(json!({ "tokens": tokens }))
+}
+
+/// Mint a per-Node ingest token (#91): the user pastes it into the
+/// Node's `hub_token` config; the Hub pins token ↔ Node name on first
+/// ingest and refuses mismatches.
+#[tauri::command]
+fn pairing_mint(app: tauri::AppHandle) -> Result<Value, String> {
+    let hub = app.state::<Arc<hub::HubContext>>().inner().clone();
+    Ok(json!({ "token": hub.registry().mint().map_err(|e| e.to_string())?.expose() }))
 }
 
 /// Basalt liveness line for the tray menu, from the `/api/snapshot`

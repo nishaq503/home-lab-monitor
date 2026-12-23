@@ -10,16 +10,23 @@
 //! Hub cannot declare presence. Batches merge idempotently keyed
 //! `(node, engine, ts)` (the store's upsert).
 //!
-//! Token pinning (token ↔ Node name, first-ingest rejection) is #91's
-//! pairing; the wire contract is fixed here: the Node presents
-//! `Authorization: Bearer <token>` when configured, the Hub enforces
-//! when #91 lands.
+//! Pairing (#91, spec #57 §Hub): the Hub mints a per-Node token (the
+//! settings UI and `POST /api/pairing/mint`); the user pastes it into
+//! the Node's `hub_token` config; the Node presents it as
+//! `Authorization: Bearer <token>` (the wire contract fixed by the
+//! pusher); the Hub pins token ↔ Node name on first ingest and refuses
+//! mismatches. The registry is one 0600 file in the Hub secrets store
+//! (ADR-0007) and rides the `/api/snapshot` `pairing` payload — the
+//! box sync data path (#93's push consumes it).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::config;
+use crate::secrets::{self, Secret, SecretError};
 use crate::store::{Store, Tick};
 use serde::{Deserialize, Serialize};
 
@@ -95,28 +102,38 @@ impl Presence {
     }
 }
 
-/// Hub-side ingest context shared by the server: presence signals plus
-/// the configured default flush interval the ingest responses carry when
-/// presence is absent.
+/// Hub-side ingest context shared by the server: presence signals, the
+/// configured default flush interval the ingest responses carry when
+/// presence is absent, and the pairing registry (#91).
 #[derive(Debug)]
 pub struct HubContext {
     presence: Presence,
     default_flush_s: f64,
+    registry: TokenRegistry,
 }
 
 impl HubContext {
     /// Context for a Hub whose configured default flush interval is
-    /// `default_flush_s` (config `flush_interval_s`).
-    pub fn new(default_flush_s: f64) -> Self {
+    /// `default_flush_s` (config `flush_interval_s`) and whose pairing
+    /// registry is `registry`.
+    pub fn new(default_flush_s: f64, registry: TokenRegistry) -> Self {
         Self {
             presence: Presence::default(),
             default_flush_s,
+            registry,
         }
     }
 
     /// The presence signals (gui.rs focus, server.rs loopback fetches).
     pub fn presence(&self) -> &Presence {
         &self.presence
+    }
+
+    /// The pairing registry: token mint + first-ingest pin decisions
+    /// (#91), shared by the ingest route, the mint route, and the
+    /// snapshot payload.
+    pub fn registry(&self) -> &TokenRegistry {
+        &self.registry
     }
 
     /// The interval directive an ingest response carries now: 1 Hz while
@@ -128,6 +145,219 @@ impl HubContext {
             self.default_flush_s
         }
     }
+}
+
+/// Registry file name under the Hub secrets dir (`hub/pairing.json`).
+const REGISTRY_FILE: &str = "pairing.json";
+
+/// One pairing registry record: a minted ingest token and its Node
+/// pin — `None` until the first ingest pins it (#91).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingRecord {
+    /// The minted token: redacted `Debug`, [`Secret::expose`] is the
+    /// only plaintext path (ADR-0007 leak prevention).
+    pub token: Secret,
+    /// The Node name pinned on first ingest, `None` while unpinned.
+    pub node: Option<String>,
+}
+
+/// What the registry decided about an ingest's bearer token + Node
+/// name (#91).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthDecision {
+    /// The token is pinned to this exact Node name.
+    Accepted,
+    /// First ingest for this token: just pinned to the Node name.
+    Pinned,
+    /// The token was never minted (or no longer exists).
+    UnknownToken,
+    /// The token is pinned to a different Node name.
+    Mismatch,
+}
+
+/// Hub-side pairing registry (#91, spec #57 §Hub): minted per-Node
+/// ingest tokens and their first-ingest pins, persisted as one 0600
+/// JSON file in the Hub secrets store (ADR-0007).
+///
+/// Stateless between operations — every op reads the file, decides,
+/// and writes back under the lock — so a restart picks pins up with
+/// no cache to invalidate, and concurrent server threads serialize.
+///
+/// No platform config dir means no registry: minting refuses, ingest
+/// fails closed (a token nothing can verify), and the snapshot's
+/// `pairing` payload reads empty.
+#[derive(Debug)]
+pub struct TokenRegistry {
+    /// `None` when the platform provides no config dir.
+    path: Option<PathBuf>,
+    lock: Mutex<()>,
+}
+
+impl TokenRegistry {
+    /// Registry under the platform config dir's Hub secrets store.
+    pub fn open_default() -> Self {
+        Self {
+            path: config::secrets_dir().map(|dir| dir.join("hub").join(REGISTRY_FILE)),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Registry at `path` — the file is created on first write
+    /// (tests; the production path comes from [`TokenRegistry::open_default`]).
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Mint a fresh per-Node token: 32 random bytes, hex (64 chars),
+    /// unpinned until its first ingest. The return value is the token's
+    /// only exposure — the user pastes it into the Node's `hub_token`
+    /// config (spec #57 §Hub pairing).
+    pub fn mint(&self) -> Result<Secret, SecretError> {
+        let _guard = Self::lock(&self.lock);
+        let mut records = Self::read(&self.path)?;
+        let token = loop {
+            let token = random_token();
+            if !records.iter().any(|r| r.token.expose() == token) {
+                break Secret::new(token);
+            }
+        };
+        records.push(PairingRecord {
+            token: token.clone(),
+            node: None,
+        });
+        Self::write(&self.path, &records)?;
+        Ok(token)
+    }
+
+    /// Decide an ingest's bearer token against the registry: an unknown
+    /// token is refused; the first ingest for a minted token pins it to
+    /// the Node name; a later ingest under a different name is a
+    /// mismatch (spec #57: "rejects mismatches").
+    pub fn authenticate(&self, token: &str, node: &str) -> Result<AuthDecision, SecretError> {
+        let _guard = Self::lock(&self.lock);
+        let mut records = Self::read(&self.path)?;
+        let Some(record) = records.iter_mut().find(|r| r.token.expose() == token) else {
+            return Ok(AuthDecision::UnknownToken);
+        };
+        match record.node.as_deref() {
+            None => {
+                record.node = Some(node.to_owned());
+                Self::write(&self.path, &records)?;
+                Ok(AuthDecision::Pinned)
+            }
+            Some(pinned) if pinned == node => Ok(AuthDecision::Accepted),
+            Some(_) => Ok(AuthDecision::Mismatch),
+        }
+    }
+
+    /// Every record in insertion order — the snapshot's `pairing`
+    /// payload (the box sync data path, #93) and the settings listing.
+    /// A registry with no path reads empty; a refused read is an error
+    /// (the snapshot must not silently drop pins).
+    pub fn records(&self) -> Result<Vec<PairingRecord>, SecretError> {
+        let _guard = Self::lock(&self.lock);
+        Self::read(&self.path)
+    }
+
+    /// Read the registry file; absent file = empty.
+    fn read(path: &Option<PathBuf>) -> Result<Vec<PairingRecord>, SecretError> {
+        let Some(path) = path else {
+            return Ok(Vec::new());
+        };
+        let Some(text) = secrets::read_file(path)? else {
+            return Ok(Vec::new());
+        };
+        let file_records: Vec<FileRecord> =
+            serde_json::from_str(&text).map_err(|e| SecretError::Corrupt {
+                path: path.clone(),
+                reason: e.to_string(),
+            })?;
+        Ok(file_records
+            .into_iter()
+            .map(|r| PairingRecord {
+                token: Secret::new(r.token),
+                node: r.node,
+            })
+            .collect())
+    }
+
+    /// Write the registry file (0600, ADR-0007); a registry with no
+    /// path refuses — the platform provides no config dir.
+    fn write(path: &Option<PathBuf>, records: &[PairingRecord]) -> Result<(), SecretError> {
+        let Some(path) = path else {
+            return Err(SecretError::NoConfigDir);
+        };
+        let file_records: Vec<FileRecord> = records
+            .iter()
+            .map(|r| FileRecord {
+                token: r.token.expose().to_owned(),
+                node: r.node.clone(),
+            })
+            .collect();
+        let text = serde_json::to_string(&file_records).map_err(|e| SecretError::Corrupt {
+            path: path.clone(),
+            reason: e.to_string(),
+        })?;
+        secrets::write_file(path, "pairing registry", &text)
+    }
+
+    /// Lock the registry mutex, recovering from a poisoned lock: every
+    /// op re-reads the file under the lock, so a panic mid-op cannot
+    /// leave stale in-memory state — a poisoned lock must not take the
+    /// server down.
+    fn lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The registry file's record shape: the token as plaintext (the file
+/// itself is 0600, ADR-0007) plus the Node pin.
+#[derive(Debug, Serialize, Deserialize)]
+struct FileRecord {
+    token: String,
+    #[serde(default)]
+    node: Option<String>,
+}
+
+/// A fresh token: 32 random bytes, hex (64 chars).
+///
+/// shortcut: non-Unix platforms (and an unreadable /dev/urandom) fall
+/// back to a sha2 mix of clock + pid + counter + stack address — not a
+/// CSPRNG; an attacker who knows the mint instant could brute-force
+/// online (spec #57 has no rate limits). Upgrade when declaring a
+/// CSPRNG dependency (e.g. getrandom) is acceptable.
+fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if std::fs::File::open("/dev/urandom").is_ok_and(|mut f| f.read_exact(&mut bytes).is_ok()) {
+            return hex(&bytes);
+        }
+        tracing::warn!("/dev/urandom unreadable; minting with hashed entropy");
+    }
+    use sha2::{Digest, Sha256};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seed = format!(
+        "{nanos}:{}:{}:{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        bytes.as_ptr() as usize
+    );
+    bytes.copy_from_slice(&Sha256::digest(seed.as_bytes()));
+    hex(&bytes)
+}
+
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Why a push flush failed.
@@ -368,7 +598,9 @@ mod tests {
 
     #[test]
     fn directive_is_one_hertz_under_presence_and_the_default_otherwise() {
-        let hub = HubContext::new(30.0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = TokenRegistry::open(dir.path().join("pairing.json"));
+        let hub = HubContext::new(30.0, registry);
         assert_eq!(hub.directive_s(), 30.0);
         hub.presence().set_focused(true);
         assert_eq!(hub.directive_s(), 1.0);
@@ -594,5 +826,79 @@ mod tests {
             "expected the adopted directive cadence, saw {count} flushes"
         );
         drop(dir);
+    }
+
+    // ---- #91 pairing: the token registry ----
+
+    #[test]
+    fn mint_produces_an_unpinned_hex_token_and_persists_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pairing.json");
+        let registry = TokenRegistry::open(&path);
+        let token = registry.mint().expect("mint");
+        let exposed = token.expose();
+        assert_eq!(exposed.len(), 64);
+        assert!(exposed.chars().all(|c| c.is_ascii_hexdigit()));
+        // Unpinned until the first ingest pins it.
+        let records = registry.records().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].token.expose(), exposed);
+        assert_eq!(records[0].node, None);
+        // The store file is 0600 (ADR-0007).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A fresh registry over the same file sees the token.
+        let reopened = TokenRegistry::open(&path);
+        assert_eq!(reopened.records().expect("records").len(), 1);
+    }
+
+    #[test]
+    fn first_ingest_pins_the_token_and_mismatches_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pairing.json");
+        let registry = TokenRegistry::open(&path);
+        let token = registry.mint().expect("mint").expose().to_owned();
+        // A token that was never minted: refused.
+        assert_eq!(
+            registry.authenticate("nope", "gpu-box").expect("auth"),
+            AuthDecision::UnknownToken
+        );
+        // First ingest with the minted token pins token ↔ Node name.
+        assert_eq!(
+            registry.authenticate(&token, "gpu-box").expect("auth"),
+            AuthDecision::Pinned
+        );
+        // The same Node again: accepted; the record carries the pin.
+        assert_eq!(
+            registry.authenticate(&token, "gpu-box").expect("auth"),
+            AuthDecision::Accepted
+        );
+        assert_eq!(
+            registry.records().expect("records")[0].node.as_deref(),
+            Some("gpu-box")
+        );
+        // A different Node claiming the pinned token: mismatch.
+        assert_eq!(
+            registry.authenticate(&token, "laptop").expect("auth"),
+            AuthDecision::Mismatch
+        );
+        // The pin survives a restart: the file-backed registry decides
+        // the same ways.
+        let reopened = TokenRegistry::open(&path);
+        assert_eq!(
+            reopened.authenticate(&token, "gpu-box").expect("auth"),
+            AuthDecision::Accepted
+        );
+        assert_eq!(
+            reopened.authenticate(&token, "laptop").expect("auth"),
+            AuthDecision::Mismatch
+        );
     }
 }

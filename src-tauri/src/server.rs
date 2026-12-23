@@ -29,7 +29,7 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpSe
 
 use crate::collector::Poller;
 use crate::config::is_loopback;
-use crate::hub::{HubContext, IngestBatch};
+use crate::hub::{AuthDecision, HubContext, IngestBatch};
 use crate::store::{Store, Tick, now_secs};
 
 /// Python era's `server_version`: every response identifies the monitor.
@@ -168,14 +168,17 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller, hub: &Hu
         None => (url.as_str(), None),
     };
     let response = match *request.method() {
-        Method::Get => route_get(path, query, store, poller),
+        Method::Get => route_get(path, query, store, poller, hub),
         Method::Post => {
             // Python-era do_POST reads body before dispatching:
             // malformed body is 400 even on unknown route.
             let mut body = Vec::new();
             let _ = request.as_reader().read_to_end(&mut body);
             if path == "/api/ingest" {
-                route_ingest(&body, store, hub)
+                // Pairing (#91): the bearer header gates the batch.
+                route_ingest(&body, store, hub, request_header(&request, "authorization"))
+            } else if path == "/api/pairing/mint" {
+                route_mint(hub)
             } else {
                 route_post(&body, path, store)
             }
@@ -248,9 +251,15 @@ fn origin_allowed(origin: &str, host: &str) -> bool {
 /// `lstrip("/")`-ed paths under `web/` on disk behind traversal guard; here
 /// asset map is embedded, so guard is structural — name must match embedded
 /// file exactly, nothing read from disk.
-fn route_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) -> ResponseBox {
+fn route_get(
+    path: &str,
+    query: Option<&str>,
+    store: &Store,
+    poller: &Poller,
+    hub: &HubContext,
+) -> ResponseBox {
     if path.starts_with("/api/") {
-        return api_get(path, query, store, poller);
+        return api_get(path, query, store, poller, hub);
     }
     let name = if path == "/" {
         "index.html"
@@ -267,9 +276,15 @@ fn route_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) ->
 /// `Ok` becomes 200 JSON body, `Err` frozen 500 error shape. Unknown
 /// `/api/*` path is 404, never 500 — matching Python's dispatch, where
 /// 404 `else` sits outside `try` that maps exceptions to 500.
-fn api_get(path: &str, query: Option<&str>, store: &Store, poller: &Poller) -> ResponseBox {
+fn api_get(
+    path: &str,
+    query: Option<&str>,
+    store: &Store,
+    poller: &Poller,
+    hub: &HubContext,
+) -> ResponseBox {
     match path {
-        "/api/snapshot" => finish(snapshot_value(store, poller)),
+        "/api/snapshot" => finish(snapshot_value(store, poller, hub)),
         "/api/history" => finish(history_value(query, store)),
         "/api/turns" => finish(turns_value(query, store)),
         "/api/db" => finish(db_value(store)),
@@ -285,7 +300,7 @@ fn finish(result: Result<Value, String>) -> ResponseBox {
     }
 }
 
-fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
+fn snapshot_value(store: &Store, poller: &Poller, hub: &HubContext) -> Result<Value, String> {
     // `tick` keeps its frozen meaning — the primary (first configured)
     // Engine's latest tick; the additive engine-keyed `ticks` map
     // (ADR-0005, spec #66) carries every Engine's latest, null where an
@@ -310,6 +325,15 @@ fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
     let recent = store
         .recent_alerts(ALERT_FEED_LIMIT)
         .map_err(|e| e.to_string())?;
+    // Pairing (#91): the pinned registry rides the snapshot — the box
+    // sync data path (#93's push consumes it).
+    let pairing: Vec<Value> = hub
+        .registry()
+        .records()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| json!({ "token": r.token.expose(), "node": r.node }))
+        .collect();
     Ok(json!({
         "now": now_secs(),
         "monitor": poller.snapshot(),
@@ -323,6 +347,7 @@ fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
             "ongoing": to_value(ongoing)?,
             "recent": to_value(recent)?,
         }),
+        "pairing": pairing,
     }))
 }
 
@@ -423,16 +448,23 @@ struct PruneBody {
     before: f64,
 }
 
-/// Hub ingest (#83, ADR-0005): a Node's pushed tick batch merges keyed
-/// `(node, engine, ts)` — replaying a batch replaces rows in place, never
-/// duplicates — and the response piggybacks the flush-interval directive:
-/// 1 Hz while the Hub detects physical presence, the configured default
-/// otherwise.
+/// Hub ingest (#83, ADR-0005; pairing #91): a Node's pushed tick batch
+/// merges keyed `(node, engine, ts)` — replaying a batch replaces rows
+/// in place, never duplicates — and the response piggybacks the
+/// flush-interval directive: 1 Hz while the Hub detects physical
+/// presence, the configured default otherwise.
 ///
-/// shortcut: the token is not validated yet — #91's pairing pins
-/// token ↔ Node name and adds the rejection here; the wire contract
+/// Pairing (#91): the bearer token gates the merge — missing or
+/// malformed is 401; the registry refuses unknown tokens (401) and
+/// pins-to-another-Node mismatches (403); the first ingest for a
+/// minted token pins it to the batch's Node name. The wire contract
 /// (`Authorization: Bearer <token>`) is fixed by the Node pusher.
-fn route_ingest(body: &[u8], store: &Store, hub: &HubContext) -> ResponseBox {
+fn route_ingest(body: &[u8], store: &Store, hub: &HubContext, auth: Option<&str>) -> ResponseBox {
+    // Pairing first: an unpaired caller does not drive parsing.
+    let token = match auth.and_then(bearer_token) {
+        Some(token) => token,
+        None => return error_response("ingest: bearer token required", 401),
+    };
     let batch: IngestBatch = match serde_json::from_slice(body) {
         Ok(batch) => batch,
         Err(e) => return error_response(&format!("ingest batch: {e}"), 400),
@@ -450,6 +482,18 @@ fn route_ingest(body: &[u8], store: &Store, hub: &HubContext) -> ResponseBox {
             return error_response("ingest batch: tick ts must be positive and finite", 400);
         }
     }
+    // Pairing decision: unknown token and mismatch refused; the first
+    // ingest for a minted token pins it to the batch's Node name.
+    match hub.registry().authenticate(token, &batch.node) {
+        Ok(AuthDecision::Accepted | AuthDecision::Pinned) => {}
+        Ok(AuthDecision::UnknownToken) => {
+            return error_response("ingest: unknown token", 401);
+        }
+        Ok(AuthDecision::Mismatch) => {
+            return error_response("ingest: token is pinned to another Node", 403);
+        }
+        Err(e) => return error_response(&format!("ingest: pairing registry: {e}"), 500),
+    }
     // Merge per Engine; the store's upsert makes replay idempotent.
     let mut grouped: BTreeMap<&str, Vec<Tick>> = BTreeMap::new();
     for ingest in &batch.ticks {
@@ -464,6 +508,30 @@ fn route_ingest(body: &[u8], store: &Store, hub: &HubContext) -> ResponseBox {
         }
     }
     json_response(&json!({ "flush_interval_s": hub.directive_s() }), 200)
+}
+
+/// `Authorization: Bearer <token>` → the token; anything else (no
+/// space, wrong scheme, empty token) is `None`. The scheme is
+/// case-insensitive per HTTP auth convention.
+fn bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() { None } else { Some(token) }
+}
+
+/// Pairing mint (#91): a fresh per-Node token for the user to paste
+/// into the Node's `hub_token` config. Today's protection is the
+/// Host/Origin gate (#58); #92 adds Basic on non-loopback paths. A
+/// failure is a store fault — the route takes no client input — so
+/// 500, not the POST routes' usual 400.
+fn route_mint(hub: &HubContext) -> ResponseBox {
+    match hub.registry().mint() {
+        Ok(token) => json_response(&json!({ "token": token.expose() }), 200),
+        Err(e) => error_response(&format!("pairing mint: {e}"), 500),
+    }
 }
 
 /// Python-era suffix → content-type table; unmapped suffixes are
@@ -534,6 +602,8 @@ mod tests {
         store: Arc<Store>,
         /// The ingest context: presence signals the tests drive.
         hub: Arc<HubContext>,
+        /// A minted pairing token (#91): the fixture's ingest bearer.
+        token: String,
         _dir: tempfile::TempDir,
     }
 
@@ -552,7 +622,9 @@ mod tests {
             1.0,
             crate::rules::AlertsConfig::with_defaults(),
         ));
-        let hub = Arc::new(HubContext::new(30.0));
+        let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
+        let hub = Arc::new(HubContext::new(30.0, registry));
+        let token = hub.registry().mint().expect("mint").expose().to_owned();
         let server =
             Server::bind("127.0.0.1", 0, store.clone(), poller, Arc::clone(&hub)).expect("bind");
         let port = server.local_addr().expect("local addr").port();
@@ -563,6 +635,7 @@ mod tests {
             port,
             store,
             hub,
+            token,
             _dir: dir,
         }
     }
@@ -607,6 +680,26 @@ mod tests {
             port,
             &format!(
                 "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    }
+
+    /// One ingest POST (#91): optional `Authorization: Bearer` header —
+    /// `None` exercises the unauthenticated path, an empty string the
+    /// malformed one.
+    fn post_ingest(
+        port: u16,
+        body: &str,
+        token: Option<&str>,
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let auth = token
+            .map(|t| format!("\r\nAuthorization: Bearer {t}"))
+            .unwrap_or_default();
+        exchange(
+            port,
+            &format!(
+                "POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json{auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -1107,8 +1200,14 @@ mod tests {
 
     /// One ingest batch body: `ts` stamped ticks for the fixture Node.
     fn ingest_body(ts: f64) -> String {
+        ingest_body_as("test-node", ts)
+    }
+
+    /// One ingest batch body naming an arbitrary Node (#91 pairing
+    /// tests: pin, mismatch, unknown name).
+    fn ingest_body_as(node: &str, ts: f64) -> String {
         json!({
-            "node": "test-node",
+            "node": node,
             "ticks": [
                 { "engine": "basalt", "tick": { "ts": ts, "gpu_util": 0.5 } },
                 { "engine": "basalt", "tick": { "ts": ts + 1.0 } },
@@ -1128,14 +1227,14 @@ mod tests {
     fn ingest_merges_a_pushed_batch_and_answers_the_directive() {
         let f = fixture();
         let body = ingest_body(100.0);
-        let (status, _, resp) = post(f.port, "/api/ingest", &body);
+        let (status, _, resp) = post_ingest(f.port, &body, Some(&f.token));
         assert_eq!(status, 200);
         // No presence yet: the configured default rides the response.
         assert_eq!(directive_of(&resp), Some(30.0));
         // The batch merged keyed (node, engine, ts)...
         assert_eq!(f.store.db_info().expect("db info").ticks, 2);
         // ...and replaying it is idempotent: rows replace, never duplicate.
-        let (status, _, resp) = post(f.port, "/api/ingest", &body);
+        let (status, _, resp) = post_ingest(f.port, &body, Some(&f.token));
         assert_eq!(status, 200);
         assert_eq!(directive_of(&resp), Some(30.0));
         assert_eq!(f.store.db_info().expect("db info").ticks, 2);
@@ -1146,7 +1245,7 @@ mod tests {
         let f = fixture();
         // Focused window: the 1 Hz presence directive.
         f.hub.presence().set_focused(true);
-        let (_, _, resp) = post(f.port, "/api/ingest", &ingest_body(100.0));
+        let (_, _, resp) = post_ingest(f.port, &ingest_body(100.0), Some(&f.token));
         assert_eq!(directive_of(&resp), Some(1.0));
         // Unfocused, but a loopback UI client fetched within the window:
         // still 1 Hz. (The ingest POSTs themselves never count — they
@@ -1154,46 +1253,117 @@ mod tests {
         f.hub.presence().set_focused(false);
         let (status, _, _) = get(f.port, "/api/snapshot");
         assert_eq!(status, 200);
-        let (_, _, resp) = post(f.port, "/api/ingest", &ingest_body(200.0));
+        let (_, _, resp) = post_ingest(f.port, &ingest_body(200.0), Some(&f.token));
         assert_eq!(directive_of(&resp), Some(1.0));
     }
 
     #[test]
     fn ingest_refuses_malformed_batches() {
         let f = fixture();
-        let (status, _, _) = post(f.port, "/api/ingest", "not json");
+        let (status, _, _) = post_ingest(f.port, "not json", Some(&f.token));
         assert_eq!(status, 400);
-        let (status, _, _) = post(f.port, "/api/ingest", r#"{"node": "  ", "ticks": []}"#);
+        let (status, _, _) = post_ingest(f.port, r#"{"node": "  ", "ticks": []}"#, Some(&f.token));
         assert_eq!(status, 400);
-        let (status, _, _) = post(
+        let (status, _, _) = post_ingest(
             f.port,
-            "/api/ingest",
             r#"{"node": "n", "ticks": [{"engine": " ", "tick": {"ts": 5}}]}"#,
+            Some(&f.token),
         );
         assert_eq!(status, 400);
         // A missing or non-positive `ts` fails validation (the serde
         // default is 0.0, refused here).
-        let (status, _, _) = post(
+        let (status, _, _) = post_ingest(
             f.port,
-            "/api/ingest",
             r#"{"node": "n", "ticks": [{"engine": "basalt", "tick": {"ts": 0}}]}"#,
+            Some(&f.token),
         );
         assert_eq!(status, 400);
-        let (status, _, _) = post(
+        let (status, _, _) = post_ingest(
             f.port,
-            "/api/ingest",
             r#"{"node": "n", "ticks": [{"engine": "basalt", "tick": {}}]}"#,
+            Some(&f.token),
         );
         assert_eq!(status, 400);
         // Additive tolerance: unknown tick fields are ignored, known
         // missing gauge fields store as NULL.
-        let (status, _, resp) = post(
+        let (status, _, resp) = post_ingest(
             f.port,
-            "/api/ingest",
             r#"{"node": "test-node", "ticks": [{"engine": "basalt", "tick": {"ts": 5}, "extra": 1}]}"#,
+            Some(&f.token),
         );
         assert_eq!(status, 200);
         assert!(directive_of(&resp).is_some());
         assert_eq!(f.store.db_info().expect("db info").ticks, 1);
+    }
+
+    #[test]
+    fn ingest_requires_a_paired_bearer_token() {
+        let f = fixture();
+        let body = ingest_body(100.0);
+        // No Authorization header: refused, nothing merges.
+        let (status, _, _) = post_ingest(f.port, &body, None);
+        assert_eq!(status, 401);
+        // A token that was never minted: refused.
+        let (status, _, _) = post_ingest(f.port, &body, Some("forged"));
+        assert_eq!(status, 401);
+        // An empty bearer token: refused as malformed.
+        let (status, _, _) = post_ingest(f.port, &body, Some(""));
+        assert_eq!(status, 401);
+        assert_eq!(f.store.db_info().expect("db info").ticks, 0);
+    }
+
+    #[test]
+    fn mint_then_ingest_pins_the_token_and_refuses_a_mismatched_node() {
+        let f = fixture();
+        // Mint on the pairing surface (today Host/Origin-gated; #92
+        // adds Basic on non-loopback paths).
+        let (status, _, resp) = post(f.port, "/api/pairing/mint", "");
+        assert_eq!(status, 200);
+        let token: String = serde_json::from_slice::<Value>(&resp).expect("json")["token"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+        // The minted token pairs: first ingest pins token ↔ node name.
+        let (status, _, _) = post_ingest(f.port, &ingest_body(100.0), Some(&token));
+        assert_eq!(status, 200);
+        assert_eq!(f.store.db_info().expect("db info").ticks, 2);
+        // A second Node claiming the same token under its own name:
+        // mismatch refused, and its batch does not merge.
+        let (status, _, _) = post_ingest(f.port, &ingest_body_as("other-box", 300.0), Some(&token));
+        assert_eq!(status, 403);
+        assert_eq!(f.store.db_info().expect("db info").ticks, 2);
+        // The pinned registry rides the snapshot (the box sync data
+        // path, #93's push consumes it).
+        let (_, _, resp) = get(f.port, "/api/snapshot");
+        let v: Value = serde_json::from_slice(&resp).expect("json");
+        let pairing = v["pairing"].as_array().expect("pairing array");
+        let entry = pairing
+            .iter()
+            .find(|e| e["token"] == json!(token))
+            .expect("minted entry");
+        assert_eq!(entry["node"], json!("test-node"));
+        // The fixture's own token sits unpinned until its first ingest.
+        let fixture_entry = pairing
+            .iter()
+            .find(|e| e["token"] == json!(f.token))
+            .expect("fixture entry");
+        assert_eq!(fixture_entry["node"], json!(null));
+    }
+
+    #[test]
+    fn an_unknown_node_name_pins_on_its_first_ingest() {
+        let f = fixture();
+        // A Node name the Hub has never seen pins on first ingest —
+        // pairing is the only Node gate (spec #57: no Node registry).
+        let (status, _, _) =
+            post_ingest(f.port, &ingest_body_as("fresh-box", 100.0), Some(&f.token));
+        assert_eq!(status, 200);
+        // The pin holds: the same name is accepted again...
+        let (status, _, _) =
+            post_ingest(f.port, &ingest_body_as("fresh-box", 200.0), Some(&f.token));
+        assert_eq!(status, 200);
+        // ...and a different name claiming the token is refused.
+        let (status, _, _) = post_ingest(f.port, &ingest_body_as("other", 300.0), Some(&f.token));
+        assert_eq!(status, 403);
     }
 }

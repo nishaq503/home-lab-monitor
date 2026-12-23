@@ -5,7 +5,7 @@
 //!
 //! | role | dir | contents |
 //! |------|-----|----------|
-//! | Hub | `hub/` | one ed25519 private key per **Node** (`nodes/<node>.key`) + the GitHub PAT (`github_pat`) |
+//! | Hub | `hub/` | one ed25519 private key per **Node** (`nodes/<node>.key`) + the GitHub PAT (`github_pat`) + the pairing registry (`pairing.json`, #91) |
 //! | Node | `node/` | its **Storage box** key's private half (`box_key`), HF_TOKEN (`hf_token`), per-**Engine** read tokens (`engines/<engine>.token`) |
 //! | Box | `box/` | public halves only (`authorized/<name>.pub`) |
 //!
@@ -59,6 +59,14 @@ pub enum SecretError {
     /// The platform provides no config dir, so the store has no location.
     #[error("no platform config dir: secrets store unavailable")]
     NoConfigDir,
+    /// A stored file exists but does not parse as its store's format.
+    #[error("corrupt secrets file {path}: {reason}")]
+    Corrupt {
+        /// Path the file lives at.
+        path: PathBuf,
+        /// Why the file was refused.
+        reason: String,
+    },
     /// A name is not a safe single path component under the store, or is
     /// not a known Engine id.
     #[error("invalid {what} {name:?}: {reason}")]
@@ -114,7 +122,7 @@ fn secrets_base() -> Result<PathBuf, SecretError> {
 
 /// Write `value` (trimmed) to `path` as a 0600 file, creating parent dirs
 /// 0700. `what` names the value in the empty-value error.
-fn write_file(path: &Path, what: &'static str, value: &str) -> Result<(), SecretError> {
+pub(crate) fn write_file(path: &Path, what: &'static str, value: &str) -> Result<(), SecretError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(SecretError::Empty { what });
@@ -150,7 +158,7 @@ fn write_file(path: &Path, what: &'static str, value: &str) -> Result<(), Secret
 }
 
 /// Read `path`; `None` when absent, trailing whitespace trimmed.
-fn read_file(path: &Path) -> Result<Option<String>, SecretError> {
+pub(crate) fn read_file(path: &Path) -> Result<Option<String>, SecretError> {
     match fs::read_to_string(path) {
         Ok(value) => Ok(Some(value.trim().to_owned())),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),

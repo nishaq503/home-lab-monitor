@@ -90,9 +90,12 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // with it.
     poller.run();
 
-    // Hub ingest context (#83): presence signals + the default flush
-    // interval the ingest responses carry.
-    let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s));
+    // Hub ingest context (#83, #91): presence signals + the default
+    // flush interval the ingest responses carry + the pairing registry.
+    let hub_ctx = Arc::new(hub::HubContext::new(
+        cfg.flush_interval_s,
+        hub::TokenRegistry::open_default(),
+    ));
     let server = server::Server::bind(
         &cfg.host,
         cfg.port,

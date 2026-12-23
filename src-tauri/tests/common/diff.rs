@@ -214,6 +214,10 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
         // / recent) — no rule fires during capture (hold gates need 30-60s
         // and the stub counters are constant), so ongoing/recent are empty.
         extra.insert("alerts");
+        // #91: the additive `pairing` payload (the pinned token
+        // registry) — capture mints nothing, so it reads empty; its
+        // contract is unit-tested in hub.rs/server.rs.
+        extra.insert("pairing");
         for doc in [&mut *a, &mut *b] {
             if let Some(tick) = doc.get_mut("tick") {
                 strip_obj_key(tick, "node");

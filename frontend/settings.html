@@ -35,6 +35,17 @@
         <p class="hint">Applies immediately; effective at the next login.</p>
       </div>
 
+      <div class="q">
+        <label>Pairing tokens</label>
+        <div id="token-list"></div>
+        <button id="mint-token" type="button" class="ghost">Mint token</button>
+        <p class="hint">
+          Hub pairing: mint a per-Node token and paste it into the Node's <code>hub_token</code> config. The Hub pins the token to the Node name on first ingest
+          and refuses mismatches.
+        </p>
+        <p class="hint" id="token-status" aria-live="polite"></p>
+      </div>
+
       <p class="hint">Engines and Node name apply after restart.</p>
 
       <div class="actions">
@@ -75,6 +86,43 @@
         } catch (e) {
           ev.target.checked = !ev.target.checked;
           setStatus($("status"), String(e), "bad");
+        }
+      });
+
+      // Pairing (#91): mint per-Node ingest tokens. Each card shows
+      // the token (one click selects it all — paste into the Node's
+      // config) and its Node pin.
+      function renderTokens(tokens) {
+        const list = $("token-list");
+        list.replaceChildren();
+        for (const t of tokens) {
+          const card = document.createElement("div");
+          card.className = "engine";
+          const code = document.createElement("code");
+          code.className = "token";
+          code.textContent = t.token;
+          const pin = document.createElement("span");
+          pin.className = "hint";
+          pin.textContent = t.node ? `pinned to ${t.node}` : "unpinned";
+          card.append(code, pin);
+          list.append(card);
+        }
+      }
+
+      function loadTokens() {
+        return invoke("pairing_list")
+          .then((p) => renderTokens(p.tokens))
+          .catch((e) => setStatus($("token-status"), String(e), "bad"));
+      }
+      loadTokens();
+
+      $("mint-token").addEventListener("click", async () => {
+        try {
+          await invoke("pairing_mint");
+          setStatus($("token-status"), "Token minted — click it to select, then paste into the Node's hub_token config.", "ok");
+          await loadTokens();
+        } catch (e) {
+          setStatus($("token-status"), String(e), "bad");
         }
       });
 

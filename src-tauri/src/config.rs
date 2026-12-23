@@ -394,6 +394,12 @@ pub fn resolve(
     if hub_token.is_some() && hub_url.is_none() {
         warnings.push("hub_token is set without hub_url; Node-push ingest is inert".to_owned());
     }
+    if hub_url.is_some() && hub_token.is_none() {
+        warnings.push(
+            "hub_url is set without hub_token; the Hub will refuse unpaired ingest (#91)"
+                .to_owned(),
+        );
+    }
     let flush_interval_s = float_key(
         None,
         file.flush_interval_s,

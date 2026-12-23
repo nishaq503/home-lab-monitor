@@ -679,3 +679,19 @@
   not conversation lifecycle); restarts cover every Operational chart
   anyway. Trigger: operators want conversation events on the lookups
   chart too → add `"conversations"` to its `ann()` class list.
+- **Pairing token entropy falls back off-Unix (#91)** — `hub::random_token`
+  reads `/dev/urandom` on Unix; non-Unix platforms (and an unreadable
+  urandom) fall back to a sha2 mix of clock + pid + counter + stack
+  address — not a CSPRNG, and spec #57 has no rate limits on ingest, so
+  an attacker who knew the mint instant could brute-force a token
+  online. The Hub is a macOS/Linux laptop in every planned deployment,
+  so this stays dormant. Trigger: the Hub actually runs on Windows (or a
+  CSPRNG dependency becomes acceptable under the named-dependencies
+  boundary) → declare `getrandom` and use it in `random_token`.
+- **No revocation surface for minted tokens (#91)** — the registry has
+  mint + pin but no revoke: rotating a Node's token means minting a
+  fresh one and re-pasting it, while the old token stays valid (pinned
+  to the same Node name). ADR-0007's loss playbook covers the Node keys
+  and the PAT, not ingest tokens. Trigger: a token leaks or a Node
+  leaves the fleet → add a revoke path (delete the registry record; the
+  Node re-pairs with a fresh mint).
