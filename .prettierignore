@@ -1,3 +1,3 @@
 # Recorded Basalt responses and generated capture bundles are artifacts, not authored source.
-tests/parity/fixtures/
-tests/parity/baseline/
+src-tauri/tests/parity/fixtures/
+src-tauri/tests/parity/baseline/

@@ -1136,7 +1136,7 @@ mod tests {
     fn baseline_schema() -> serde_json::Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../tests/parity/baseline/db/schema.json"
+            "/tests/parity/baseline/db/schema.json"
         );
         serde_json::from_str(&std::fs::read_to_string(path).expect("baseline schema.json"))
             .expect("baseline schema parses")

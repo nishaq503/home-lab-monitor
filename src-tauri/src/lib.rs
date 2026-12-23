@@ -13,6 +13,7 @@ pub mod config;
 pub mod server;
 pub mod shell;
 pub mod store;
+pub mod stub;
 
 /// Install global logging subscriber: human-readable fmt events on
 /// stdout, levels from `RUST_LOG` (default `info` when unset or

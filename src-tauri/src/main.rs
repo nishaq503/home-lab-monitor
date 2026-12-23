@@ -11,9 +11,19 @@ use home_lab_monitor::{collector, config, server, store};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Tool subcommands (the stub fixture server) dispatch before the config
+    // boundary and logging: an interface, not a monitor mode; its URL line
+    // on stdout is the contract.
+    match args.first().map(String::as_str) {
+        Some("stub") => {
+            return home_lab_monitor::stub::cmd_stub(&args[1..])
+                .map_err(|e| -> Box<dyn std::error::Error> { e });
+        }
+        _ => {}
+    }
     // Mode flags belong to the entry point, not `parse_flags`; strip
     // them before the config boundary.
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let headless = args.iter().any(|a| a == "--headless");
     let rest: Vec<String> = args.into_iter().filter(|a| a != "--headless").collect();
     let flags = config::parse_flags(&rest)?;

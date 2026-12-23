@@ -8,6 +8,7 @@ rust-version = "1.100"
 hostname = "0.4.2"
 regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha2 = "0.11" # parity capture's fixture_sha256 gate (issue #54)
 serde = { version = "1.0.230", features = ["derive"] }
 # arbitrary_precision: Number keeps the source literal and as_f64/as_i64
 # std-parse it, so JSON floats match Python-era bits exactly (serde_json's
