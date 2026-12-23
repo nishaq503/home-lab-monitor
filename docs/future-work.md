@@ -335,3 +335,9 @@
   group's charts shifts indices, so saved visibility orphans (panels come
   back visible). Trigger: a ticket reorders a group's chart list → switch
   the id to a title slug.
+- **Wave motion policy vs. #61's smooth nav scroll** — #71 verified the wave
+  ships no CSS animation/transition/keyframes (the kiosk toggle is an instant
+  class swap), but the sidebar nav's `scrollIntoView` still uses
+  `behavior: "smooth"` (#61) — ungated motion. Trigger: the motion policy is
+  enforced wave-wide, or `prefers-reduced-motion` support lands → gate or drop
+  the smooth scroll.

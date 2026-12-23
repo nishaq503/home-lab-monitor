@@ -181,6 +181,19 @@ body {
   font-size: 17px;
 }
 
+/* minimal kiosk (spec #57 Family 5): page chrome off, content on. Hides the
+ * sidebar (nav, prune, db info) and the topbar; the banner stays, and so will
+ * the alerts strip when #96 lands it as a .main sibling under the banner.
+ * Panel-internal chart toggles (#70) live in the rows and are untouched.
+ * Instant class swap — no animation (Family 5 item 5). */
+body.kiosk .app {
+  grid-template-columns: 1fr;
+}
+body.kiosk .side,
+body.kiosk .topbar {
+  display: none;
+}
+
 /* ------------------------------------------------- banner + collapsible rows */
 
 .banner {

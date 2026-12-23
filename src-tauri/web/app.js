@@ -915,6 +915,8 @@ let windowS = 3600; // chart window: seconds (0 = all)
 let filter = "all"; // turns state filter
 let section = null; // URL section: group key scrolled to on load and popstate
 let spy = "serving"; // scroll-spy active group
+let kiosk = false; // ?kiosk=1 / k key: hide page chrome, expand all groups
+let kioskSnap = null; // pre-kiosk collapse state, spent by the render that exits kiosk
 
 const ctx = () => ({
 	snap,
@@ -927,13 +929,16 @@ const ctx = () => ({
 
 // -------------------------------------------------------------- url state
 
-/** Read ?w / ?section / ?filter into state; missing or unknown values fall back to defaults. */
+/** Read ?w / ?section / ?filter / ?kiosk into state; missing or unknown values fall back to defaults. */
 function readUrl() {
 	const q = new URLSearchParams(location.search);
 	const w = parseInt(q.get("w"), 10);
 	windowS = Number.isNaN(w) || w < 0 ? 3600 : w;
 	filter = FILTERS.includes(q.get("filter")) ? q.get("filter") : "all";
 	section = GROUPS.some(([k]) => k === q.get("section")) ? q.get("section") : null;
+	kiosk = q.get("kiosk") === "1";
+	kioskSnap = null; // URL-driven kiosk transitions carry no pre-kiosk snapshot
+	applyKiosk();
 }
 
 /** Mirror state into the query string. replaceState: view-state churn never spams history. */
@@ -945,6 +950,8 @@ function writeUrl() {
 	else q.delete("section");
 	if (filter === "all") q.delete("filter");
 	else q.set("filter", filter);
+	if (kiosk) q.set("kiosk", 1);
+	else q.delete("kiosk");
 	const s = q.toString();
 	history.replaceState(null, "", location.pathname + (s ? "?" + s : ""));
 }
@@ -952,6 +959,46 @@ function writeUrl() {
 /** Jump to the URL's section group; no-op when unset. */
 function scrollToSection() {
 	if (section) document.getElementById("row-" + section)?.scrollIntoView({ block: "start" });
+}
+
+// -------------------------------------------------------------------- kiosk
+
+/** Minimal kiosk (spec #57 Family 5): ?kiosk=1 or the k key hides the page
+ * chrome (sidebar + topbar) and expands every group; Esc exits. The banner
+ * stays, and so will the alerts strip when #96 lands it under the banner —
+ * kiosk hides page chrome, never content. */
+function applyKiosk() {
+	document.body.classList.toggle("kiosk", kiosk);
+}
+
+/** Collapse state of every group, read from the live DOM. */
+function openState() {
+	const open = {};
+	for (const el of $("rows").querySelectorAll("details")) open[el.id] = el.open;
+	return open;
+}
+
+function setKiosk(on) {
+	if (on === kiosk) return;
+	if (on) kioskSnap = openState(); // remember what Esc must restore
+	kiosk = on;
+	applyKiosk();
+	writeUrl();
+	renderRows(); // kiosk forces groups open; the exiting render spends kioskSnap
+	if (!on) kioskSnap = null;
+}
+
+/** k toggles kiosk, Esc exits. Inert while typing, with modifiers held, or
+ * when the more-info dialog is open (its Esc closes the dialog, not kiosk). */
+function wireKioskKeys() {
+	window.addEventListener("keydown", (e) => {
+		if (e.metaKey || e.ctrlKey || e.altKey) return;
+		const t = e.target;
+		if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t.isContentEditable) return;
+		if ($("turn-dialog").open) return;
+		if (e.key === "k" || e.key === "K") setKiosk(!kiosk);
+		else if (e.key === "Escape" && kiosk) setKiosk(false);
+	});
 }
 
 // -------------------------------------------------------------- renderers
@@ -1034,15 +1081,15 @@ const io = new IntersectionObserver(
 function renderRows() {
 	const c = ctx();
 	const all = breaches(c);
-	// keep user collapse state across polls
-	const open = {};
-	for (const el of $("rows").querySelectorAll("details")) open[el.id] = el.open;
+	// keep user collapse state across polls; kioskSnap (taken when kiosk
+	// engaged) drives the one render that exits kiosk, then is spent.
+	const open = kioskSnap ?? openState();
 	const rows = GROUPS.map(([k, label]) => {
 		const br = all.filter((b) => b.group === k);
 		const badge = br.length ? `<span class="rowbadge${br.some((b) => b.level === "bad") ? "" : " warn"}">${br.length}</span>` : "";
 		const body =
 			k === "turns" ? turnsBlock(c, filter) : `<div class="tiles">${tilesHtml(c, k)}</div>` + (k === "queue" ? queueTimeBlocked() : "") + chartsHtml(c, k);
-		const isOpen = open["row-" + k] !== false;
+		const isOpen = kiosk || open["row-" + k] !== false;
 		return `<details class="row" id="row-${k}"${isOpen ? " open" : ""}><summary>${label}${badge}</summary><div class="rowbody">${body}</div></details>`;
 	});
 	$("rows").innerHTML = rows.join("");
@@ -1194,6 +1241,7 @@ readUrl();
 renderWindows();
 wireTurnDialog();
 wireVisToggles();
+wireKioskKeys();
 loadSnapshot().then(() => requestAnimationFrame(scrollToSection));
 loadHistory();
 loadTurns();
