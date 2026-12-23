@@ -715,9 +715,9 @@ function turnsBlock(c, filter) {
 	const rows = c.turns.filter(keep);
 	return (
 		`<div class="beats">${beatStrip(c.turns)}</div>` +
-		`<div class="pills" id="turn-pills">${["all", "completed", "error", "slow"]
-			.map((k) => `<button class="pill ${k === filter ? "active" : ""}" data-f="${k}">${k}</button>`)
-			.join("")}</div>` +
+		`<div class="pills" id="turn-pills">${FILTERS.map((k) => `<button class="pill ${k === filter ? "active" : ""}" data-f="${k}">${k}</button>`).join(
+			"",
+		)}</div>` +
 		`<div class="tablewrap"><table id="turn-table">${turnsHtml(rows)}</table></div>`
 	);
 }
@@ -727,8 +727,10 @@ function turnsBlock(c, filter) {
 let snap = null;
 let points = []; // history buckets from /api/history
 let turnsData = []; // turn records (newest first)
+const FILTERS = ["all", "completed", "error", "slow"]; // turns state filter pills
 let windowS = 3600; // chart window: seconds (0 = all)
 let filter = "all"; // turns state filter
+let section = null; // URL section: group key scrolled to on load and popstate
 let spy = "serving"; // scroll-spy active group
 
 const ctx = () => ({
@@ -739,6 +741,35 @@ const ctx = () => ({
 	gibCol: (name) => points.map((p) => [p.t, p[name] == null ? null : p[name] / 2 ** 30]),
 	rate: (name) => rate(points, name),
 });
+
+// -------------------------------------------------------------- url state
+
+/** Read ?w / ?section / ?filter into state; missing or unknown values fall back to defaults. */
+function readUrl() {
+	const q = new URLSearchParams(location.search);
+	const w = parseInt(q.get("w"), 10);
+	windowS = Number.isNaN(w) || w < 0 ? 3600 : w;
+	filter = FILTERS.includes(q.get("filter")) ? q.get("filter") : "all";
+	section = GROUPS.some(([k]) => k === q.get("section")) ? q.get("section") : null;
+}
+
+/** Mirror state into the query string. replaceState: view-state churn never spams history. */
+function writeUrl() {
+	const q = new URLSearchParams(location.search);
+	if (windowS === 3600) q.delete("w");
+	else q.set("w", windowS);
+	if (section) q.set("section", section);
+	else q.delete("section");
+	if (filter === "all") q.delete("filter");
+	else q.set("filter", filter);
+	const s = q.toString();
+	history.replaceState(null, "", location.pathname + (s ? "?" + s : ""));
+}
+
+/** Jump to the URL's section group; no-op when unset. */
+function scrollToSection() {
+	if (section) document.getElementById("row-" + section)?.scrollIntoView({ block: "start" });
+}
 
 // -------------------------------------------------------------- renderers
 
@@ -785,7 +816,11 @@ function renderNav() {
 	$("nav")
 		.querySelectorAll("button")
 		.forEach((b) => {
-			b.onclick = () => document.getElementById("row-" + b.dataset.k)?.scrollIntoView({ behavior: "smooth", block: "start" });
+			b.onclick = () => {
+				section = b.dataset.k;
+				writeUrl();
+				document.getElementById("row-" + b.dataset.k)?.scrollIntoView({ behavior: "smooth", block: "start" });
+			};
 		});
 }
 
@@ -795,6 +830,7 @@ function wirePills() {
 		.forEach((b) => {
 			b.onclick = () => {
 				filter = b.dataset.f;
+				writeUrl();
 				renderRows();
 			};
 		});
@@ -863,6 +899,7 @@ function renderWindows() {
 		.forEach((b) => {
 			b.onclick = () => {
 				windowS = +b.dataset.w;
+				writeUrl();
 				renderWindows();
 				loadHistory();
 			};
@@ -969,14 +1006,24 @@ async function loadDb() {
 
 // ------------------------------------------------------------------ boot
 
+readUrl();
 renderWindows();
-loadSnapshot();
+loadSnapshot().then(() => requestAnimationFrame(scrollToSection));
 loadHistory();
 loadTurns();
 setInterval(loadSnapshot, 1500);
 setInterval(loadHistory, 10000);
 setInterval(loadTurns, 5000);
 setInterval(loadDb, 15000);
+
+// Back/forward: the entry's URL is the view — re-read it and re-render.
+window.addEventListener("popstate", () => {
+	readUrl();
+	renderWindows();
+	render();
+	loadHistory();
+	requestAnimationFrame(scrollToSection);
+});
 
 let resizeRaf = 0;
 window.addEventListener("resize", () => {
