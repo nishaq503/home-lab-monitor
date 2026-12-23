@@ -386,6 +386,19 @@ details.row .rowbody {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.panel.hidden {
+  display: none;
+}
+.panel h3 label {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  cursor: pointer;
+}
+.panel h3 input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
 .legend {
   display: flex;
   gap: 0.9rem;

@@ -678,15 +678,67 @@ function chartsFor(key, c) {
 	return [];
 }
 
+// ------------------------------------------------- per-chart visibility
+
+// Per-chart visibility toggles (spec #57 Family 5): the hidden panel ids live
+// in localStorage — absent = all visible. Deliberately not URL state (#62).
+// shortcut: ids are group+index based; reordering a group's charts orphans
+// saved visibility. Switch to title-slug ids if chart order ever changes.
+const VIS_KEY = "hlm.chart-vis";
+
+const visHidden = (id) => {
+	try {
+		return JSON.parse(localStorage.getItem(VIS_KEY) || "[]").includes(id);
+	} catch {
+		return false;
+	}
+};
+
+function visSetHidden(id, hidden) {
+	let ids = [];
+	try {
+		ids = JSON.parse(localStorage.getItem(VIS_KEY) || "[]");
+	} catch {
+		/* corrupt entry: fall back to all-visible */
+	}
+	localStorage.setItem(VIS_KEY, JSON.stringify(hidden ? [...new Set([...ids, id])] : ids.filter((x) => x !== id)));
+}
+
 function chartsHtml(c, key) {
 	const specs = chartsFor(key, c);
 	if (!specs.length) return "";
-	return `<div class="charts">` + specs.map((s, i) => `<div class="panel"><h3>${s.title}</h3><div id="ch-${key}-${i}"></div></div>`).join("") + `</div>`;
+	return (
+		`<div class="charts">` +
+		specs
+			.map((s, i) => {
+				const id = `ch-${key}-${i}`;
+				const hidden = visHidden(id);
+				return `<div class="panel${hidden ? " hidden" : ""}"><h3><label><input type="checkbox" data-vis="${id}" data-group="${key}" data-idx="${i}"${hidden ? "" : " checked"} />${s.title}</label></h3><div id="${id}"></div></div>`;
+			})
+			.join("") +
+		`</div>`
+	);
 }
 
 function wireCharts(c, key) {
 	chartsFor(key, c).forEach((s, i) => {
-		renderChart($(`ch-${key}-${i}`), s.spec);
+		const id = `ch-${key}-${i}`;
+		if (visHidden(id)) return; // hidden panel: clientWidth is 0; the chart renders on unhide
+		renderChart($(id), s.spec);
+	});
+}
+
+/** One-time toggle wiring, delegated on #rows (rows re-render on every poll):
+ * persist the visibility, hide/show the panel, and re-render the chart when
+ * it comes back (it was skipped while hidden). */
+function wireVisToggles() {
+	$("rows").addEventListener("change", (e) => {
+		const box = e.target.closest("input[data-vis]");
+		if (!box) return;
+		const { vis, group, idx } = box.dataset;
+		visSetHidden(vis, !box.checked);
+		box.closest(".panel").classList.toggle("hidden", !box.checked);
+		if (box.checked) renderChart($(vis), chartsFor(group, ctx())[idx].spec);
 	});
 }
 
@@ -1141,6 +1193,7 @@ async function loadDb() {
 readUrl();
 renderWindows();
 wireTurnDialog();
+wireVisToggles();
 loadSnapshot().then(() => requestAnimationFrame(scrollToSection));
 loadHistory();
 loadTurns();

@@ -330,3 +330,8 @@
   (`gui.rs`/`main.rs` create `engines[0]`), so the marked state is only
   reachable once other Engines' collectors land. Trigger: #85–88 land →
   full engine-scope marking per #101.
+- **Per-chart visibility ids are group+index based** — #70 stores hidden
+  panel ids (`ch-<group>-<i>`) in localStorage; reordering or re-counting a
+  group's charts shifts indices, so saved visibility orphans (panels come
+  back visible). Trigger: a ticket reorders a group's chart list → switch
+  the id to a title slug.
