@@ -147,9 +147,10 @@ fn value_mutation_is_red() {
 #[test]
 fn seam_divergences_are_whitelisted() {
     // ADR-0002 reserved divergences: node column, composite PKs, node_name
-    // API field, meta table. The Rust candidate carries all four; strip
-    // them from a base copy to simulate the Python-era bundle the whitelist
-    // was reserved against.
+    // API field, meta table; ADR-0005/spec #66: the engine-keyed `ticks`
+    // snapshot field. The Rust candidate carries them all; strip them from
+    // a base copy to simulate the Python-era bundle the whitelist was
+    // reserved against.
     let p = mutated("mut-seam");
     for file in ["db/ticks.json", "db/turns.json"] {
         let mut doc = load(&p.join(file));
@@ -165,6 +166,7 @@ fn seam_divergences_are_whitelisted() {
     let mut snap = load(&p.join("api/snapshot.json"));
     if let Some(map) = snap.as_object_mut() {
         map.remove("node_name");
+        map.remove("ticks");
     }
     if let Some(tick) = snap.get_mut("tick") {
         if let Some(map) = tick.as_object_mut() {

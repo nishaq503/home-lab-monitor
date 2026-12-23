@@ -144,7 +144,9 @@ impl Poller {
             .harvest()
             .map_err(|e| e.to_string())
             .and_then(|h| {
-                self.store.record_tick(&h.tick).map_err(|e| e.to_string())?;
+                self.store
+                    .record_tick(self.collector.name(), &h.tick)
+                    .map_err(|e| e.to_string())?;
                 self.store
                     .upsert_turns(&h.turns)
                     .map_err(|e| e.to_string())?;
@@ -782,7 +784,7 @@ basalt_quoted \"5\"\n";
     fn poller_records_liveness_and_status_transitions() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let store = Arc::new(
-            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open"),
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open"),
         );
         let poller = Poller::new(Box::new(FakeEngine::new(2)), store.clone(), 1.0);
 

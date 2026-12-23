@@ -43,8 +43,8 @@
 - **Harness CI gating** — wired at #16, completed at #17, restructured at
   #24, Rust-completed at #54: the CI `prek` job runs `prek run --all-files`
   — the `cargo-test` hook carries the whole harness (`src-tauri/tests/`):
-  `parity.rs` (`harvest_matches_python_baseline`, store-only `--db-only`,
-  and `api_matches_python_baseline` driving the `--headless` binary through
+  `parity.rs` (`harvest_matches_baseline`, store-only `--db-only`,
+  and `api_matches_baseline` driving the `--headless` binary through
   the capture runner for a full-bundle diff), plus `parity_diff.rs`,
   `stub_basalt.rs`, and `footprint.rs`. The Python self-tests step is gone:
   zero Python in the test/CI path (#54). Trigger: none open.
@@ -53,7 +53,7 @@
   `--port`, `--tick`), new keys join (`--host`, `--node-name`,
   `--cors-origin`, `--http-timeout`, `--engine`); the key↔flag table
   lives in the `src-tauri/src/config.rs` module docs. #17's `--headless`
-  binary landed and `api_matches_python_baseline` drives it through the
+  binary landed and `api_matches_baseline` drives it through the
   capture runner; the injected flags (`--basalt-url/--db/--port/--tick`)
   match `parse_flags` exactly — no drift, no capture-runner change needed.
   Trigger: if flag names drift in a later ticket.
@@ -179,14 +179,14 @@
   gated. Trigger: Hub ingest/listener work (#31) or a LAN-exposure
   decision introduces real non-loopback binds — allowlist the
   machine's interface addresses then.
-- **Quantile column names are a #59 coin-flip** — the nine additive tick
-  columns landed as `ttft_p50`…`e2e_p99` (spec vocabulary TTFT/TPOT/e2e ×
-  p50/p90/p99, snake-cased); no ADR or GLOSSARY entry pins them, and the
-  parity harness whitelists them by name (`store::QUANTILE_COLUMNS`).
-  Trigger: #66 (API contract) or #94 (population) wants different
-  vocabulary or units — rename then, while the columns are still NULL
-  and no consumer exists; after Hub merge (#31) depends on the names a
-  rename becomes a migration.
+- **Quantile column names settled at #66** — the nine additive tick columns
+  landed as `ttft_p50`…`e2e_p99` (#59 coin-flip); the #66 contract review
+  kept them: they mirror the spec vocabulary (TTFT/TPOT/e2e × p50/p90/p99)
+  and the parity harness whitelists them by name
+  (`store::QUANTILE_COLUMNS`). Trigger: #94 (population) wants different
+  vocabulary or units — rename then, while the columns are still NULL and
+  no consumer exists; after Hub merge (#31) depends on the names a rename
+  becomes a migration.
 
 - **Engine id vocabulary is a #60 coin-flip** — the registry landed as
   `basalt`, `ollama`, `llama.cpp`, `llama.cpp-router`, `vllm`, `sglang`
@@ -284,3 +284,9 @@
   passes the `extension_ui_request` frame (form HTML included) through
   unrendered; HTML → chat rendering is #73's Slack transport. Trigger:
   #73 implementation.
+- **Snapshot `tick` field is the primary Engine** — under a multi-Engine
+  config the frozen `tick` field keeps its meaning as the first configured
+  Engine's latest tick; the additive engine-keyed `ticks` map (#66) carries
+  every Engine's latest, and the frozen frontend renders `tick` only.
+  Trigger: #74 (collector fan-out) reworks the snapshot `monitor` payload
+  for per-engine liveness — surface per-engine ticks in the dashboard then.

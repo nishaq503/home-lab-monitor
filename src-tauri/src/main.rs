@@ -52,10 +52,11 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     }
     let cfg = &resolution.config;
 
+    let engine_ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
     let store = Arc::new(store::Store::open(
         &cfg.db_path,
         &cfg.node_name,
-        &cfg.engines[0].id,
+        &engine_ids,
     )?);
     let engine = collector::create(&cfg.engines[0].id, &cfg.engines[0].url, cfg.http_timeout_s)?;
     let poller = Arc::new(collector::Poller::new(

@@ -1,17 +1,19 @@
 //! SQLite store: one-second gauge **Ticks** and per-request **Turn** rows,
-//! node-scoped per ADR-0002 reservations and engine-stamped per ADR-0005 /
-//! spec #59.
+//! node-scoped per ADR-0002 reservations and engine-keyed per ADR-0005 /
+//! spec #59 (expand) + #66 (contract).
 //!
 //! DDL matches Python era verbatim for every shared column; reserved
 //! additions are `node TEXT NOT NULL` + `engine TEXT NOT NULL` columns,
 //! composite `(node, engine, ts)` / `(node, id)` primary keys with
 //! `ON CONFLICT` upserts, nine additive quantile columns (NULL until
-//! populated — #66 contract, #94 population), small `meta` table
-//! (Node-name stamp), migration state in `PRAGMA user_version`. Legacy
-//! Python-era `monitor.db` undergoes one-time data-preserving rebuild on
-//! first open; v1-era DBs (pre-engine) rebuild the same way, stamped with
-//! the configured Engine; Node name stamped exactly once — caller-supplied
-//! name seeds only DBs lacking one, identity thereafter read from DB.
+//! populated — #94), small `meta` table (Node-name stamp), migration state
+//! in `PRAGMA user_version`. Every tick read and write carries the Engine
+//! dimension (spec #66): writes name their Engine, reads filter by one —
+//! no code path assumes a single Engine. Legacy Python-era `monitor.db`
+//! undergoes one-time data-preserving rebuild on first open; v1-era DBs
+//! (pre-engine) rebuild the same way, stamped with the first configured
+//! Engine; Node name stamped exactly once — caller-supplied name seeds only
+//! DBs lacking one, identity thereafter read from DB.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -168,7 +170,8 @@ const META_SQL: &str =
 /// `node_name` key in meta table.
 const NODE_KEY: &str = "node_name";
 
-/// Store failures: SQLite, filesystem, or poisoned internal lock.
+/// Store failures: SQLite, filesystem, poisoned internal lock, or a
+/// missing stamp Engine for a pre-engine rebuild.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     /// SQLite failure.
@@ -180,6 +183,10 @@ pub enum StoreError {
     /// Store's connection mutex poisoned by failed writer.
     #[error("store lock poisoned")]
     Poisoned,
+    /// A DB predating the Engine dimension needs a stamp Engine, but none
+    /// is configured.
+    #[error("no engine configured to stamp legacy rows")]
+    NoEngines,
 }
 
 /// One persisted gauge sample: `ts` (unix seconds) plus 52 Basalt-shaped
@@ -470,21 +477,23 @@ pub struct PruneResult {
 
 /// Node-scoped SQLite store. One connection behind mutex serves writes and
 /// reads (WAL mode keeps them concurrent, as in Python era); Node name read
-/// from `meta` table at open, stamped on every row; Engine id stamped on
-/// every tick row (spec #59).
+/// from `meta` table at open, stamped on every row. The configured Engine
+/// ids ride the store so tick reads and writes key `(node, engine, ts)`
+/// (spec #66): every write names its Engine, every read filters by one.
 pub struct Store {
     conn: Mutex<Connection>,
     path: PathBuf,
     node: String,
-    engine: String,
+    engines: Vec<String>,
 }
 
 impl Store {
     /// Open (creating if needed) DB at `path`. `node_name` seeds meta table
     /// only when DB lacks Node name; stamped identity read from DB on every
-    /// later open. `engine` is the configured Engine id stamped on every
-    /// tick row and on rebuilt pre-engine rows (spec #59).
-    pub fn open(path: &Path, node_name: &str, engine: &str) -> Result<Self, StoreError> {
+    /// later open. `engines` are the configured Engine ids: they ride the
+    /// store for engine-keyed reads (spec #66), and the first stamps rows a
+    /// pre-engine rebuild cannot attribute otherwise (spec #59).
+    pub fn open(path: &Path, node_name: &str, engines: &[&str]) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -494,10 +503,13 @@ impl Store {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < MIGRATION_VERSION {
+            // Pre-engine rows carry no Engine; the rebuild stamps them with
+            // the first configured Engine (spec #59 decision).
+            let stamp = engines.first().copied().ok_or(StoreError::NoEngines)?;
             if is_legacy(&conn)? {
-                rebuild_legacy(&mut conn, node_name, engine)?;
+                rebuild_legacy(&mut conn, node_name, stamp)?;
             } else if needs_engine_rebuild(&conn)? {
-                rebuild_engine(&mut conn, engine)?;
+                rebuild_engine(&mut conn, stamp)?;
             } else {
                 conn.execute_batch(&fresh_schema())?;
             }
@@ -514,7 +526,7 @@ impl Store {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
             node,
-            engine: engine.to_owned(),
+            engines: engines.iter().map(|&e| e.to_owned()).collect(),
         })
     }
 
@@ -523,20 +535,28 @@ impl Store {
         &self.node
     }
 
-    /// Persist one Tick stamped with this store's Engine; re-recording
-    /// same `(node, engine, ts)` replaces row (`ON CONFLICT(node, engine,
-    /// ts)`), as `INSERT OR REPLACE` did in Python.
-    pub fn record_tick(&self, tick: &Tick) -> Result<(), StoreError> {
+    /// Configured Engine ids in config order (spec #66): tick reads and
+    /// writes key `(node, engine, ts)`; the first is the dashboard's
+    /// primary Engine.
+    pub fn engines(&self) -> &[String] {
+        &self.engines
+    }
+
+    /// Persist one Tick stamped with `engine`; re-recording same
+    /// `(node, engine, ts)` replaces row (`ON CONFLICT(node, engine, ts)`),
+    /// as `INSERT OR REPLACE` did in Python.
+    pub fn record_tick(&self, engine: &str, tick: &Tick) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             &tick_upsert_sql(),
-            rusqlite::params_from_iter(tick_values(&self.node, &self.engine, tick)),
+            rusqlite::params_from_iter(tick_values(&self.node, &engine, tick)),
         )?;
         Ok(())
     }
 
-    /// Newest Tick for this store's Node, if any.
-    pub fn latest_tick(&self) -> Result<Option<Tick>, StoreError> {
+    /// Newest Tick for one Engine, if any (spec #66: reads key the Engine
+    /// dimension — never mixed across Engines).
+    pub fn latest_tick(&self, engine: &str) -> Result<Option<Tick>, StoreError> {
         let conn = self.lock()?;
         let cols = TICK_COLUMNS
             .iter()
@@ -544,9 +564,10 @@ impl Store {
             .collect::<Vec<_>>()
             .join(", ");
         let mut stmt = conn.prepare(&format!(
-            "SELECT ts, {cols} FROM ticks WHERE node = ? ORDER BY ts DESC LIMIT 1"
+            "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? ORDER BY ts DESC LIMIT 1"
         ))?;
-        let mut rows = stmt.query_map([self.node.as_str()], row_to_tick)?;
+        let mut rows =
+            stmt.query_map(rusqlite::params![self.node.as_str(), engine], row_to_tick)?;
         match rows.next() {
             Some(tick) => Ok(Some(tick?)),
             None => Ok(None),
@@ -554,7 +575,8 @@ impl Store {
     }
 
     /// Persist turns; blank ids dropped (Python-era truthiness filter), id
-    /// already stored for this Node replaced in place (`ON CONFLICT(node, id)`).
+    /// already stored for this Node replaced in place (`ON CONFLICT(node,
+    /// id)`). Turns are Basalt-only — Engine implied (ADR-0005).
     pub fn upsert_turns(&self, turns: &[Turn]) -> Result<(), StoreError> {
         let rows: Vec<&Turn> = turns.iter().filter(|t| !t.id.is_empty()).collect();
         if rows.is_empty() {
@@ -589,16 +611,21 @@ impl Store {
         Ok(rows)
     }
 
-    /// Bucketed tick history: newest `window_s` seconds (None/0 =
-    /// everything), averaged into at most `max_points` buckets of at least
-    /// one second, values rounded to 3 decimals — Python-era
-    /// `/api/history` payload shape.
-    pub fn history(&self, window_s: Option<f64>, max_points: u32) -> Result<History, StoreError> {
+    /// Bucketed tick history for one Engine: newest `window_s` seconds
+    /// (None/0 = everything), averaged into at most `max_points` buckets of
+    /// at least one second, values rounded to 3 decimals — Python-era
+    /// `/api/history` payload shape, Engine-keyed per spec #66.
+    pub fn history(
+        &self,
+        engine: &str,
+        window_s: Option<f64>,
+        max_points: u32,
+    ) -> Result<History, StoreError> {
         let now = now_secs();
         let conn = self.lock()?;
         let (lo, n): (Option<f64>, i64) = conn.query_row(
-            "SELECT MIN(ts), COUNT(*) FROM ticks WHERE node = ?",
-            [self.node.as_str()],
+            "SELECT MIN(ts), COUNT(*) FROM ticks WHERE node = ? AND engine = ?",
+            rusqlite::params![self.node.as_str(), engine],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if n == 0 {
@@ -617,7 +644,7 @@ impl Store {
         let mut stmt = conn.prepare(&history_sql())?;
         let points = stmt
             .query_map(
-                rusqlite::params![bucket, bucket, self.node.as_str(), since],
+                rusqlite::params![bucket, bucket, self.node.as_str(), engine, since],
                 row_to_point,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -629,7 +656,8 @@ impl Store {
     }
 
     /// `/api/db` payload: on-disk size (including WAL siblings) and row
-    /// counts with oldest/newest spans.
+    /// counts with oldest/newest spans. Node-wide across every Engine —
+    /// the database's statistics, not one Engine's (spec #66).
     pub fn db_info(&self) -> Result<DbInfo, StoreError> {
         let conn = self.lock()?;
         let size = db_bytes(&self.path);
@@ -654,7 +682,8 @@ impl Store {
 
     /// Rows older than `before` plus approximate reclaim estimate: current
     /// file size spread evenly over all rows — good enough to decide
-    /// whether to prune, and clearly an estimate.
+    /// whether to prune, and clearly an estimate. Counts span every Engine
+    /// (retention is Node-wide, spec #66).
     pub fn prune_estimate(&self, before: f64) -> Result<PruneEstimate, StoreError> {
         let conn = self.lock()?;
         let ticks_n: i64 = conn.query_row(
@@ -692,8 +721,9 @@ impl Store {
         })
     }
 
-    /// Delete everything older than `before` and VACUUM to reclaim space
-    /// — Python-era prune.
+    /// Delete every Engine's rows older than `before` and VACUUM to reclaim
+    /// space — Python-era prune; retention is Node-wide across Engines
+    /// (spec #66).
     pub fn prune(&self, before: f64) -> Result<PruneResult, StoreError> {
         let bytes_before = db_bytes(&self.path);
         let conn = self.lock()?;
@@ -979,7 +1009,8 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     })
 }
 
-/// Bucketed history query, Python-era shape plus Node filter.
+/// Bucketed history query, Python-era shape plus Node and Engine filters
+/// (spec #66).
 fn history_sql() -> String {
     let aggs = HISTORY_COLUMNS
         .iter()
@@ -988,7 +1019,7 @@ fn history_sql() -> String {
         .join(", ");
     format!(
         "SELECT CAST(ts / ? AS INTEGER) * ? AS t, {aggs} \
-         FROM ticks WHERE node = ? AND ts >= ? GROUP BY t ORDER BY t"
+         FROM ticks WHERE node = ? AND engine = ? AND ts >= ? GROUP BY t ORDER BY t"
     )
 }
 
@@ -1259,92 +1290,35 @@ mod tests {
     }
 
     #[test]
-    fn fresh_store_schema_is_python_plus_reservations() {
+    fn fresh_store_schema_matches_committed_baseline() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("monitor.db");
-        let _store = Store::open(&path, "test-node", "basalt").expect("open fresh store");
+        let _store = Store::open(&path, "test-node", &["basalt"]).expect("open fresh store");
         let base = baseline_schema();
         let conn = rusqlite::Connection::open(&path).expect("reopen");
 
-        for table in ["ticks", "turns"] {
+        // The committed baseline was re-captured from the Rust binary at
+        // #66: it carries the ADR-0002/ADR-0005 reserved seams (`node`,
+        // `engine`, quantile columns, composite PKs, meta table), so a
+        // fresh store must match it exactly — column by column, in order.
+        for table in ["ticks", "turns", "meta"] {
             let cand = table_info(&conn, table);
             let base_cols = base["tables"][table]["columns"]
                 .as_array()
                 .expect("baseline columns");
-            // Shared columns: type, notnull and default match baseline exactly.
-            for bc in base_cols {
-                let name = bc[0].as_str().expect("baseline col name");
-                let row = cand
-                    .iter()
-                    .find(|c| c.0 == name)
-                    .unwrap_or_else(|| panic!("{table}.{name} missing in candidate"));
-                assert_eq!(
-                    row.1,
-                    bc[1].as_str().expect("baseline type"),
-                    "{table}.{name} type"
-                );
-                assert_eq!(
-                    row.2,
-                    bc[2].as_i64().expect("baseline notnull"),
-                    "{table}.{name} notnull"
-                );
-                assert_eq!(
-                    row.3,
-                    bc[3].as_str().map(str::to_owned),
-                    "{table}.{name} default"
-                );
-            }
-            // Reserved additions: ADR-0002 `node` everywhere; spec #59
-            // `engine` + additive quantile columns on `ticks`.
-            let extra: Vec<&str> = cand
+            let want: Vec<ColInfo> = base_cols
                 .iter()
-                .map(|c| c.0.as_str())
-                .filter(|n| !base_cols.iter().any(|bc| bc[0].as_str() == Some(n)))
+                .map(|bc| {
+                    (
+                        bc[0].as_str().expect("baseline col name").to_owned(),
+                        bc[1].as_str().expect("baseline type").to_owned(),
+                        bc[2].as_i64().expect("baseline notnull"),
+                        bc[3].as_str().map(str::to_owned),
+                        bc[4].as_i64().expect("baseline pk"),
+                    )
+                })
                 .collect();
-            let mut expect_extra = vec!["node"];
-            if table == "ticks" {
-                expect_extra.push("engine");
-                expect_extra.extend(QUANTILE_COLUMNS.iter().map(|(c, _)| *c));
-                // Quantile columns: REAL, nullable, no default, no key.
-                for (q, _) in QUANTILE_COLUMNS.iter() {
-                    let col = cand.iter().find(|c| c.0 == *q).expect("quantile column");
-                    assert_eq!(
-                        (col.1.as_str(), col.2, col.3.as_deref(), col.4),
-                        ("REAL", 0, None, 0),
-                        "{q} shape"
-                    );
-                }
-                let engine = cand
-                    .iter()
-                    .find(|c| c.0 == "engine")
-                    .expect("engine column");
-                assert_eq!(
-                    (engine.1.as_str(), engine.2),
-                    ("TEXT", 1),
-                    "engine column shape"
-                );
-            }
-            assert_eq!(extra, expect_extra, "{table}: undeclared new columns");
-            let node = cand.iter().find(|c| c.0 == "node").expect("node column");
-            assert_eq!((node.1.as_str(), node.2), ("TEXT", 1), "node column shape");
-            // Composite PKs: baseline PK columns plus the reserved key
-            // prefix (`node`, and `engine` on ticks), reserved first.
-            let base_pk: Vec<&str> = base_cols
-                .iter()
-                .filter(|bc| bc[4].as_i64().unwrap_or(0) > 0)
-                .map(|bc| bc[0].as_str().expect("baseline pk name"))
-                .collect();
-            let cand_pk: Vec<&str> = cand
-                .iter()
-                .filter(|c| c.4 > 0)
-                .map(|c| c.0.as_str())
-                .collect();
-            let mut expect_pk = vec!["node"];
-            if table == "ticks" {
-                expect_pk.push("engine");
-            }
-            expect_pk.extend(base_pk);
-            assert_eq!(cand_pk, expect_pk, "{table} pk order");
+            assert_eq!(cand, want, "{table} columns");
         }
 
         // Indexes: same set, same stored SQL text.
@@ -1389,8 +1363,8 @@ mod tests {
     fn latest_tick_roundtrips_and_upserts_on_conflict() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let store =
-            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open");
-        assert!(store.latest_tick().expect("empty latest").is_none());
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
+        assert!(store.latest_tick("basalt").expect("empty latest").is_none());
 
         let older = Tick {
             ts: 100.0,
@@ -1404,9 +1378,12 @@ mod tests {
             model_state: Some("idle".to_owned()),
             ..Tick::default()
         };
-        store.record_tick(&older).expect("record older");
-        store.record_tick(&newer).expect("record newer");
-        assert_eq!(store.latest_tick().expect("latest").expect("some"), newer);
+        store.record_tick("basalt", &older).expect("record older");
+        store.record_tick("basalt", &newer).expect("record newer");
+        assert_eq!(
+            store.latest_tick("basalt").expect("latest").expect("some"),
+            newer
+        );
 
         // INTEGER affinity normalizes bound floats exactly as Python era did.
         {
@@ -1428,9 +1405,11 @@ mod tests {
             kv_capacity: Some(262144.0),
             ..Tick::default()
         };
-        store.record_tick(&replaced).expect("upsert same ts");
+        store
+            .record_tick("basalt", &replaced)
+            .expect("upsert same ts");
         assert_eq!(
-            store.latest_tick().expect("latest").expect("some"),
+            store.latest_tick("basalt").expect("latest").expect("some"),
             replaced
         );
         let conn = store.lock().expect("lock");
@@ -1444,7 +1423,7 @@ mod tests {
     fn turns_upsert_filters_blank_ids_and_read_back_newest_first() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let store =
-            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open");
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
         assert!(store.turns(10).expect("turns").is_empty());
 
         let first = Turn {
@@ -1487,10 +1466,10 @@ mod tests {
     fn history_buckets_averages_and_rounds_to_three_dp() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let store =
-            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open");
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"]).expect("open");
 
         // Empty store: Python-era empty payload shape.
-        let empty = store.history(None, 600).expect("history");
+        let empty = store.history("basalt", None, 600).expect("history");
         assert_eq!(
             empty,
             History {
@@ -1505,15 +1484,18 @@ mod tests {
         // lands alone in floor(base-2) bucket.
         for (ts, prefill) in [(base - 3.0, 10.0), (base - 2.5, 20.333), (base - 2.0, 30.0)] {
             store
-                .record_tick(&Tick {
-                    ts,
-                    prefill_tok_s: Some(prefill),
-                    ..Tick::default()
-                })
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts,
+                        prefill_tok_s: Some(prefill),
+                        ..Tick::default()
+                    },
+                )
                 .expect("record tick");
         }
 
-        let hist = store.history(Some(10.0), 600).expect("history");
+        let hist = store.history("basalt", Some(10.0), 600).expect("history");
         assert_eq!(hist.window_s, Some(10.0));
         assert_eq!(hist.bucket_s, 1.0);
         assert_eq!(hist.points.len(), 2);
@@ -1529,7 +1511,7 @@ mod tests {
     fn db_info_reports_size_and_spans_and_prune_reclaims() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("monitor.db");
-        let store = Store::open(&path, "test-node", "basalt").expect("open");
+        let store = Store::open(&path, "test-node", &["basalt"]).expect("open");
 
         // Empty: counts zero, spans None, size covers created file.
         let info = store.db_info().expect("db_info");
@@ -1542,10 +1524,13 @@ mod tests {
         let base = now_secs().floor();
         for ts in [base - 100.0, base - 50.0, base - 10.0] {
             store
-                .record_tick(&Tick {
-                    ts,
-                    ..Tick::default()
-                })
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts,
+                        ..Tick::default()
+                    },
+                )
                 .expect("tick");
         }
         store
@@ -1616,7 +1601,7 @@ mod tests {
             assert_eq!(version, 0);
         }
 
-        let store = Store::open(&path, "legacy-node", "basalt").expect("migrate");
+        let store = Store::open(&path, "legacy-node", &["basalt"]).expect("migrate");
         assert_eq!(store.node_name(), "legacy-node");
 
         // Every legacy row survived, stamped with Node name and the
@@ -1658,7 +1643,11 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].id, "req-1");
         assert_eq!(
-            store.latest_tick().expect("latest").expect("some").ts,
+            store
+                .latest_tick("basalt")
+                .expect("latest")
+                .expect("some")
+                .ts,
             200.0
         );
 
@@ -1669,9 +1658,9 @@ mod tests {
             .expect("version after");
         assert_eq!(version, 2);
         drop(store);
-        let again = Store::open(&path, "other-node", "basalt").expect("other reopen");
+        let again = Store::open(&path, "other-node", &["basalt"]).expect("other reopen");
         assert_eq!(again.node_name(), "legacy-node");
-        assert!(again.latest_tick().expect("latest").is_some());
+        assert!(again.latest_tick("basalt").expect("latest").is_some());
     }
 
     #[test]
@@ -1682,7 +1671,7 @@ mod tests {
         assert_eq!(stamped_node_name(&db).expect("check"), None);
         assert!(!db.exists());
         // Opening a store stamps the supplied name once.
-        let store = Store::open(&db, "lab-node", "basalt").expect("open");
+        let store = Store::open(&db, "lab-node", &["basalt"]).expect("open");
         assert_eq!(store.node_name(), "lab-node");
         assert_eq!(
             stamped_node_name(&db).expect("check"),
@@ -1690,7 +1679,7 @@ mod tests {
         );
         // A later open with another name never overrides the stamp.
         drop(store);
-        let again = Store::open(&db, "other-node", "basalt").expect("reopen");
+        let again = Store::open(&db, "other-node", &["basalt"]).expect("reopen");
         assert_eq!(again.node_name(), "lab-node");
         assert_eq!(
             stamped_node_name(&db).expect("check"),
@@ -1735,7 +1724,7 @@ mod tests {
             .expect("v1 schema");
         }
 
-        let store = Store::open(&path, "other-node", "basalt").expect("migrate");
+        let store = Store::open(&path, "other-node", &["basalt"]).expect("migrate");
 
         // Node stamp preserved; every row stamped with the configured
         // Engine; data and counts preserved.
@@ -1772,10 +1761,14 @@ mod tests {
             )
             .expect("quantile count");
         assert_eq!(quantiles_set, 0);
-        // Turns untouched; single-Engine reads keep working.
+        // Turns untouched; Engine-keyed reads keep working.
         assert_eq!(store.turns(10).expect("turns").len(), 2);
         assert_eq!(
-            store.latest_tick().expect("latest").expect("some").ts,
+            store
+                .latest_tick("basalt")
+                .expect("latest")
+                .expect("some")
+                .ts,
             300.0
         );
         let version: i64 = conn
@@ -1785,18 +1778,22 @@ mod tests {
     }
 
     #[test]
-    fn record_tick_stamps_configured_engine_id() {
+    fn record_tick_stamps_the_named_engine_per_call() {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("monitor.db");
         // Store is engine-agnostic (ADR-0002 seam 3): stamps whatever
-        // Engine id it is configured with; validation lives in config.
-        let store = Store::open(&path, "test-node", "sglang").expect("open");
+        // Engine id the write names; validation lives in config.
+        let store = Store::open(&path, "test-node", &["sglang", "vllm"]).expect("open");
+        assert_eq!(store.engines(), ["sglang".to_owned(), "vllm".to_owned()]);
         store
-            .record_tick(&Tick {
-                ts: 100.0,
-                prefill_tok_s: Some(3.5),
-                ..Tick::default()
-            })
+            .record_tick(
+                "sglang",
+                &Tick {
+                    ts: 100.0,
+                    prefill_tok_s: Some(3.5),
+                    ..Tick::default()
+                },
+            )
             .expect("record");
         let conn = store.lock().expect("lock");
         let row: (String, Option<f64>, Option<f64>, Option<f64>) = conn
@@ -1807,18 +1804,20 @@ mod tests {
             )
             .expect("row");
         assert_eq!(row.0, "sglang");
-        // Quantiles stay NULL until populated (#66 contract, #94 population).
+        // Quantiles stay NULL until populated (#94).
         assert_eq!((row.1, row.2, row.3), (None, None, None));
         drop(conn);
 
         // Same ts under a different Engine is a distinct row: the PK is
-        // (node, engine, ts).
-        let other = Store::open(&path, "test-node", "vllm").expect("open 2");
-        other
-            .record_tick(&Tick {
-                ts: 100.0,
-                ..Tick::default()
-            })
+        // (node, engine, ts) — one store, two Engines.
+        store
+            .record_tick(
+                "vllm",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
             .expect("record other engine");
         let count: i64 = store
             .lock()
@@ -1826,5 +1825,95 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0))
             .expect("count");
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn tick_reads_are_engine_keyed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = Store::open(
+            &dir.path().join("monitor.db"),
+            "test-node",
+            &["basalt", "vllm"],
+        )
+        .expect("open");
+
+        // basalt's newest is older than vllm's newest: each read returns
+        // only its own Engine's rows (spec #66 — no cross-engine mixing).
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 100.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 200.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        store
+            .record_tick(
+                "vllm",
+                &Tick {
+                    ts: 300.0,
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        assert_eq!(
+            store
+                .latest_tick("basalt")
+                .expect("latest")
+                .expect("some")
+                .ts,
+            200.0
+        );
+        assert_eq!(
+            store.latest_tick("vllm").expect("latest").expect("some").ts,
+            300.0
+        );
+
+        // History buckets one Engine's rows only.
+        let base = now_secs().floor();
+        store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: base - 1.0,
+                    prefill_tok_s: Some(10.0),
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        store
+            .record_tick(
+                "vllm",
+                &Tick {
+                    ts: base - 1.0,
+                    prefill_tok_s: Some(20.0),
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        let basalt = store.history("basalt", Some(10.0), 600).expect("history");
+        let vllm = store.history("vllm", Some(10.0), 600).expect("history");
+        assert_eq!(basalt.points[0].prefill_tok_s, Some(10.0));
+        assert_eq!(vllm.points[0].prefill_tok_s, Some(20.0));
+
+        // An Engine with no rows reads empty, never errors.
+        assert!(store.latest_tick("nope").expect("latest").is_none());
+        assert!(
+            store
+                .history("nope", Some(10.0), 600)
+                .expect("history")
+                .points
+                .is_empty()
+        );
     }
 }

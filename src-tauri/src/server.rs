@@ -255,12 +255,27 @@ fn finish(result: Result<Value, String>) -> ResponseBox {
 }
 
 fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
-    let tick = to_value(store.latest_tick().map_err(|e| e.to_string())?)?;
+    // `tick` keeps its frozen meaning — the primary (first configured)
+    // Engine's latest tick; the additive engine-keyed `ticks` map
+    // (ADR-0005, spec #66) carries every Engine's latest, null where an
+    // Engine has no rows yet.
+    let tick = store
+        .engines()
+        .first()
+        .map(|engine| store.latest_tick(engine))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut ticks = serde_json::Map::with_capacity(store.engines().len());
+    for engine in store.engines() {
+        let latest = store.latest_tick(engine).map_err(|e| e.to_string())?;
+        ticks.insert(engine.clone(), to_value(latest)?);
+    }
     let db = to_value(store.db_info().map_err(|e| e.to_string())?)?;
     Ok(json!({
         "now": now_secs(),
         "monitor": poller.snapshot(),
-        "tick": tick,
+        "tick": to_value(tick)?,
+        "ticks": ticks,
         "db": db,
     }))
 }
@@ -271,7 +286,15 @@ fn history_value(query: Option<&str>, store: &Store) -> Result<Value, String> {
         .parse()
         .map_err(|_| format!("could not convert string to float: '{raw}'"))?;
     let window = if window <= 0.0 { None } else { Some(window) };
-    to_value(store.history(window, 600).map_err(|e| e.to_string())?)
+    // Engine-keyed (spec #66): optional `engine` param, defaulting to the
+    // primary Engine; an id with no rows (unknown included) buckets empty.
+    let engine = query_param(query, "engine")
+        .unwrap_or_else(|| store.engines().first().map_or("", String::as_str));
+    to_value(
+        store
+            .history(engine, window, 600)
+            .map_err(|e| e.to_string())?,
+    )
 }
 
 fn turns_value(query: Option<&str>, store: &Store) -> Result<Value, String> {
@@ -293,7 +316,7 @@ fn db_value(store: &Store) -> Result<Value, String> {
 
 /// First value of `key` in query string, parse_qs-style: `&`-separated
 /// `k=v` pairs, blank values dropped, first occurrence wins. No
-/// percent-decoding — both API params numeric.
+/// percent-decoding — `window`/`limit` are numeric, `engine` an id.
 fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     let query = query?;
     query
@@ -424,9 +447,13 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(&["basalt"])
+    }
+
+    fn fixture_with(engines: &[&str]) -> Fixture {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let store = Arc::new(
-            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open store"),
+            Store::open(&dir.path().join("monitor.db"), "test-node", engines).expect("open store"),
         );
         let poller = Arc::new(Poller::new(
             crate::collector::create("basalt", "http://127.0.0.1:9", 3.0).expect("collector"),
@@ -568,12 +595,15 @@ mod tests {
         let base = now_secs();
         for i in 0..3 {
             store
-                .record_tick(&Tick {
-                    ts: base - f64::from(i),
-                    prefill_tok_s: Some(2.0),
-                    decode_tok_s: Some(4.0),
-                    ..Tick::default()
-                })
+                .record_tick(
+                    "basalt",
+                    &Tick {
+                        ts: base - f64::from(i),
+                        prefill_tok_s: Some(2.0),
+                        decode_tok_s: Some(4.0),
+                        ..Tick::default()
+                    },
+                )
                 .expect("record tick");
         }
         for i in 0..3 {
@@ -591,7 +621,9 @@ mod tests {
     #[test]
     fn snapshot_route_reports_liveness_tick_and_db() {
         let f = fixture();
-        // Empty store: tick is null; never-run poller is down.
+        // Empty store: tick is null; never-run poller is down. The
+        // additive engine-keyed `ticks` map lists every Engine, null
+        // where it has no rows yet (spec #66).
         let (status, _, body) = get(f.port, "/api/snapshot");
         assert_eq!(status, 200);
         let v: Value = serde_json::from_slice(&body).expect("json");
@@ -599,6 +631,7 @@ mod tests {
         assert_eq!(v["monitor"]["up"], json!(false));
         assert_eq!(v["monitor"]["model"], Value::Null);
         assert_eq!(v["tick"], Value::Null);
+        assert_eq!(v["ticks"], json!({ "basalt": null }));
         assert_eq!(v["db"]["ticks"], json!(0));
 
         seed(&f.store);
@@ -607,6 +640,7 @@ mod tests {
         assert_eq!(v["tick"]["prefill_tok_s"], json!(2.0));
         assert_eq!(v["db"]["ticks"], json!(3));
         assert_eq!(v["db"]["turns"], json!(3));
+        assert_eq!(v["ticks"]["basalt"]["prefill_tok_s"], json!(2.0));
     }
 
     #[test]
@@ -630,6 +664,46 @@ mod tests {
         let (status, _, body) = get(f.port, "/api/history?window=abc");
         assert_eq!(status, 500);
         assert!(serde_json::from_slice::<Value>(&body).expect("json")["error"].is_string());
+    }
+
+    #[test]
+    fn history_engine_param_selects_the_engine() {
+        let f = fixture_with(&["basalt", "vllm"]);
+        let base = now_secs();
+        f.store
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: base,
+                    prefill_tok_s: Some(1.0),
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        f.store
+            .record_tick(
+                "vllm",
+                &Tick {
+                    ts: base,
+                    prefill_tok_s: Some(2.0),
+                    ..Tick::default()
+                },
+            )
+            .expect("tick");
+        let prefill = |qs: &str| -> Value {
+            let (status, _, body) = get(f.port, &format!("/api/history?window=3600{qs}"));
+            assert_eq!(status, 200, "{qs}");
+            serde_json::from_slice::<Value>(&body).expect("json")["points"][0]["prefill_tok_s"]
+                .clone()
+        };
+        // No param: primary Engine; `engine` selects another (spec #66).
+        assert_eq!(prefill(""), json!(1.0));
+        assert_eq!(prefill("&engine=basalt"), json!(1.0));
+        assert_eq!(prefill("&engine=vllm"), json!(2.0));
+        // Unknown Engine: 200 with empty points (frozen shape).
+        let (_, _, body) = get(f.port, "/api/history?window=3600&engine=nope");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["points"], json!([]));
     }
 
     #[test]
@@ -708,18 +782,24 @@ mod tests {
         let f = fixture();
         let base = now_secs();
         f.store
-            .record_tick(&Tick {
-                ts: 1.0,
-                prefill_tok_s: Some(1.0),
-                ..Tick::default()
-            })
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: 1.0,
+                    prefill_tok_s: Some(1.0),
+                    ..Tick::default()
+                },
+            )
             .expect("old tick");
         f.store
-            .record_tick(&Tick {
-                ts: base,
-                prefill_tok_s: Some(2.0),
-                ..Tick::default()
-            })
+            .record_tick(
+                "basalt",
+                &Tick {
+                    ts: base,
+                    prefill_tok_s: Some(2.0),
+                    ..Tick::default()
+                },
+            )
             .expect("new tick");
         let cutoff = base - 10.0;
         let (status, _, body) = post(f.port, "/api/prune", &format!(r#"{{"before": {cutoff}}}"#));
@@ -728,7 +808,7 @@ mod tests {
         assert_eq!(v["deleted_ticks"], json!(1)); // only the ts=1 tick
         assert_eq!(v["deleted_turns"], json!(0));
         // Recent tick survives prune.
-        let after = f.store.latest_tick().expect("latest tick");
+        let after = f.store.latest_tick("basalt").expect("latest tick");
         assert_eq!(after.expect("a tick remains").ts, base);
     }
 

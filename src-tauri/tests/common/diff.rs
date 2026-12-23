@@ -187,13 +187,19 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
     let mut extra = BTreeSet::new();
     if rel == "api/snapshot.json" {
         // ADR-0002: additive node_name field; the latest-tick row may carry
-        // the node column.
+        // the node column. ADR-0005/spec #66: the additive engine-keyed
+        // `ticks` map — its values' wall-clock `ts` is volatile like `tick`'s.
         extra.insert("node_name");
-        if let Some(tick) = a.get_mut("tick") {
-            strip_obj_key(tick, "node");
-        }
-        if let Some(tick) = b.get_mut("tick") {
-            strip_obj_key(tick, "node");
+        extra.insert("ticks");
+        for doc in [&mut *a, &mut *b] {
+            if let Some(tick) = doc.get_mut("tick") {
+                strip_obj_key(tick, "node");
+            }
+            if let Some(map) = doc.get_mut("ticks").and_then(Value::as_object_mut) {
+                for value in map.values_mut() {
+                    strip_obj_key(value, "ts");
+                }
+            }
         }
     } else if rel == "api/turns.json" {
         if let Some(turns) = a.get_mut("turns") {

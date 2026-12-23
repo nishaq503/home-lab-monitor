@@ -4,6 +4,8 @@ The repo's first test pattern (ticket #14, spec #13): a stub Basalt serves recor
 responses, the monitor runs as a black box against it, and the diff runner compares
 only observable outputs. Every port slice gated on this; since the Python retirement
 (#24) it is the regression suite (ADR-0001 byte-parity contract, ADR-0002 whitelist).
+The baseline was re-captured from the Rust binary at #66 (engine-keyed tick
+contract); Python-era bytes before that.
 
 ## Usage
 
@@ -52,9 +54,11 @@ wall-clock timestamps (`ts`, `now`, `last_ok_at`, `age_s`, `oldest_ts`, `newest_
 history bucket `t`), file sizes, and tick counts that vary with run duration. Tick
 rows are deduped — against static fixtures every tick shares one value row.
 
-The ADR-0002 reserved seams are whitelisted: `node` columns (rows and schema),
-composite PKs, the additive `node_name` API field, and the `meta` table. Everything
-else is exact: shared column types/defaults/notnull, every API value, index SQL.
+The reserved seams are whitelisted: ADR-0002 — `node` columns (rows and schema),
+composite PKs, the additive `node_name` API field, and the `meta` table; ADR-0005 /
+#59–66 — the `engine` column, the additive quantile columns, and the snapshot's
+engine-keyed `ticks` map. Everything else is exact: shared column
+types/defaults/notnull, every API value, index SQL.
 
 Comparison is structural (parsed JSON), not raw bytes: dict key order and int/float
 spelling (`1` vs `1.0`) do not fail the diff; values do.

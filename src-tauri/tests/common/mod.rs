@@ -13,7 +13,8 @@ pub fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/parity/fixtures")
 }
 
-/// The committed Python-era baseline bundle.
+/// The committed baseline bundle — re-captured from the Rust binary at
+/// #66 (engine-keyed tick contract); Python-era bytes before that.
 pub fn baseline_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/parity/baseline")
 }

@@ -1,13 +1,48 @@
 {
+  "indexes": {
+    "idx_turns_started": "CREATE INDEX idx_turns_started ON turns (started_at)"
+  },
   "tables": {
+    "meta": {
+      "columns": [
+        [
+          "key",
+          "TEXT",
+          0,
+          null,
+          1
+        ],
+        [
+          "value",
+          "TEXT",
+          1,
+          null,
+          0
+        ]
+      ]
+    },
     "ticks": {
       "columns": [
+        [
+          "node",
+          "TEXT",
+          1,
+          null,
+          1
+        ],
+        [
+          "engine",
+          "TEXT",
+          1,
+          null,
+          2
+        ],
         [
           "ts",
           "REAL",
           0,
           null,
-          1
+          3
         ],
         [
           "prefill_tok_s",
@@ -372,17 +407,87 @@
           0,
           null,
           0
+        ],
+        [
+          "ttft_p50",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "ttft_p90",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "ttft_p99",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "tpot_p50",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "tpot_p90",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "tpot_p99",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "e2e_p50",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "e2e_p90",
+          "REAL",
+          0,
+          null,
+          0
+        ],
+        [
+          "e2e_p99",
+          "REAL",
+          0,
+          null,
+          0
         ]
       ]
     },
     "turns": {
       "columns": [
         [
+          "node",
+          "TEXT",
+          1,
+          null,
+          1
+        ],
+        [
           "id",
           "TEXT",
           0,
           null,
-          1
+          2
         ],
         [
           "started_at",
@@ -540,8 +645,5 @@
         ]
       ]
     }
-  },
-  "indexes": {
-    "idx_turns_started": "CREATE INDEX idx_turns_started ON turns (started_at)"
   }
 }

@@ -13,7 +13,7 @@ One Rust binary: a resident Tauri tray app on the desktop, `--headless` on
 servers. It polls Basalt once a second, persists every sample to SQLite, and
 serves a live dashboard on **http://127.0.0.1:8090**. The Python-era CLI is
 retired; the Rust parity harness (`src-tauri/tests/parity/`) keeps the port
-honest against the committed Python-era baseline. Domain vocabulary lives in
+honest against the committed baseline. Domain vocabulary lives in
 [GLOSSARY.md](GLOSSARY.md).
 
 ## Run
