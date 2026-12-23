@@ -154,6 +154,13 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
+    "to-tickets": {
+      "commit": "41ed78fbe7b692e2f384074b66fbb2548832bdac",
+      "computedHash": "47fd8213fdeb06518742443d9acee53deeded22572a88d8528dfca523234503b",
+      "skillPath": "skills/to-tickets/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "verify-and-stop": {
       "commit": "d8be037033deecdf1c7a2b64302707368a2859aa",
       "computedHash": "130048a85c3d028f9e8bb9fa923143b11b55511c9c43ab3f155b6c8022e48f56",
