@@ -69,7 +69,7 @@
             $("node-hint").textContent = "Locked — already stamped into the database.";
           }
           if (s.nonLoopback) {
-            $("exposure").textContent = `Dashboard exposed on ${s.exposedTarget} — no auth.`;
+            $("exposure").textContent = `Dashboard exposed on ${s.exposedTarget} — HTTP Basic required.`;
             $("exposure").hidden = false;
           }
           if (s.warnings.length > 0) {

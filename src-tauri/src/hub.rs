@@ -323,14 +323,15 @@ struct FileRecord {
     node: Option<String>,
 }
 
-/// A fresh token: 32 random bytes, hex (64 chars).
+/// A fresh random token: 32 bytes, hex (64 chars) — the pairing mint's
+/// tokens (#91) and the dashboard Basic password (#92).
 ///
 /// shortcut: non-Unix platforms (and an unreadable /dev/urandom) fall
 /// back to a sha2 mix of clock + pid + counter + stack address — not a
 /// CSPRNG; an attacker who knows the mint instant could brute-force
 /// online (spec #57 has no rate limits). Upgrade when declaring a
 /// CSPRNG dependency (e.g. getrandom) is acceptable.
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut bytes = [0u8; 32];
     #[cfg(unix)]
     {

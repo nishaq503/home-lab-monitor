@@ -85,8 +85,10 @@ are legacy: they still load, translated to a single `[[engines]]` entry
 with a warning, and `--basalt-url`/`--engine` stay shorthand for a sole
 entry.
 
-Keep `host` on loopback: the dashboard has no auth. A non-loopback host is
-honored but raises a persistent warning (tray tooltip + settings banner).
+Keep `host` on loopback: a loopback dashboard needs no auth. A non-loopback
+host (tailnet IP or LAN opt-in) is honored but demands HTTP Basic — the
+credential is generated into the 0600 secrets store on first exposed bind —
+and raises a persistent warning (tray tooltip + settings banner).
 There is deliberately no `autostart` key — the OS autostart plugin's state
 (the tray toggle) is truth. The Settings window edits the `[[engines]]`
 list and `node_name`, merge-saving them into the file and preserving

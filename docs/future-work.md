@@ -695,3 +695,24 @@
   and the PAT, not ingest tokens. Trigger: a token leaks or a Node
   leaves the fleet → add a revoke path (delete the registry record; the
   Node re-pairs with a fresh mint).
+- **Basic credential has no rotation surface (#92)** — the dashboard
+  Basic credential generates on the first exposed bind and lives at
+  `secrets/hub/basic_auth` (0600); rotation is manual (delete the file,
+  restart regenerates) and there is no revoke path — same shape as the
+  minted-token note above. Trigger: a credential leaks → add a rotate
+  command (or a revoke that forces regeneration on the next bind).
+- **Local webview prompts on exposed binds (#92)** — the Basic regime
+  follows the bind host, not the client: on a tailnet/LAN/wildcard bind
+  even the desktop window's own fetch hits the 401 challenge once per
+  session (the webview persists the credential; for wildcard binds
+  `shell::window_url` maps the window to 127.0.0.1, which the wildcard
+  bind still gates). Trigger: prompt friction on a docked Hub bound to
+  the LAN → weigh exempting loopback-remote UI clients (weakens the
+  bind-mode regime) over embedding the credential in the window URL
+  (leaks via process listing — rejected).
+- **Basic credential sits in the hub/ role dir (#92)** — ADR-0007 scopes
+  stores per role, but the UI credential protects any instance's
+  dashboard, so it lives under `hub/` beside the pairing registry (which
+  any minting instance also writes). Trigger: role scoping hardens (e.g.
+  box-only deployments) → move it to a machine-level dir under
+  `secrets/`.

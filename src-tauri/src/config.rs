@@ -57,7 +57,8 @@ pub const DEFAULT_TICK_S: f64 = 1.0;
 pub const MIN_TICK_S: f64 = 0.2;
 /// Default dashboard port.
 pub const DEFAULT_PORT: u16 = 8090;
-/// Default dashboard bind address: loopback only, no auth.
+/// Default dashboard bind address: loopback — the no-Basic posture
+/// (ADR-0003); an exposed bind demands HTTP Basic (#92).
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default per-request HTTP timeout toward Basalt, in seconds.
 pub const DEFAULT_HTTP_TIMEOUT_S: f64 = 3.0;
@@ -201,7 +202,8 @@ pub struct Resolution {
     pub config: Config,
     /// One human-readable line per degradation or exposure, for logging.
     pub warnings: Vec<String>,
-    /// True when `host` not loopback: dashboard has no auth.
+    /// True when `host` not loopback: the bind is exposed and the
+    /// dashboard demands HTTP Basic (#92).
     pub non_loopback_host: bool,
 }
 
@@ -376,7 +378,7 @@ pub fn resolve(
     let non_loopback_host = !is_loopback(&host);
     if non_loopback_host {
         warnings.push(format!(
-            "host {host} is not loopback; the dashboard has no auth"
+            "host {host} is not loopback; the dashboard is exposed on the network and requires HTTP Basic (#92)"
         ));
     }
     let hub_url = non_empty_opt(
@@ -634,7 +636,7 @@ fn float_key(
 
 /// Loopback means `localhost` or IPv4/IPv6 loopback address; anything else
 /// — including host that does not parse — counts as exposed.
-pub(crate) fn is_loopback(host: &str) -> bool {
+pub fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
         || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())

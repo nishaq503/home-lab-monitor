@@ -226,12 +226,16 @@ fn start_backend(
     ));
     poller.run();
 
+    // Hub UI binding (#92): an exposed bind demands the HTTP Basic
+    // credential from the 0600 store (ADR-0007).
+    let basic = crate::basic_credential(&cfg.host, cfg.port)?;
     let server = server::Server::bind(
         &cfg.host,
         cfg.port,
         Arc::clone(&store),
         poller,
         Arc::clone(hub_ctx),
+        basic,
     )?;
     // Node-push ingest (#83): inert unless hub_url is configured —
     // outbound-only; the pusher opens no listener.
@@ -347,11 +351,12 @@ fn toggle_autostart(app: &tauri::AppHandle) {
 }
 
 /// Tray tooltip (ADR-0003 host guardrail): app + Node name, plus the
-/// persistent no-auth warning when the configured host is not loopback.
+/// persistent exposure warning when the configured host is not loopback
+/// (an exposed bind demands HTTP Basic, #92).
 fn tray_tooltip(resolution: &config::Resolution) -> String {
     let warning = if resolution.non_loopback_host {
         format!(
-            " · warning: dashboard exposed on {}:{} (no auth)",
+            " · warning: dashboard exposed on {}:{} (HTTP Basic required)",
             resolution.config.host, resolution.config.port
         )
     } else {
@@ -714,7 +719,8 @@ mod tests {
         .expect("resolve");
         assert!(exposed.non_loopback_host);
         assert!(
-            tray_tooltip(&exposed).contains("warning: dashboard exposed on 0.0.0.0:8090 (no auth)")
+            tray_tooltip(&exposed)
+                .contains("warning: dashboard exposed on 0.0.0.0:8090 (HTTP Basic required)")
         );
     }
 }

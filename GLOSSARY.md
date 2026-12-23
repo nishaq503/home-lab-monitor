@@ -98,6 +98,10 @@ _Avoid_: restore (reserved for conversation park/restore), fetch
 The one-time process by which a **Node** joins the fleet: the **Hub** mints a per-Node token, the Node presents it on first contact, and the Hub pins the token to the **Node name**. Mismatches are rejected.
 _Avoid_: registration, enrollment
 
+**Basic credential**:
+The username/password pair every non-loopback dashboard bind demands over HTTP Basic (#92); generated on the first exposed bind into the 0600 store, never logged. Loopback binds need none.
+_Avoid_: login, dashboard password
+
 **Alert**:
 A recorded episode of a **Rule** breach — opens when the breach holds for the **Hold time**, auto-resolves when the condition clears.
 _Avoid_: notification, incident, alarm

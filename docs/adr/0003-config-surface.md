@@ -8,7 +8,7 @@ The desktop app's settings — Basalt URL, tick, DB path, window/tray behaviour,
 - **Settings UI**: tray menu (Show dashboard · Settings… · Start at login · Quit); Settings… opens a small Tauri window. Saves merge into the file, preserving hand-edited advanced keys. Restart-required fields are labelled.
 - **First-run wizard** (only when no config file exists; skippable → defaults written): ① Basalt URL + "Test connection" probing `{basalt_url}/health`, ② Node name (default hostname), ③ start-at-login (default off). Finish writes the config, enables autostart if chosen, starts collecting, opens the dashboard.
 - **Node name**: editable in Settings until the DB stamp exists (ADR-0002), then disabled; rename stays a future operation.
-- **Host guardrail**: a non-loopback `host` from the file is honored but persistently warned (tray tooltip + settings banner) — the dashboard has no auth. "Localhost-only" is the default posture, not a hard lock. The port-probe instance lock uses the configured `port`.
+- **Host guardrail**: a non-loopback `host` from the file is honored but persistently warned (tray tooltip + settings banner) — the dashboard has no auth (amended by #92: a non-loopback bind demands HTTP Basic from the 0600 secrets store; the honored-but-warned posture stands). "Localhost-only" is the default posture, not a hard lock. The port-probe instance lock uses the configured `port`.
 - **Apply semantics**: restart for everything except autostart (immediate).
 - **DB default**: the packaged app resolves `db_path`'s default to the per-platform data dir; layout and the migration story are owned by the packaging ticket (#8).
 

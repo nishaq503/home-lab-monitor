@@ -96,12 +96,16 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         cfg.flush_interval_s,
         hub::TokenRegistry::open_default(),
     ));
+    // Hub UI binding (#92): a non-loopback bind demands HTTP Basic; the
+    // credential loads or generates in the 0600 store (ADR-0007).
+    let basic = basic_credential(&cfg.host, cfg.port)?;
     let server = server::Server::bind(
         &cfg.host,
         cfg.port,
         Arc::clone(&store),
         poller,
         Arc::clone(&hub_ctx),
+        basic,
     )?;
     // Node-push ingest (#83): inert unless hub_url is configured —
     // outbound-only; the pusher opens no listener.
@@ -219,4 +223,24 @@ fn slack_transport(
             Ok(None)
         }
     }
+}
+
+/// The dashboard Basic credential (#92): `None` for a loopback bind (no
+/// Basic demanded); for an exposed bind — tailnet IP or LAN opt-in —
+/// the load-or-generated pair from the 0600 store (ADR-0007), with its
+/// location logged, never its value.
+fn basic_credential(
+    host: &str,
+    port: u16,
+) -> Result<Option<secrets::BasicCredential>, Box<dyn std::error::Error>> {
+    if config::is_loopback(host) {
+        return Ok(None);
+    }
+    let store = secrets::HubSecrets::open_default()?;
+    let credential = store.basic_auth_or_generate()?;
+    tracing::warn!(
+        "dashboard exposed on {host}:{port}; HTTP Basic required — credential at {}",
+        store.basic_auth_path().display()
+    );
+    Ok(Some(credential))
 }

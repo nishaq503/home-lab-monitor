@@ -17,6 +17,15 @@
 //! Host) — and POSTs must carry a same-origin `Origin`; refusals are 403
 //! in the frozen error shape. Closes DNS rebinding (T2) and blind
 //! cross-site writes (T1): docs/research/peer-auth-threat-model.md.
+//!
+//! Hub UI bind (spec #57 §Hub, #92): a loopback bind serves without
+//! auth; a non-loopback bind — tailnet IP, LAN opt-in via `--host`, or
+//! wildcard — demands HTTP Basic on every surface except `/api/ingest`,
+//! whose Bearer contract (#91) the single `Authorization` header cannot
+//! share. Refusals are 401 + a `WWW-Authenticate` challenge in the
+//! frozen error shape; the credential lives in the 0600 store (ADR-0007)
+//! and is never logged. The Host/Origin gate applies on every bind.
+//!
 //! Threading: tiny_http parallelizes connections, preserves per-connection
 //! request order; each request handled on its own thread, Python-era
 //! ThreadingHTTPServer model.
@@ -30,6 +39,7 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpSe
 use crate::collector::Poller;
 use crate::config::is_loopback;
 use crate::hub::{AuthDecision, HubContext, IngestBatch};
+use crate::secrets::BasicCredential;
 use crate::store::{Store, Tick, now_secs};
 
 /// Python era's `server_version`: every response identifies the monitor.
@@ -74,6 +84,16 @@ pub enum ServerError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// A non-loopback bind arrived without an HTTP Basic credential:
+    /// refused rather than serving the dashboard unauthenticated (#92,
+    /// spec #57 §Hub UI).
+    #[error("non-loopback bind {host}:{port} requires an HTTP Basic credential (#92)")]
+    BasicMissing {
+        /// Configured host.
+        host: String,
+        /// Configured port.
+        port: u16,
+    },
     /// Serve loop stopped on an I/O-level failure.
     #[error(transparent)]
     Serve(#[from] std::io::Error),
@@ -90,20 +110,32 @@ pub struct Server {
     /// Hub ingest context: presence signals + the default flush
     /// interval the ingest responses carry (#83).
     hub: Arc<HubContext>,
+    /// Dashboard HTTP Basic credential (#92): `Some` on a non-loopback
+    /// bind (enforced on every request), `None` on loopback.
+    basic: Option<BasicCredential>,
 }
 
 impl Server {
     /// Bind dashboard on `host:port`. A bind failure is a hard error —
     /// unparseable host or held port fails loudly at startup instead of
     /// degrading to default (config loader honors any non-empty host;
-    /// see docs/future-work.md).
+    /// see docs/future-work.md). A non-loopback bind without `basic` is
+    /// refused the same way (#92): the dashboard never serves exposed
+    /// without HTTP Basic.
     pub fn bind(
         host: &str,
         port: u16,
         store: Arc<Store>,
         poller: Arc<Poller>,
         hub: Arc<HubContext>,
+        basic: Option<BasicCredential>,
     ) -> Result<Self, ServerError> {
+        if !is_loopback(host) && basic.is_none() {
+            return Err(ServerError::BasicMissing {
+                host: host.to_owned(),
+                port,
+            });
+        }
         let http = HttpServer::http((host, port)).map_err(|source| ServerError::Bind {
             host: host.to_owned(),
             port,
@@ -115,6 +147,7 @@ impl Server {
             poller,
             host: host.to_owned(),
             hub,
+            basic,
         })
     }
 
@@ -143,6 +176,30 @@ impl Server {
                         && request.url() != "/api/ingest"
                     {
                         self.hub.presence().note_loopback_fetch();
+                    }
+                    // Hub UI bind (#92): a non-loopback bind demands HTTP
+                    // Basic on every surface except ingest — the
+                    // machine-to-machine route keeps its Bearer contract
+                    // (#91), and the Authorization header cannot carry
+                    // both schemes.
+                    if let Some(cred) = &self.basic {
+                        let url = request.url();
+                        let path = url.split_once('?').map_or(url, |(p, _)| p);
+                        if path != "/api/ingest"
+                            && !basic_ok(request_header(&request, "authorization"), cred)
+                        {
+                            let resp = header(
+                                header(
+                                    error_response("authentication required", 401),
+                                    "WWW-Authenticate",
+                                    r#"Basic realm="home-lab-monitor""#,
+                                ),
+                                "Server",
+                                SERVER,
+                            );
+                            let _ = request.respond(resp);
+                            continue;
+                        }
                     }
                     let store = Arc::clone(&self.store);
                     let poller = Arc::clone(&self.poller);
@@ -245,6 +302,101 @@ fn origin_allowed(origin: &str, host: &str) -> bool {
     origin.split_once("://").is_some_and(|(scheme, authority)| {
         scheme.eq_ignore_ascii_case("http") && authority.eq_ignore_ascii_case(host)
     })
+}
+
+/// HTTP Basic check (#92): the `Authorization` header must decode to
+/// the credential's user and password. Both halves compare in constant
+/// time; a missing or malformed header is simply a refusal.
+fn basic_ok(header: Option<&str>, cred: &BasicCredential) -> bool {
+    let Some(decoded) = header.and_then(basic_header) else {
+        return false;
+    };
+    // Split on the first colon: the password may carry more.
+    let Some(sep) = decoded.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let (user, rest) = decoded.split_at(sep);
+    let pass = &rest[1..];
+    // `&` not `&&`: the password compares even when the user mismatches,
+    // so neither half's timing leaks the other.
+    constant_time_eq(user, cred.user().expose().as_bytes())
+        & constant_time_eq(pass, cred.pass().expose().as_bytes())
+}
+
+/// `Authorization: Basic <base64>` → the decoded payload bytes;
+/// anything else (no header, wrong scheme, undecodable or empty
+/// payload) is `None`. The scheme is case-insensitive per HTTP auth
+/// convention.
+fn basic_header(header: &str) -> Option<Vec<u8>> {
+    let (scheme, rest) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    base64_decode(rest.trim()).filter(|bytes| !bytes.is_empty())
+}
+
+/// Decode standard base64 with `=` padding — canonical shapes only:
+/// padding is a suffix of the final 4-char chunk. `None` on any
+/// non-alphabet byte or malformed length. Hand-rolled because the
+/// named-dependencies boundary (spec #57) buys no base64 crate.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let total = bytes.len() / 4;
+    let mut out = Vec::with_capacity(total * 3);
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad > 0
+            && (i + 1 != total
+                || pad > 2
+                || !chunk[..4 - pad].iter().all(|&b| b64_val(b).is_some()))
+        {
+            return None;
+        }
+        let mut acc = 0u32;
+        for (j, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                break;
+            }
+            acc |= b64_val(b)? << (18 - 6 * j as u32);
+        }
+        out.extend(
+            [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8]
+                .iter()
+                .take(3 - pad),
+        );
+    }
+    Some(out)
+}
+
+/// One base64 alphabet byte → its 6-bit value.
+fn b64_val(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some((byte - b'A') as u32),
+        b'a'..=b'z' => Some((byte - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((byte - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Constant-time byte comparison: the content XOR accumulates over
+/// every byte, so comparison time does not depend on where the first
+/// difference sits. Length mismatch short-circuits — a credential's
+/// length is not a secret. Hand-rolled: no `subtle` under the
+/// named-dependencies boundary.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// GET dispatch: static asset set + `/api/*` routes. Python era resolved
@@ -604,6 +756,9 @@ mod tests {
         hub: Arc<HubContext>,
         /// A minted pairing token (#91): the fixture's ingest bearer.
         token: String,
+        /// The dashboard Basic credential (#92): `None` on the loopback
+        /// fixture, `Some` on the exposed one.
+        basic: Option<BasicCredential>,
         _dir: tempfile::TempDir,
     }
 
@@ -625,8 +780,15 @@ mod tests {
         let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
         let hub = Arc::new(HubContext::new(30.0, registry));
         let token = hub.registry().mint().expect("mint").expose().to_owned();
-        let server =
-            Server::bind("127.0.0.1", 0, store.clone(), poller, Arc::clone(&hub)).expect("bind");
+        let server = Server::bind(
+            "127.0.0.1",
+            0,
+            store.clone(),
+            poller,
+            Arc::clone(&hub),
+            None,
+        )
+        .expect("bind");
         let port = server.local_addr().expect("local addr").port();
         std::thread::spawn(move || {
             let _ = server.serve();
@@ -636,6 +798,53 @@ mod tests {
             store,
             hub,
             token,
+            basic: None,
+            _dir: dir,
+        }
+    }
+
+    /// Exposed-bind fixture (#92): wildcard bind + a generated
+    /// credential from a temp store — the tailnet/LAN bind shape without
+    /// needing a real network address.
+    fn fixture_exposed() -> Fixture {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"])
+                .expect("open store"),
+        );
+        let poller = Arc::new(Poller::new(
+            vec![crate::collector::create("basalt", "http://127.0.0.1:9", 3.0).expect("collector")],
+            Arc::clone(&store),
+            1.0,
+            crate::rules::AlertsConfig::with_defaults(),
+        ));
+        let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
+        let hub = Arc::new(HubContext::new(30.0, registry));
+        let token = hub.registry().mint().expect("mint").expose().to_owned();
+        let basic = Some(
+            crate::secrets::HubSecrets::open(dir.path())
+                .basic_auth_or_generate()
+                .expect("credential"),
+        );
+        let server = Server::bind(
+            "0.0.0.0",
+            0,
+            store.clone(),
+            poller,
+            Arc::clone(&hub),
+            basic.clone(),
+        )
+        .expect("bind");
+        let port = server.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            let _ = server.serve();
+        });
+        Fixture {
+            port,
+            store,
+            hub,
+            token,
+            basic,
             _dir: dir,
         }
     }
@@ -710,6 +919,135 @@ mod tests {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Encode `user:pass` as the `Authorization: Basic` payload (#92
+    /// tests) — an independent encoder, so the tests do not share the
+    /// server's decoder.
+    fn basic_header_value(user: &str, pass: &str) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = format!("{user}:{pass}").into_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let acc = ((chunk[0] as u32) << 16)
+                | chunk.get(1).map_or(0, |&b| (b as u32) << 8)
+                | chunk.get(2).map_or(0, |&b| b as u32);
+            for i in 0..4 {
+                out.push(ALPHABET[((acc >> (18 - 6 * i)) & 0x3F) as usize] as char);
+            }
+        }
+        match bytes.len() % 3 {
+            1 => out.truncate(out.len() - 2),
+            2 => out.truncate(out.len() - 1),
+            _ => {}
+        }
+        out.push_str(&"=".repeat((3 - bytes.len() % 3) % 3));
+        out
+    }
+
+    /// One GET with an `Authorization: Basic` header (#92 tests).
+    fn get_with_auth(port: u16, user: &str, pass: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        exchange(
+            port,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {}\r\nConnection: close\r\n\r\n",
+                basic_header_value(user, pass)
+            ),
+        )
+    }
+
+    #[test]
+    fn exposed_bind_demands_basic_on_every_surface() {
+        let f = fixture_exposed();
+        let cred = f
+            .basic
+            .clone()
+            .expect("exposed fixture carries a credential");
+        // No credential: 401 + the challenge a browser prompts on.
+        let (status, headers, _) = get(f.port, "/");
+        assert_eq!(status, 401);
+        assert_eq!(
+            header_of(&headers, "www-authenticate"),
+            Some(r#"basic realm="home-lab-monitor""#)
+        );
+        // The frozen index serves with the credential.
+        let (status, _, body) = get_with_auth(f.port, cred.user().expose(), cred.pass().expose());
+        assert_eq!(status, 200);
+        assert!(!body.is_empty());
+        // Wrong password: still 401.
+        let (status, _, _) = get_with_auth(f.port, cred.user().expose(), "wrong");
+        assert_eq!(status, 401);
+        // Malformed payload: 401, never a panic.
+        let (status, _, _) = exchange(
+            f.port,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic !!!\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 401);
+    }
+
+    #[test]
+    fn ingest_keeps_its_bearer_contract_under_basic() {
+        let f = fixture_exposed();
+        // Bearer-only ingest is not Basic-gated: the Authorization header
+        // cannot carry both schemes (#91's wire contract is fixed).
+        let (status, _, resp) = post_ingest(f.port, &ingest_body(100.0), Some(&f.token));
+        assert_eq!(status, 200);
+        assert_eq!(directive_of(&resp), Some(30.0));
+    }
+
+    #[test]
+    fn host_and_origin_gates_still_apply_under_basic() {
+        let f = fixture_exposed();
+        let cred = f.basic.clone().expect("credential");
+        let auth = basic_header_value(cred.user().expose(), cred.pass().expose());
+        // The #58 gate answers before Basic: a cross-origin POST is
+        // 403 even without the credential (not 401).
+        let (status, _, _) = exchange(
+            f.port,
+            "POST /api/prune HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"before\": 1.0}",
+        );
+        assert_eq!(status, 403);
+        // Cross-origin POST + valid Basic: still refused.
+        let (status, _, _) = exchange(
+            f.port,
+            &format!(
+                "POST /api/prune HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{{\"before\": 1.0}}"
+            ),
+        );
+        assert_eq!(status, 403);
+        // Wildcard bind (#58's documented shape): any Host passes the
+        // allowlist, so Basic — not the Host gate — is what answers an
+        // uncredentialed request from any Host name.
+        let (status, _, _) = exchange(
+            f.port,
+            "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 401);
+        let (status, _, _) = exchange(
+            f.port,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn base64_decode_accepts_canonical_shapes_and_refuses_garbage() {
+        assert_eq!(
+            base64_decode("YWRtaW46c2VjcmV0").as_deref(),
+            Some(b"admin:secret".as_slice())
+        );
+        assert_eq!(base64_decode("YWJj").as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(base64_decode("YWI=").as_deref(), Some(b"ab".as_slice()));
+        assert_eq!(base64_decode("YQ==").as_deref(), Some(b"a".as_slice()));
+        assert_eq!(base64_decode(""), None);
+        assert_eq!(base64_decode("YYY"), None);
+        assert_eq!(base64_decode("!!!!"), None);
+        assert_eq!(base64_decode("=YAI"), None);
+        assert_eq!(base64_decode("AB=D"), None);
+        assert_eq!(base64_decode("YWRtaW46 c2VjcmV0"), None);
     }
 
     #[test]

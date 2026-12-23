@@ -5,7 +5,7 @@
 //!
 //! | role | dir | contents |
 //! |------|-----|----------|
-//! | Hub | `hub/` | one ed25519 private key per **Node** (`nodes/<node>.key`) + the GitHub PAT (`github_pat`) + the pairing registry (`pairing.json`, #91) |
+//! | Hub | `hub/` | one ed25519 private key per **Node** (`nodes/<node>.key`) + the GitHub PAT (`github_pat`) + the pairing registry (`pairing.json`, #91) + the dashboard Basic credential (`basic_auth`, #92) |
 //! | Node | `node/` | its **Storage box** key's private half (`box_key`), HF_TOKEN (`hf_token`), per-**Engine** read tokens (`engines/<engine>.token`) |
 //! | Box | `box/` | public halves only (`authorized/<name>.pub`) |
 //!
@@ -113,6 +113,48 @@ impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Secret(<redacted>)")
     }
+}
+
+/// The fixed HTTP Basic username (#92): the password is the secret;
+/// the username is an identifier the browser prompt shows.
+const BASIC_AUTH_USER: &str = "admin";
+
+/// The dashboard HTTP Basic credential (#92, spec #57 §Hub UI): the
+/// username/password pair every non-loopback bind demands. Both halves
+/// ride [`Secret`], so the value can never reach a log line; the file
+/// itself is 0600 (ADR-0007).
+#[derive(Debug, Clone)]
+pub struct BasicCredential {
+    user: Secret,
+    pass: Secret,
+}
+
+impl BasicCredential {
+    /// A credential from plaintext halves (generation; tests).
+    pub fn new(user: impl Into<String>, pass: impl Into<String>) -> Self {
+        Self {
+            user: Secret::new(user),
+            pass: Secret::new(pass),
+        }
+    }
+
+    /// The username half.
+    pub fn user(&self) -> &Secret {
+        &self.user
+    }
+
+    /// The password half.
+    pub fn pass(&self) -> &Secret {
+        &self.pass
+    }
+}
+
+/// The credential file's shape: plaintext halves (the file is 0600,
+/// ADR-0007 — same posture as the pairing registry).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BasicAuthFile {
+    user: String,
+    pass: String,
 }
 
 /// Secrets root under the platform config dir ([`config::secrets_dir`]).
@@ -329,6 +371,62 @@ impl HubSecrets {
     /// Filesystem failure.
     pub fn revoke_github_pat(&self) -> Result<bool, SecretError> {
         delete_file(&self.pat_path())
+    }
+
+    /// Path of the dashboard Basic credential file (#92) — logged, never
+    /// its contents.
+    pub fn basic_auth_path(&self) -> PathBuf {
+        self.dir.join("basic_auth")
+    }
+
+    /// The stored dashboard Basic credential, `None` when absent.
+    ///
+    /// # Errors
+    /// Corrupt file or filesystem failure.
+    pub fn basic_auth(&self) -> Result<Option<BasicCredential>, SecretError> {
+        let path = self.basic_auth_path();
+        let Some(text) = read_file(&path)? else {
+            return Ok(None);
+        };
+        let file: BasicAuthFile =
+            serde_json::from_str(&text).map_err(|e| SecretError::Corrupt {
+                path,
+                reason: e.to_string(),
+            })?;
+        Ok(Some(BasicCredential::new(file.user, file.pass)))
+    }
+
+    /// Store the dashboard Basic credential (overwrite — rotation is
+    /// manual regenerate + put again, ADR-0007).
+    ///
+    /// # Errors
+    /// Empty halves or filesystem failure.
+    pub fn put_basic_auth(&self, cred: &BasicCredential) -> Result<(), SecretError> {
+        let file = BasicAuthFile {
+            user: cred.user().expose().to_owned(),
+            pass: cred.pass().expose().to_owned(),
+        };
+        let text = serde_json::to_string(&file).map_err(|e| SecretError::Corrupt {
+            path: self.basic_auth_path(),
+            reason: e.to_string(),
+        })?;
+        write_file(&self.basic_auth_path(), "basic auth credential", &text)
+    }
+
+    /// The dashboard Basic credential: the stored pair, or a freshly
+    /// generated one written to the store on first exposed bind (#92).
+    /// The generated password draws the pairing mint's entropy
+    /// ([`crate::hub::random_token`]).
+    ///
+    /// # Errors
+    /// Corrupt stored file or filesystem failure.
+    pub fn basic_auth_or_generate(&self) -> Result<BasicCredential, SecretError> {
+        if let Some(cred) = self.basic_auth()? {
+            return Ok(cred);
+        }
+        let cred = BasicCredential::new(BASIC_AUTH_USER, crate::hub::random_token());
+        self.put_basic_auth(&cred)?;
+        Ok(cred)
     }
 }
 
@@ -596,6 +694,25 @@ mod tests {
             assert_eq!(mode(&dir.path().join("node/box_key")), 0o600);
             assert_eq!(mode(&dir.path().join("node/engines")), 0o700);
             assert_eq!(mode(&dir.path().join("node/engines/sglang.token")), 0o600);
+        }
+    }
+
+    #[test]
+    fn hub_basic_credential_generates_once_and_roundtrips_0600() {
+        let dir = tmp();
+        let store = HubSecrets::open(dir.path());
+        assert!(store.basic_auth().expect("read absent").is_none());
+        let cred = store.basic_auth_or_generate().expect("generate");
+        assert_eq!(cred.user().expose(), "admin");
+        assert!(!cred.pass().expose().is_empty());
+        // Second call loads the stored pair — generation happens once.
+        let again = store.basic_auth_or_generate().expect("reload");
+        assert_eq!(again.user(), cred.user());
+        assert_eq!(again.pass(), cred.pass());
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir.path().join("hub")), 0o700);
+            assert_eq!(mode(&dir.path().join("hub/basic_auth")), 0o600);
         }
     }
 
