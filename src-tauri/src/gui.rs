@@ -46,7 +46,7 @@ struct TrayChrome {
 /// first-run wizard owns the launch instead (ticket #19): the backend
 /// starts when the wizard finishes.
 pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
-    let resolution = config::load(flags);
+    let resolution = config::load(flags)?;
     for warning in &resolution.warnings {
         tracing::warn!("{warning}");
     }
@@ -102,9 +102,9 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
             if wizard {
                 open_wizard(app.handle())?;
             } else {
-                open_dashboard(app.handle())?;
+                open_dashboard(app.handle(), &resolution)?;
             }
-            let tray = build_tray(app)?;
+            let tray = build_tray(app, &resolution)?;
             // The tray lives as long as its handle: dropping the
             // TrayIcon removes the icon, so manage keeps it alive for
             // the app's lifetime.
@@ -120,12 +120,13 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
 /// owner mode, the running instance's in attach mode. Close ≠ quit —
 /// hiding keeps poller and server alive, so history never gaps when the
 /// dashboard is closed. Shared by the normal launch and the wizard
-/// finish (ticket #19); the guard keeps a second call from double-opening.
-fn open_dashboard(app: &tauri::AppHandle) -> tauri::Result<()> {
+/// finish (ticket #19); the caller passes the resolution its launch path
+/// already validated — a refused config never reaches here. The guard
+/// keeps a second call from double-opening.
+fn open_dashboard(app: &tauri::AppHandle, resolution: &config::Resolution) -> tauri::Result<()> {
     if app.get_webview_window(WINDOW_LABEL).is_some() {
         return Ok(());
     }
-    let resolution = config::load(&app.state::<ShellState>().flags);
     let url: tauri::Url = shell::window_url(&resolution.config.host, resolution.config.port)
         .parse()
         .map_err(tauri::Error::InvalidUrl)?;
@@ -185,9 +186,9 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
     let store = Arc::new(store::Store::open(
         &cfg.db_path,
         &cfg.node_name,
-        &cfg.engine,
+        &cfg.engines[0].id,
     )?);
-    let engine = collector::create(&cfg.engine, &cfg.basalt_url, cfg.http_timeout_s)?;
+    let engine = collector::create(&cfg.engines[0].id, &cfg.engines[0].url, cfg.http_timeout_s)?;
     let poller = Arc::new(collector::Poller::new(
         engine,
         Arc::clone(&store),
@@ -199,9 +200,10 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
 
     let server = server::Server::bind(&cfg.host, cfg.port, store, poller)?;
     tracing::info!(
-        "home-lab-monitor: owner mode — dashboard at {} · Basalt {} · tick {}s · db {}",
+        "home-lab-monitor: owner mode — dashboard at {} · {} {} · tick {}s · db {}",
         shell::window_url(&cfg.host, cfg.port),
-        cfg.basalt_url,
+        cfg.engines[0].id,
+        cfg.engines[0].url,
         cfg.tick_s,
         cfg.db_path.display()
     );
@@ -218,8 +220,10 @@ fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>>
 /// checkbox opens on the plugin's registered state (default off,
 /// ticket #20). Linux shows the tray icon only when a menu is set —
 /// the menu is set on every platform.
-fn build_tray(app: &tauri::App) -> tauri::Result<tauri::tray::TrayIcon> {
-    let resolution = config::load(&app.state::<ShellState>().flags);
+fn build_tray(
+    app: &tauri::App,
+    resolution: &config::Resolution,
+) -> tauri::Result<tauri::tray::TrayIcon> {
     let node = MenuItem::with_id(
         app,
         "node",
@@ -325,7 +329,12 @@ fn spawn_tray_updates(app: tauri::AppHandle) {
         loop {
             std::thread::sleep(Duration::from_secs(TRAY_REFRESH_S));
             let chrome = app.state::<TrayChrome>();
-            let resolution = config::load(&app.state::<ShellState>().flags);
+            // Re-resolved each tick (flags authoritative); an edit that
+            // now refuses leaves the chrome at its last value — the
+            // refusal surfaces at the next command, not on this thread.
+            let Ok(resolution) = config::load(&app.state::<ShellState>().flags) else {
+                continue;
+            };
             let _ = chrome
                 .node
                 .set_text(format!("Node: {}", resolution.config.node_name));
@@ -367,10 +376,10 @@ fn show_main(app: &tauri::AppHandle) {
 /// plugin's current state (a fresh machine answers off).
 #[tauri::command]
 fn wizard_initial(app: tauri::AppHandle) -> Result<Value, String> {
-    let resolution = config::load(&app.state::<ShellState>().flags);
+    let resolution = config::load(&app.state::<ShellState>().flags)?;
     let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     Ok(json!({
-        "basaltUrl": resolution.config.basalt_url,
+        "basaltUrl": resolution.config.engines[0].url,
         "nodeName": resolution.config.node_name,
         "autostart": autostart,
     }))
@@ -384,7 +393,7 @@ fn wizard_test(app: tauri::AppHandle, basalt_url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("Basalt URL is empty".into());
     }
-    let timeout_s = config::load(&app.state::<ShellState>().flags)
+    let timeout_s = config::load(&app.state::<ShellState>().flags)?
         .config
         .http_timeout_s;
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -411,8 +420,9 @@ fn wizard_finish(
     autostart: bool,
 ) -> Result<(), String> {
     let flags = app.state::<ShellState>().flags.clone();
-    let resolution = config::load(&flags);
-    let url = trimmed_answer(basalt_url).unwrap_or_else(|| resolution.config.basalt_url.clone());
+    let resolution = config::load(&flags)?;
+    let url =
+        trimmed_answer(basalt_url).unwrap_or_else(|| resolution.config.engines[0].url.clone());
     let node = trimmed_answer(node_name).unwrap_or_else(|| resolution.config.node_name.clone());
 
     let path = config::config_file_path().ok_or("no config directory on this platform")?;
@@ -423,7 +433,7 @@ fn wizard_finish(
 
     // The written file is now the source of truth: re-resolve and run
     // the normal launch path against it.
-    let resolution = config::load(&flags);
+    let resolution = config::load(&flags)?;
     let cfg = &resolution.config;
     if cfg.port == 0 {
         return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
@@ -439,7 +449,7 @@ fn wizard_finish(
     }
     // Dashboard before wizard close: destroying the only window before
     // the dashboard exists would end the app (last-window-closed exit).
-    open_dashboard(&app).map_err(|e| e.to_string())?;
+    open_dashboard(&app, &resolution).map_err(|e| e.to_string())?;
     if let Some(wizard) = app.get_webview_window(WIZARD_LABEL) {
         let _ = wizard.destroy();
     }
@@ -459,12 +469,12 @@ fn trimmed_answer(value: Option<String>) -> Option<String> {
 /// and the non-loopback host guardrail.
 #[tauri::command]
 fn settings_load(app: tauri::AppHandle) -> Result<Value, String> {
-    let resolution = config::load(&app.state::<ShellState>().flags);
+    let resolution = config::load(&app.state::<ShellState>().flags)?;
     let cfg = &resolution.config;
     let stamped = store::stamped_node_name(&cfg.db_path).map_err(|e| e.to_string())?;
     let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     Ok(json!({
-        "basaltUrl": cfg.basalt_url,
+        "basaltUrl": cfg.engines[0].url,
         "nodeName": stamped.clone().unwrap_or_else(|| cfg.node_name.clone()),
         "nodeLocked": stamped.is_some(),
         "autostart": autostart,
@@ -487,7 +497,7 @@ fn settings_save(app: tauri::AppHandle, basalt_url: &str, node_name: &str) -> Re
     if node.is_empty() {
         return Err("Node name is empty".into());
     }
-    let resolution = config::load(&app.state::<ShellState>().flags);
+    let resolution = config::load(&app.state::<ShellState>().flags)?;
     let stamped =
         store::stamped_node_name(&resolution.config.db_path).map_err(|e| e.to_string())?;
     if stamped.is_some() && node != resolution.config.node_name.trim() {
@@ -578,13 +588,14 @@ mod tests {
             db_path: "/tmp/monitor.db".into(),
             node_name: "lab-node".into(),
         };
-        let quiet = config::resolve(None, &config::Flags::default(), &defaults);
+        let quiet = config::resolve(None, &config::Flags::default(), &defaults).expect("resolve");
         assert_eq!(tray_tooltip(&quiet), "home-lab-monitor — lab-node");
         let exposed = config::resolve(
             Some("host = \"0.0.0.0\""),
             &config::Flags::default(),
             &defaults,
-        );
+        )
+        .expect("resolve");
         assert!(exposed.non_loopback_host);
         assert!(
             tray_tooltip(&exposed).contains("warning: dashboard exposed on 0.0.0.0:8090 (no auth)")

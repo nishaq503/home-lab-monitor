@@ -49,7 +49,9 @@ Windows (NSIS) and macOS (arm64 dmg) artifacts ship from the same page.
 `config.toml` in the per-platform config dir (`~/.config/home-lab-monitor/`
 on Linux) is the source of truth; CLI flags override the file, the file
 overrides defaults. A bad value degrades to the default with a logged
-warning instead of bricking startup.
+warning instead of bricking startup — `[[engines]]` entries are the
+exception: an unknown engine id or duplicate entry refuses the config
+with a clear error.
 
 | key              | flag             | default                              |
 | ---------------- | ---------------- | ------------------------------------ |
@@ -62,6 +64,26 @@ warning instead of bricking startup.
 | `cors_origin`    | `--cors-origin`  | unset (opt-in)                       |
 | `http_timeout_s` | `--http-timeout` | `3.0`                                |
 | `engine`         | `--engine`       | `basalt`                             |
+
+Engines (spec #57) are declared as an `[[engines]]` array of tables —
+registry-validated `id`s, per-entry `url`s, no duplicates:
+
+```toml
+[[engines]]
+id = "basalt"
+url = "http://127.0.0.1:8080"
+
+[[engines]]
+id = "ollama"
+url = "http://127.0.0.1:11434"
+```
+
+Known ids: `basalt`, `ollama`, `llama.cpp`, `llama.cpp-router`, `vllm`,
+`sglang`. Collectors for the non-Basalt engines land in #85–88; until
+then only `basalt` collects. The `basalt_url` and `engine` keys above
+are legacy: they still load, translated to a single `[[engines]]` entry
+with a warning, and `--basalt-url`/`--engine` stay shorthand for a sole
+entry.
 
 Keep `host` on loopback: the dashboard has no auth. A non-loopback host is
 honored but raises a persistent warning (tray tooltip + settings banner).

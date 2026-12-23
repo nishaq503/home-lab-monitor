@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// served until the process ends. A bind failure stays a hard error;
 /// the owner/attach probe is the desktop shell's (see `gui`).
 fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
-    let resolution = config::load(flags);
+    let resolution = config::load(flags)?;
     for warning in &resolution.warnings {
         tracing::warn!("{warning}");
     }
@@ -55,9 +55,9 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     let store = Arc::new(store::Store::open(
         &cfg.db_path,
         &cfg.node_name,
-        &cfg.engine,
+        &cfg.engines[0].id,
     )?);
-    let engine = collector::create(&cfg.engine, &cfg.basalt_url, cfg.http_timeout_s)?;
+    let engine = collector::create(&cfg.engines[0].id, &cfg.engines[0].url, cfg.http_timeout_s)?;
     let poller = Arc::new(collector::Poller::new(
         engine,
         Arc::clone(&store),
@@ -77,8 +77,9 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     );
     tracing::info!("home-lab-monitor: dashboard at {dashboard}");
     tracing::info!(
-        "home-lab-monitor: Basalt {} · tick {}s · db {}",
-        cfg.basalt_url,
+        "home-lab-monitor: {} {} · tick {}s · db {}",
+        cfg.engines[0].id,
+        cfg.engines[0].url,
         cfg.tick_s,
         cfg.db_path.display()
     );

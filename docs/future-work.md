@@ -187,3 +187,31 @@
   vocabulary or units — rename then, while the columns are still NULL
   and no consumer exists; after Hub merge (#31) depends on the names a
   rename becomes a migration.
+
+- **Engine id vocabulary is a #60 coin-flip** — the registry landed as
+  `basalt`, `ollama`, `llama.cpp`, `llama.cpp-router`, `vllm`, `sglang`
+  (lowercase product names; the spec #57 poll plan names the engines but
+  pins no ids, and GLOSSARY has none). Ids ride the tick PK as strings, so
+  a rename is free until user configs or DB rows carry the old spelling.
+  Trigger: #86 (llama.cpp collector) or #67 (settings UI) needing a
+  different spelling — rename before configs/data exist, then treat as a
+  migration.
+- **Non-Basalt engines validate but cannot collect yet** — #60 extended
+  the registry to all six spec engines, so `[[engines]]`/`--engine` accept
+  `ollama` etc., but `collector::create` still answers `UnknownEngine` for
+  them until #85–88 land the collectors — the error says "unknown" for a
+  known id. Trigger: #85 (first non-Basalt collector) — land the collector
+  or give `create` a known-but-unimplemented error so the message stays
+  honest.
+- **Settings/wizard still merge-save the legacy `basalt_url` key** —
+  ticket #19's `merge_general` writes `basalt_url` + `node_name`; against
+  an `[[engines]]` file the legacy key is ignored with a warning (the
+  array wins), so the settings window's URL edit is a no-op for
+  `[[engines]]` users until the UI writes entries itself. Trigger: #67
+  (settings UI + wizard rework).
+- **Engine flags override only the first entry** — `--engine`/
+  `--basalt-url` are shorthand for a sole entry (spec #57); against a
+  multi-entry `[[engines]]` file they override entry 0 (a flag-induced
+  duplicate id refuses like a file duplicate). Per-entry flag syntax is
+  deliberately not built. Trigger: a user need for per-engine flags, or
+  #67 settling multi-engine editing in the UI.

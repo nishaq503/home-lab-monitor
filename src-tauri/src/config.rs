@@ -1,5 +1,5 @@
 //! Runtime configuration: one loader shared by desktop app and headless
-//! CLI (ADR-0003).
+//! CLI (ADR-0003; `[[engines]]` per the ADR-0005 amendment, spec #57).
 //!
 //! `config.toml` in per-platform config dir is source of truth; CLI flags
 //! override file, file overrides defaults. Every key mirrors a CLI flag
@@ -8,7 +8,6 @@
 //!
 //! | key | flag | default |
 //! |-----|------|---------|
-//! | `basalt_url` | `--basalt-url` | `http://127.0.0.1:8080` |
 //! | `node_name` | `--node-name` | machine hostname |
 //! | `tick_s` | `--tick` | `1.0` |
 //! | `db_path` | `--db` | per-platform data dir + `monitor.db` |
@@ -16,7 +15,23 @@
 //! | `host` | `--host` | `127.0.0.1` |
 //! | `cors_origin` | `--cors-origin` | unset (opt-in) |
 //! | `http_timeout_s` | `--http-timeout` | `3.0` |
-//! | `engine` | `--engine` | `basalt` |
+//!
+//! Engines are declared as an `[[engines]]` array of tables — `id`
+//! validated against [`crate::collector::ENGINES`], per-entry `url`, no
+//! duplicate ids:
+//!
+//! ```toml
+//! [[engines]]
+//! id = "basalt"
+//! url = "http://127.0.0.1:8080"
+//! ```
+//!
+//! The legacy `engine` (`--engine`) / `basalt_url` (`--basalt-url`) keys
+//! still load, translated to a single entry with a warning; the flags
+//! stay shorthand for a sole entry (overriding the first entry). An
+//! unknown engine id, duplicate entry, or empty url in `[[engines]]` is a
+//! hard error — the run is refused; invalid legacy/flag values still
+//! degrade per ADR-0003.
 //!
 //! Deliberately **no `autostart` key**: OS autostart plugin's state is truth
 //! (ADR-0003). Bad values degrade — key falls back to default, warning returned
@@ -41,17 +56,28 @@ pub const DEFAULT_PORT: u16 = 8090;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default per-request HTTP timeout toward Basalt, in seconds.
 pub const DEFAULT_HTTP_TIMEOUT_S: f64 = 3.0;
-/// Default (and only) engine id in v1.
+/// Default engine id when no Engine is declared.
 pub const DEFAULT_ENGINE: &str = "basalt";
+
+/// One declared Engine: registry-validated id plus its base URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineEntry {
+    /// Engine id, lowercased, member of [`crate::collector::ENGINES`].
+    pub id: String,
+    /// Engine base URL, no trailing slash.
+    pub url: String,
+}
 
 /// Resolved runtime configuration: every schema key with valid value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Basalt base URL, no trailing slash.
-    pub basalt_url: String,
+    /// Declared Engines — never empty, unique registry-validated ids, in
+    /// file order. A single-Engine config (the common case) carries one
+    /// entry; the collector fan-out per entry lands with #85–88.
+    pub engines: Vec<EngineEntry>,
     /// Stable identifier of this Node; defaults to machine hostname.
     pub node_name: String,
-    /// Seconds between Basalt polls, clamped to ≥ [`MIN_TICK_S`].
+    /// Seconds between polls, clamped to ≥ [`MIN_TICK_S`].
     pub tick_s: f64,
     /// SQLite database path.
     pub db_path: PathBuf,
@@ -61,10 +87,8 @@ pub struct Config {
     pub host: String,
     /// Opt-in CORS origin for six-route API; `None` disables CORS.
     pub cors_origin: Option<String>,
-    /// Per-request HTTP timeout toward Basalt, in seconds.
+    /// Per-request HTTP timeout toward an Engine, in seconds.
     pub http_timeout_s: f64,
-    /// Engine id selecting collector (v1: `basalt`).
-    pub engine: String,
 }
 
 /// CLI flags overriding config file; every field mirrors [`Config`] key
@@ -120,6 +144,12 @@ pub struct Resolution {
 /// over [`Flags`] over defaults, collecting warning for every value that
 /// degrades. Pure — no OS, GUI, or file access.
 ///
+/// # Errors
+///
+/// A human-readable reason for refusing the config: an `[[engines]]` entry
+/// with an unknown id, duplicate id, or empty url, or an empty engines
+/// array. Degrading values never error — they warn (ADR-0003).
+///
 /// # Examples
 ///
 /// ```
@@ -128,11 +158,16 @@ pub struct Resolution {
 ///     db_path: "/tmp/monitor.db".into(),
 ///     node_name: "node-1".into(),
 /// };
-/// let r = resolve(Some("tick_s = 0.05"), &Flags::default(), &defaults);
+/// let r = resolve(Some("tick_s = 0.05"), &Flags::default(), &defaults)
+///     .expect("a degrading value, not a refusal");
 /// assert_eq!(r.config.tick_s, 0.2); // below the floor: clamped
 /// assert!(!r.warnings.is_empty());
 /// ```
-pub fn resolve(toml: Option<&str>, flags: &Flags, defaults: &Defaults) -> Resolution {
+pub fn resolve(
+    toml: Option<&str>,
+    flags: &Flags,
+    defaults: &Defaults,
+) -> Result<Resolution, String> {
     let mut warnings = Vec::new();
     let file = match toml {
         None => FileConfig::default(),
@@ -144,22 +179,86 @@ pub fn resolve(toml: Option<&str>, flags: &Flags, defaults: &Defaults) -> Resolu
             }
         },
     };
-    let engine = str_key(
-        flags.engine.as_deref(),
-        file.engine.as_deref(),
-        DEFAULT_ENGINE,
-        "engine",
-        &mut warnings,
-    );
-    let engine = engine.to_lowercase();
-    let engine = if ENGINES.contains(&engine.as_str()) {
-        engine
-    } else {
-        warnings.push(format!(
-            "engine: unknown \"{engine}\"; using default \"{DEFAULT_ENGINE}\""
-        ));
-        DEFAULT_ENGINE.to_owned()
+    let legacy_keys = file.engine.is_some() || file.basalt_url.is_some();
+    let mut engines = match file.engines.as_deref() {
+        Some([]) => {
+            return Err("engines: empty array; declare at least one [[engines]] entry".to_owned());
+        }
+        Some(entries) => {
+            if legacy_keys {
+                warnings.push(
+                    "config.toml declares both [[engines]] and legacy engine/basalt_url keys; \
+                     legacy keys ignored"
+                        .to_owned(),
+                );
+            }
+            validate_engine_entries(entries)?
+        }
+        None => {
+            if legacy_keys {
+                warnings.push(
+                    "config.toml uses legacy engine/basalt_url keys; translated to a single \
+                     [[engines]] entry"
+                        .to_owned(),
+                );
+            }
+            let id = normalize_engine(
+                &str_key(
+                    None,
+                    file.engine.as_deref(),
+                    DEFAULT_ENGINE,
+                    "engine",
+                    &mut warnings,
+                ),
+                &mut warnings,
+            );
+            let url = str_key(
+                None,
+                file.basalt_url.as_deref(),
+                DEFAULT_BASALT_URL,
+                "basalt_url",
+                &mut warnings,
+            );
+            vec![EngineEntry {
+                id,
+                url: url.trim_end_matches('/').to_owned(),
+            }]
+        }
     };
+    // CLI flags stay shorthand for a sole entry (ticket #60): they override
+    // the first entry; an invalid flag value degrades to the default, not
+    // the file's (ADR-0003).
+    if flags.engine.is_some() {
+        engines[0].id = normalize_engine(
+            &str_key(
+                flags.engine.as_deref(),
+                None,
+                DEFAULT_ENGINE,
+                "engine",
+                &mut warnings,
+            ),
+            &mut warnings,
+        );
+    }
+    if flags.basalt_url.is_some() {
+        engines[0].url = str_key(
+            flags.basalt_url.as_deref(),
+            None,
+            DEFAULT_BASALT_URL,
+            "basalt_url",
+            &mut warnings,
+        )
+        .trim_end_matches('/')
+        .to_owned();
+    }
+    if let Some(dup) = engines.iter().enumerate().find_map(|(i, e)| {
+        engines[i + 1..]
+            .iter()
+            .any(|other| other.id == e.id)
+            .then(|| e.id.clone())
+    }) {
+        return Err(format!("engines: duplicate entry \"{dup}\""));
+    }
     let tick_s = float_key(
         flags.tick_s,
         file.tick_s,
@@ -195,17 +294,9 @@ pub fn resolve(toml: Option<&str>, flags: &Flags, defaults: &Defaults) -> Resolu
             "host {host} is not loopback; the dashboard has no auth"
         ));
     }
-    Resolution {
+    Ok(Resolution {
         config: Config {
-            basalt_url: str_key(
-                flags.basalt_url.as_deref(),
-                file.basalt_url.as_deref(),
-                DEFAULT_BASALT_URL,
-                "basalt_url",
-                &mut warnings,
-            )
-            .trim_end_matches('/')
-            .to_owned(),
+            engines,
             node_name: str_key(
                 flags.node_name.as_deref(),
                 file.node_name.as_deref(),
@@ -243,11 +334,51 @@ pub fn resolve(toml: Option<&str>, flags: &Flags, defaults: &Defaults) -> Resolu
                 },
                 &mut warnings,
             ),
-            engine,
         },
         warnings,
         non_loopback_host,
+    })
+}
+
+/// Lowercase an engine id and validate against the registry; unknown
+/// degrades to [`DEFAULT_ENGINE`] with a warning (ADR-0003 invalid-value
+/// rule).
+fn normalize_engine(raw: &str, warnings: &mut Vec<String>) -> String {
+    let id = raw.to_lowercase();
+    if ENGINES.contains(&id.as_str()) {
+        id
+    } else {
+        warnings.push(format!(
+            "engine: unknown \"{id}\"; using default \"{DEFAULT_ENGINE}\""
+        ));
+        DEFAULT_ENGINE.to_owned()
     }
+}
+
+/// Validate `[[engines]]` file entries: registry ids (case-normalized),
+/// non-empty urls. A declared Engine the monitor cannot collect must not
+/// be silently dropped (ticket #60) — hence hard errors. Duplicate ids
+/// are checked in [`resolve`] after flag overrides.
+fn validate_engine_entries(entries: &[EngineFileEntry]) -> Result<Vec<EngineEntry>, String> {
+    let mut engines = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let id = entry.id.to_lowercase();
+        if !ENGINES.contains(&id.as_str()) {
+            return Err(format!(
+                "engines[{i}]: unknown engine \"{id}\"; known ids: {}",
+                ENGINES.join(", ")
+            ));
+        }
+        let url = entry.url.trim();
+        if url.is_empty() {
+            return Err(format!("engines[{i}] (\"{id}\"): url is empty"));
+        }
+        engines.push(EngineEntry {
+            id,
+            url: url.trim_end_matches('/').to_owned(),
+        });
+    }
+    Ok(engines)
 }
 
 /// First non-empty string among candidates; empty or whitespace-only value
@@ -385,22 +516,34 @@ pub fn platform_defaults() -> Defaults {
 /// Shared loader both entry points use (desktop app, headless CLI):
 /// `config.toml` from per-platform config dir over [`platform_defaults`],
 /// resolved with `flags`.
-pub fn load(flags: &Flags) -> Resolution {
+///
+/// # Errors
+///
+/// The reason [`resolve`] refused the config.
+pub fn load(flags: &Flags) -> Result<Resolution, String> {
     let defaults = platform_defaults();
     if let Some(dir) = config_dir() {
         return load_from(&dir, flags, &defaults);
     }
-    let mut resolution = resolve(None, flags, &defaults);
+    let mut resolution = resolve(None, flags, &defaults)?;
     resolution
         .warnings
         .push("config directory could not be determined; using defaults".to_owned());
-    resolution
+    Ok(resolution)
 }
 
 /// Resolve `config.toml` from explicit config dir — testable seam behind
 /// [`load`]. Missing file silent defaults; unreadable file degrades with
 /// warning.
-pub fn load_from(config_dir: &Path, flags: &Flags, defaults: &Defaults) -> Resolution {
+///
+/// # Errors
+///
+/// The reason [`resolve`] refused the config.
+pub fn load_from(
+    config_dir: &Path,
+    flags: &Flags,
+    defaults: &Defaults,
+) -> Result<Resolution, String> {
     let path = config_dir.join(CONFIG_FILE_NAME);
     let mut io_warnings = Vec::new();
     let toml = match std::fs::read_to_string(&path) {
@@ -414,12 +557,12 @@ pub fn load_from(config_dir: &Path, flags: &Flags, defaults: &Defaults) -> Resol
             None
         }
     };
-    let resolution = resolve(toml.as_deref(), flags, defaults);
-    Resolution {
+    let resolution = resolve(toml.as_deref(), flags, defaults)?;
+    Ok(Resolution {
         config: resolution.config,
         warnings: io_warnings.into_iter().chain(resolution.warnings).collect(),
         non_loopback_host: resolution.non_loopback_host,
-    }
+    })
 }
 
 /// Merge the two general-tier keys (`basalt_url`, `node_name`) into
@@ -615,7 +758,9 @@ fn xdg_dir(var: &str) -> Option<PathBuf> {
 }
 
 /// On-disk shape of `config.toml`: every key optional, unknown keys rejected
-/// (schema closed — no `autostart` key).
+/// (schema closed — no `autostart` key). `engines` is the spec-#57
+/// replacement for `engine`/`basalt_url` — both old keys still load,
+/// translated with a warning (ticket #60).
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -628,6 +773,17 @@ struct FileConfig {
     cors_origin: Option<String>,
     http_timeout_s: Option<f64>,
     engine: Option<String>,
+    engines: Option<Vec<EngineFileEntry>>,
+}
+
+/// One `[[engines]]` table: `id` and `url` both required, unknown keys
+/// rejected. A missing field fails the parse — the whole file degrades
+/// like any malformed file.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineFileEntry {
+    id: String,
+    url: String,
 }
 
 #[cfg(test)]
@@ -643,11 +799,14 @@ mod tests {
 
     #[test]
     fn no_file_no_flags_yields_defaults() {
-        let r = resolve(None, &Flags::default(), &defaults());
+        let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
         assert_eq!(
             r.config,
             Config {
-                basalt_url: "http://127.0.0.1:8080".into(),
+                engines: vec![EngineEntry {
+                    id: "basalt".into(),
+                    url: "http://127.0.0.1:8080".into(),
+                }],
                 node_name: "test-node".into(),
                 tick_s: 1.0,
                 db_path: "/var/lib/home-lab-monitor/monitor.db".into(),
@@ -655,7 +814,6 @@ mod tests {
                 host: "127.0.0.1".into(),
                 cors_origin: None,
                 http_timeout_s: 3.0,
-                engine: "basalt".into(),
             }
         );
         assert!(r.warnings.is_empty());
@@ -675,8 +833,8 @@ mod tests {
             http_timeout_s = 5.5
             engine = "basalt"
         "#;
-        let r = resolve(Some(toml), &Flags::default(), &defaults());
-        assert_eq!(r.config.basalt_url, "http://basalt.lan:8080");
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://basalt.lan:8080");
         assert_eq!(r.config.node_name, "lab-node");
         assert_eq!(r.config.tick_s, 2.0);
         assert_eq!(r.config.db_path, PathBuf::from("/srv/monitor.db"));
@@ -684,21 +842,24 @@ mod tests {
         assert_eq!(r.config.host, "127.0.0.2");
         assert_eq!(r.config.cors_origin.as_deref(), Some("http://hub.example"));
         assert_eq!(r.config.http_timeout_s, 5.5);
-        assert_eq!(r.config.engine, "basalt");
-        assert!(r.warnings.is_empty());
+        assert_eq!(r.config.engines[0].id, "basalt");
+        // Legacy keys load translated, with their warning (ticket #60).
+        assert!(r.warnings.iter().any(|w| w.contains("legacy")));
     }
 
     #[test]
     fn partial_file_leaves_missing_keys_at_defaults_silently() {
         let r = resolve(
-            Some("basalt_url = \"http://basalt.lan:8080\""),
+            Some("tick_s = 2.0\nport = 9001"),
             &Flags::default(),
             &defaults(),
-        );
-        assert_eq!(r.config.basalt_url, "http://basalt.lan:8080");
+        )
+        .expect("resolve");
+        assert_eq!(r.config.tick_s, 2.0);
+        assert_eq!(r.config.port, 9001);
         assert_eq!(r.config.node_name, "test-node");
-        assert_eq!(r.config.tick_s, 1.0);
-        assert_eq!(r.config.port, 8090);
+        assert_eq!(r.config.engines[0].id, "basalt");
+        assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert_eq!(r.config.cors_origin, None);
         assert!(r.warnings.is_empty());
     }
@@ -711,8 +872,8 @@ mod tests {
             tick_s: Some(4.0),
             ..Flags::default()
         };
-        let r = resolve(Some(toml), &flags, &defaults());
-        assert_eq!(r.config.basalt_url, "http://flag.example");
+        let r = resolve(Some(toml), &flags, &defaults()).expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://flag.example");
         assert_eq!(r.config.tick_s, 4.0);
         assert_eq!(r.config.port, 9000);
         assert_eq!(r.config.host, "127.0.0.3");
@@ -724,7 +885,8 @@ mod tests {
                 ..Flags::default()
             },
             &defaults(),
-        );
+        )
+        .expect("resolve");
         assert_eq!(r.config.node_name, "flag-node");
         assert!(r.warnings.is_empty());
     }
@@ -736,8 +898,8 @@ mod tests {
         // Empty strings on every string key: default + warning, valid keys in
         // same file survive.
         let toml = "basalt_url = \"\"\nnode_name = \"\"\ndb_path = \"\"\nhost = \"\"\ncors_origin = \"\"\nport = 9000\n";
-        let r = resolve(Some(toml), &Flags::default(), &d);
-        assert_eq!(r.config.basalt_url, "http://127.0.0.1:8080");
+        let r = resolve(Some(toml), &Flags::default(), &d).expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert_eq!(r.config.node_name, "test-node");
         assert_eq!(
             r.config.db_path,
@@ -762,20 +924,21 @@ mod tests {
                 ..Flags::default()
             },
             &d,
-        );
+        )
+        .expect("resolve");
         assert_eq!(r.config.host, "127.0.0.1");
         assert!(r.warnings.iter().any(|w| w.contains("host")));
 
         // Engine: unknown ids degrade; case normalized.
-        let r = resolve(Some("engine = \"ollama\""), &Flags::default(), &d);
-        assert_eq!(r.config.engine, "basalt");
+        let r = resolve(Some("engine = \"nvidia\""), &Flags::default(), &d).expect("resolve");
+        assert_eq!(r.config.engines[0].id, "basalt");
         assert!(r.warnings.iter().any(|w| w.contains("engine")));
-        let r = resolve(Some("engine = \"Basalt\""), &Flags::default(), &d);
-        assert_eq!(r.config.engine, "basalt");
-        assert!(r.warnings.is_empty());
+        let r = resolve(Some("engine = \"Basalt\""), &Flags::default(), &d).expect("resolve");
+        assert_eq!(r.config.engines[0].id, "basalt");
+        assert!(!r.warnings.iter().any(|w| w.contains("unknown")));
 
         // Numerics: non-positive or non-finite timeout and tick degrade.
-        let r = resolve(Some("http_timeout_s = 0\n"), &Flags::default(), &d);
+        let r = resolve(Some("http_timeout_s = 0\n"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.http_timeout_s, 3.0);
         assert!(r.warnings.iter().any(|w| w.contains("http_timeout_s")));
         let r = resolve(
@@ -785,7 +948,8 @@ mod tests {
                 ..Flags::default()
             },
             &d,
-        );
+        )
+        .expect("resolve");
         assert_eq!(r.config.http_timeout_s, 3.0);
         assert!(r.warnings.iter().any(|w| w.contains("http_timeout_s")));
         let r = resolve(
@@ -795,7 +959,8 @@ mod tests {
                 ..Flags::default()
             },
             &d,
-        );
+        )
+        .expect("resolve");
         assert_eq!(r.config.tick_s, 1.0);
         assert!(r.warnings.iter().any(|w| w.contains("tick_s")));
     }
@@ -803,13 +968,13 @@ mod tests {
     #[test]
     fn tick_s_clamps_to_the_floor() {
         let d = defaults();
-        let r = resolve(Some("tick_s = 0.1"), &Flags::default(), &d);
+        let r = resolve(Some("tick_s = 0.1"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.tick_s, 0.2);
         assert!(r.warnings.iter().any(|w| w.contains("tick_s")));
-        let r = resolve(Some("tick_s = -1"), &Flags::default(), &d);
+        let r = resolve(Some("tick_s = -1"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.tick_s, 0.2);
         assert!(r.warnings.iter().any(|w| w.contains("tick_s")));
-        let r = resolve(Some("tick_s = 5.0"), &Flags::default(), &d);
+        let r = resolve(Some("tick_s = 5.0"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.tick_s, 5.0);
         assert!(r.warnings.is_empty());
         let r = resolve(
@@ -819,7 +984,8 @@ mod tests {
                 ..Flags::default()
             },
             &d,
-        );
+        )
+        .expect("resolve");
         assert_eq!(r.config.tick_s, 0.2);
         assert!(r.warnings.iter().any(|w| w.contains("tick_s")));
     }
@@ -828,8 +994,8 @@ mod tests {
     fn malformed_or_unschemaled_files_fall_back_entirely() {
         let d = defaults();
         // Malformed TOML: whole file ignored.
-        let r = resolve(Some("this is not [ toml"), &Flags::default(), &d);
-        assert_eq!(r.config.basalt_url, "http://127.0.0.1:8080");
+        let r = resolve(Some("this is not [ toml"), &Flags::default(), &d).expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert_eq!(r.config.tick_s, 1.0);
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
         // Unknown keys rejected — schema closed (no autostart key).
@@ -837,16 +1003,26 @@ mod tests {
             Some("basalt_url = \"http://x.example\"\nautostart = true\n"),
             &Flags::default(),
             &d,
-        );
-        assert_eq!(r.config.basalt_url, "http://127.0.0.1:8080");
+        )
+        .expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert!(r.warnings.iter().any(|w| w.contains("autostart")));
         // Type mismatch: whole file ignored, with serde's reason.
-        let r = resolve(Some("tick_s = \"fast\"\n"), &Flags::default(), &d);
+        let r = resolve(Some("tick_s = \"fast\"\n"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.tick_s, 1.0);
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
         // Out-of-range port: same whole-file path.
-        let r = resolve(Some("port = 99999\n"), &Flags::default(), &d);
+        let r = resolve(Some("port = 99999\n"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.port, 8090);
+        assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
+        // [[engines]] entry missing `id`: parse failure, whole file degrades.
+        let r = resolve(
+            Some("[[engines]]\nurl = \"http://x.example\"\n"),
+            &Flags::default(),
+            &d,
+        )
+        .expect("resolve");
+        assert_eq!(r.config.engines[0].id, "basalt");
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
     }
 
@@ -854,12 +1030,14 @@ mod tests {
     fn non_loopback_host_raises_the_persistent_signal() {
         let d = defaults();
         for host in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "127.5.5.5"] {
-            let r = resolve(Some(&format!("host = \"{host}\"")), &Flags::default(), &d);
+            let r = resolve(Some(&format!("host = \"{host}\"")), &Flags::default(), &d)
+                .expect("resolve");
             assert!(!r.non_loopback_host, "{host} should count as loopback");
             assert!(r.warnings.is_empty());
         }
         for host in ["0.0.0.0", "192.168.1.7", "monitor.lan"] {
-            let r = resolve(Some(&format!("host = \"{host}\"")), &Flags::default(), &d);
+            let r = resolve(Some(&format!("host = \"{host}\"")), &Flags::default(), &d)
+                .expect("resolve");
             assert!(r.non_loopback_host, "{host} should not count as loopback");
             assert!(r.warnings.iter().any(|w| w.contains("host")));
         }
@@ -871,20 +1049,22 @@ mod tests {
                 ..Flags::default()
             },
             &d,
-        );
+        )
+        .expect("resolve");
         assert!(r.non_loopback_host);
     }
 
     #[test]
     fn values_are_normalized() {
         let d = defaults();
-        // Trailing slashes on basalt_url stripped (Python-era parity).
+        // Trailing slashes on the engine url stripped (Python-era parity).
         let r = resolve(
             Some("basalt_url = \"http://basalt.lan:8080/\""),
             &Flags::default(),
             &d,
-        );
-        assert_eq!(r.config.basalt_url, "http://basalt.lan:8080");
+        )
+        .expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://basalt.lan:8080");
         let r = resolve(
             None,
             &Flags {
@@ -892,11 +1072,13 @@ mod tests {
                 ..Flags::default()
             },
             &d,
-        );
-        assert_eq!(r.config.basalt_url, "http://flag.example");
+        )
+        .expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://flag.example");
         // Leading ~ in db_path expands under home directory.
         if let Some(home) = std::env::home_dir() {
-            let r = resolve(Some("db_path = \"~/monitor.db\""), &Flags::default(), &d);
+            let r = resolve(Some("db_path = \"~/monitor.db\""), &Flags::default(), &d)
+                .expect("resolve");
             assert_eq!(r.config.db_path, home.join("monitor.db"));
         }
     }
@@ -909,7 +1091,7 @@ mod tests {
             "tick_s = 7.0\nnode_name = \"file-node\"\n",
         )
         .expect("write config");
-        let r = load_from(dir.path(), &Flags::default(), &defaults());
+        let r = load_from(dir.path(), &Flags::default(), &defaults()).expect("load_from");
         assert_eq!(r.config.tick_s, 7.0);
         assert_eq!(r.config.node_name, "file-node");
         assert!(r.warnings.is_empty());
@@ -918,8 +1100,8 @@ mod tests {
     #[test]
     fn load_from_missing_file_is_silent_defaults() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let r = load_from(dir.path(), &Flags::default(), &defaults());
-        assert_eq!(r.config.basalt_url, "http://127.0.0.1:8080");
+        let r = load_from(dir.path(), &Flags::default(), &defaults()).expect("load_from");
+        assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert_eq!(r.config.node_name, "test-node");
         assert!(r.warnings.is_empty());
     }
@@ -928,8 +1110,8 @@ mod tests {
     fn load_from_unreadable_file_warns_and_degrades() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         std::fs::create_dir(dir.path().join("config.toml")).expect("mkdir");
-        let r = load_from(dir.path(), &Flags::default(), &defaults());
-        assert_eq!(r.config.basalt_url, "http://127.0.0.1:8080");
+        let r = load_from(dir.path(), &Flags::default(), &defaults()).expect("load_from");
+        assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
     }
 
@@ -1084,5 +1266,146 @@ mod tests {
             std::fs::read_to_string(&path).expect("read"),
             "basalt_url = \"http://b2:1\"\nnode_name = \"n\"\n"
         );
+    }
+
+    // --- ticket #60: [[engines]] array of tables ---
+
+    #[test]
+    fn engines_array_declares_several_engines_in_file_order() {
+        let toml = r#"
+            [[engines]]
+            id = "basalt"
+            url = "http://basalt.lan:8080/"
+
+            [[engines]]
+            id = "Ollama"
+            url = "http://127.0.0.1:11434"
+        "#;
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.engines,
+            vec![
+                EngineEntry {
+                    id: "basalt".into(),
+                    url: "http://basalt.lan:8080".into(),
+                },
+                EngineEntry {
+                    id: "ollama".into(),
+                    url: "http://127.0.0.1:11434".into(),
+                },
+            ]
+        );
+        assert!(r.warnings.is_empty());
+    }
+
+    #[test]
+    fn engines_entry_unknown_id_refuses_the_config() {
+        let toml = "[[engines]]\nid = \"nvidia\"\nurl = \"http://127.0.0.1:1\"\n";
+        let e = resolve(Some(toml), &Flags::default(), &defaults())
+            .expect_err("unknown engine id refuses");
+        assert!(e.contains("nvidia"), "{e}");
+    }
+
+    #[test]
+    fn engines_duplicate_entry_refuses_the_config() {
+        let toml = r#"
+            [[engines]]
+            id = "ollama"
+            url = "http://127.0.0.1:11434"
+
+            [[engines]]
+            id = "Ollama"
+            url = "http://127.0.0.1:11435"
+        "#;
+        let e = resolve(Some(toml), &Flags::default(), &defaults())
+            .expect_err("duplicate engine entry refuses");
+        assert!(e.contains("ollama"), "{e}");
+    }
+
+    #[test]
+    fn engines_entry_empty_url_refuses_the_config() {
+        let toml = "[[engines]]\nid = \"vllm\"\nurl = \"  \"\n";
+        let e = resolve(Some(toml), &Flags::default(), &defaults()).expect_err("empty url refuses");
+        assert!(e.contains("vllm"), "{e}");
+    }
+
+    #[test]
+    fn engines_empty_array_refuses_the_config() {
+        let e = resolve(Some("engines = []"), &Flags::default(), &defaults())
+            .expect_err("empty engines array refuses");
+        assert!(e.contains("engines"), "{e}");
+    }
+
+    #[test]
+    fn legacy_keys_translate_to_a_single_entry_with_a_warning() {
+        let toml = "engine = \"basalt\"\nbasalt_url = \"http://basalt.lan:8080\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.engines,
+            vec![EngineEntry {
+                id: "basalt".into(),
+                url: "http://basalt.lan:8080".into(),
+            }]
+        );
+        assert!(r.warnings.iter().any(|w| w.contains("legacy")));
+    }
+
+    #[test]
+    fn engines_array_wins_over_legacy_keys_with_a_warning() {
+        let toml =
+            "engine = \"basalt\"\n[[engines]]\nid = \"ollama\"\nurl = \"http://127.0.0.1:11434\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.engines.len(), 1);
+        assert_eq!(r.config.engines[0].id, "ollama");
+        assert!(r.warnings.iter().any(|w| w.contains("legacy")));
+    }
+
+    #[test]
+    fn engine_flags_are_shorthand_for_a_sole_entry() {
+        // Flags alone: one entry from flags over defaults.
+        let r = resolve(
+            None,
+            &Flags {
+                engine: Some("ollama".into()),
+                basalt_url: Some("http://127.0.0.1:11434".into()),
+                ..Flags::default()
+            },
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(
+            r.config.engines,
+            vec![EngineEntry {
+                id: "ollama".into(),
+                url: "http://127.0.0.1:11434".into(),
+            }]
+        );
+        assert!(r.warnings.is_empty());
+
+        // Flags override the first entry of a file-declared array.
+        let toml = "[[engines]]\nid = \"basalt\"\nurl = \"http://127.0.0.1:8080\"\n[[engines]]\nid = \"ollama\"\nurl = \"http://127.0.0.1:11434\"\n";
+        let r = resolve(
+            Some(toml),
+            &Flags {
+                basalt_url: Some("http://basalt.lan:9999".into()),
+                ..Flags::default()
+            },
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.engines[0].url, "http://basalt.lan:9999");
+        assert_eq!(r.config.engines[1].url, "http://127.0.0.1:11434");
+
+        // A flag colliding with another entry refuses like a file duplicate.
+        let e = resolve(
+            Some(toml),
+            &Flags {
+                engine: Some("ollama".into()),
+                ..Flags::default()
+            },
+            &defaults(),
+        )
+        .expect_err("flag-induced duplicate refuses");
+        assert!(e.contains("ollama"), "{e}");
     }
 }

@@ -36,7 +36,7 @@ pub struct Harvest {
 /// impls must be thread-safe (BasaltCollector's ureq agent, regexes, and
 /// strings are).
 pub trait EngineCollector: Send + Sync {
-    /// Registry name; [`ENGINES`] is `--engine` vocabulary.
+    /// Registry name; [`ENGINES`] is the `--engine` and `[[engines]]` vocabulary.
     fn name(&self) -> &'static str;
 
     /// One poll pass: fetch engine surface, build Tick and Turns.
@@ -70,16 +70,25 @@ pub enum CollectorError {
     UnknownEngine(String),
 }
 
-/// Engine ids runtime registry can construct — `--engine` vocabulary.
-/// Config layer validates flag values against this list.
-pub const ENGINES: &[&str] = &["basalt"];
+/// Known engine ids (spec #57 registry): the `--engine` and `[[engines]]`
+/// vocabulary. The config layer validates against this list; collectors
+/// exist for `basalt` today — #85–88 land the rest.
+pub const ENGINES: &[&str] = &[
+    "basalt",
+    "ollama",
+    "llama.cpp",
+    "llama.cpp-router",
+    "vllm",
+    "sglang",
+];
 
 /// Construct registered collector for `engine` (ADR-0002 seam 3: runtime
 /// registry; [`BasaltCollector`] only impl in v1).
 ///
 /// # Errors
 ///
-/// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`], or pattern
+/// [`CollectorError::UnknownEngine`] for ids outside [`ENGINES`] — and for
+/// known ids whose collector has not landed yet (#85–88) — or pattern
 /// compilation failure (const patterns — unreachable in practice).
 pub fn create(
     engine: &str,
@@ -701,10 +710,21 @@ basalt_quoted \"5\"\n";
 
     #[test]
     fn registry_constructs_the_basalt_collector() {
-        assert_eq!(ENGINES, ["basalt"]);
+        assert_eq!(
+            ENGINES,
+            [
+                "basalt",
+                "ollama",
+                "llama.cpp",
+                "llama.cpp-router",
+                "vllm",
+                "sglang"
+            ]
+        );
         assert!(ENGINES.contains(&crate::config::DEFAULT_ENGINE));
         let c = create("basalt", "http://127.0.0.1:9", 3.0).expect("basalt");
         assert_eq!(c.name(), "basalt");
+        // Known id without a collector yet (#86): refuses until it lands.
         assert!(matches!(
             create("llama.cpp", "http://127.0.0.1:9", 3.0),
             Err(CollectorError::UnknownEngine(_))
