@@ -7,14 +7,17 @@
 //!    file sizes, and tick counts that vary with run duration. Two correct
 //!    runs of the same monitor never agree on those, so they carry no
 //!    parity signal.
-//! 2. The seam divergences reserved by ADR-0002 are whitelisted: the `node`
-//!    column on rows, composite PKs, the additive `node_name` API field, and
-//!    the `meta` table. Everything else is compared exactly.
+//! 2. The seam divergences reserved by ADR-0002 and the engine dimension
+//!    (ADR-0005/spec #59) are whitelisted: the `node`/`engine` columns on
+//!    rows, the additive quantile columns, composite PKs, the additive
+//!    `node_name` API field, and the `meta` table. Everything else is
+//!    compared exactly.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use home_lab_monitor::store::QUANTILE_COLUMNS;
 use serde_json::Value;
 
 /// Run-dependent fields per bundle file, as paths into the JSON document.
@@ -222,10 +225,13 @@ fn strip_rows(rows: &mut Value, keys: &[&str]) {
 
 fn diff_rows_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>) {
     if rel == "db/ticks.json" {
-        // ts is wall-clock; node column whitelisted; identical gauges repeat
-        // every tick
-        strip_rows(a, &["ts", "node"]);
-        strip_rows(b, &["ts", "node"]);
+        // ts is wall-clock; node/engine columns and the additive quantile
+        // columns are whitelisted (ADR-0002, ADR-0005/spec #59); identical
+        // gauges repeat every tick
+        let mut reserved: Vec<&str> = vec!["ts", "node", "engine"];
+        reserved.extend(QUANTILE_COLUMNS.iter().map(|(c, _)| *c));
+        strip_rows(a, &reserved);
+        strip_rows(b, &reserved);
         dedupe_sorted(a);
         dedupe_sorted(b);
     } else {
@@ -233,6 +239,17 @@ fn diff_rows_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>
         strip_rows(b, &["node"]);
     }
     deep_diff(a, b, rel, out, &BTreeSet::new());
+}
+
+/// Schema-diff reserved columns per table: ADR-0002 `node` everywhere;
+/// spec #59/ADR-0005 `engine` + additive quantile columns on `ticks`.
+fn reserved_columns(table: &str) -> Vec<&'static str> {
+    let mut reserved = vec!["node"];
+    if table == "ticks" {
+        reserved.push("engine");
+        reserved.extend(QUANTILE_COLUMNS.iter().map(|(c, _)| *c));
+    }
+    reserved
 }
 
 fn table_cols(v: &Value) -> BTreeMap<String, Vec<Value>> {
@@ -250,8 +267,8 @@ fn table_cols(v: &Value) -> BTreeMap<String, Vec<Value>> {
         .unwrap_or_default()
 }
 
-/// PK column names in schema order, excluding the ADR-0002-reserved `node`
-/// (composite PKs are whitelisted).
+/// PK column names in schema order, excluding the reserved key prefix
+/// (ADR-0002 `node`, spec #59 `engine`; composite PKs are whitelisted).
 fn pk_list(v: &Value) -> Vec<String> {
     v.get("columns")
         .and_then(Value::as_array)
@@ -266,7 +283,7 @@ fn pk_list(v: &Value) -> Vec<String> {
                         None
                     }
                 })
-                .filter(|name| name != "node")
+                .filter(|name| name != "node" && name != "engine")
                 .collect()
         })
         .unwrap_or_default()
@@ -295,8 +312,8 @@ fn diff_table(name: &str, ta: &Value, tb: &Value, out: &mut Vec<String>) {
         }
     }
     for col in cb.keys() {
-        if !ca.contains_key(col) && col != "node" {
-            // ADR-0002: node column reserved
+        if !ca.contains_key(col) && !reserved_columns(name).contains(&col.as_str()) {
+            // ADR-0002/ADR-0005: node, engine and quantile columns reserved
             out.push(format!(
                 "db/schema.json tables.{name}.columns.{col}: undeclared new column"
             ));

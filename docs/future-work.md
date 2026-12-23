@@ -179,3 +179,11 @@
   gated. Trigger: Hub ingest/listener work (#31) or a LAN-exposure
   decision introduces real non-loopback binds — allowlist the
   machine's interface addresses then.
+- **Quantile column names are a #59 coin-flip** — the nine additive tick
+  columns landed as `ttft_p50`…`e2e_p99` (spec vocabulary TTFT/TPOT/e2e ×
+  p50/p90/p99, snake-cased); no ADR or GLOSSARY entry pins them, and the
+  parity harness whitelists them by name (`store::QUANTILE_COLUMNS`).
+  Trigger: #66 (API contract) or #94 (population) wants different
+  vocabulary or units — rename then, while the columns are still NULL
+  and no consumer exists; after Hub merge (#31) depends on the names a
+  rename becomes a migration.

@@ -1,13 +1,17 @@
 //! SQLite store: one-second gauge **Ticks** and per-request **Turn** rows,
-//! node-scoped per ADR-0002 reservations.
+//! node-scoped per ADR-0002 reservations and engine-stamped per ADR-0005 /
+//! spec #59.
 //!
 //! DDL matches Python era verbatim for every shared column; reserved
-//! additions are `node TEXT NOT NULL` column, composite `(node, ts)` /
-//! `(node, id)` primary keys with `ON CONFLICT` upserts, small `meta` table
+//! additions are `node TEXT NOT NULL` + `engine TEXT NOT NULL` columns,
+//! composite `(node, engine, ts)` / `(node, id)` primary keys with
+//! `ON CONFLICT` upserts, nine additive quantile columns (NULL until
+//! populated — #66 contract, #94 population), small `meta` table
 //! (Node-name stamp), migration state in `PRAGMA user_version`. Legacy
 //! Python-era `monitor.db` undergoes one-time data-preserving rebuild on
-//! first open; Node name stamped exactly once — caller-supplied name seeds
-//! only DBs lacking one, identity thereafter read from DB.
+//! first open; v1-era DBs (pre-engine) rebuild the same way, stamped with
+//! the configured Engine; Node name stamped exactly once — caller-supplied
+//! name seeds only DBs lacking one, identity thereafter read from DB.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -16,8 +20,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 /// Migration state version stored in `PRAGMA user_version`; Rust core
-/// bumps legacy DB to this after one-time rebuild.
-const MIGRATION_VERSION: i64 = 1;
+/// bumps legacy DBs to this after the one-time rebuild (version 2 adds
+/// the Engine dimension + quantile columns, spec #59).
+const MIGRATION_VERSION: i64 = 2;
 
 /// Tick data columns in schema order with SQLite type. `ts REAL` heads
 /// table; `model_state` only TEXT gauge, ten REAL entries only non-integer
@@ -75,6 +80,22 @@ const TICK_COLUMNS: [(&str, &str); 52] = [
     ("uptime_s", "REAL"),
     ("requests_total", "INTEGER"),
     ("in_flight", "INTEGER"),
+];
+
+/// Nine additive quantile columns (spec #57 Foundation): TTFT/TPOT/e2e ×
+/// p50/p90/p99, cumulative-since-start semantics. NULL until populated —
+/// contract half #66, population #94. Public so the parity harness can
+/// whitelist them (ADR-0005).
+pub const QUANTILE_COLUMNS: [(&str, &str); 9] = [
+    ("ttft_p50", "REAL"),
+    ("ttft_p90", "REAL"),
+    ("ttft_p99", "REAL"),
+    ("tpot_p50", "REAL"),
+    ("tpot_p90", "REAL"),
+    ("tpot_p99", "REAL"),
+    ("e2e_p50", "REAL"),
+    ("e2e_p90", "REAL"),
+    ("e2e_p99", "REAL"),
 ];
 
 /// Turn data columns in schema order with SQLite type. `id` (Basalt's
@@ -449,18 +470,21 @@ pub struct PruneResult {
 
 /// Node-scoped SQLite store. One connection behind mutex serves writes and
 /// reads (WAL mode keeps them concurrent, as in Python era); Node name read
-/// from `meta` table at open, stamped on every row.
+/// from `meta` table at open, stamped on every row; Engine id stamped on
+/// every tick row (spec #59).
 pub struct Store {
     conn: Mutex<Connection>,
     path: PathBuf,
     node: String,
+    engine: String,
 }
 
 impl Store {
     /// Open (creating if needed) DB at `path`. `node_name` seeds meta table
     /// only when DB lacks Node name; stamped identity read from DB on every
-    /// later open.
-    pub fn open(path: &Path, node_name: &str) -> Result<Self, StoreError> {
+    /// later open. `engine` is the configured Engine id stamped on every
+    /// tick row and on rebuilt pre-engine rows (spec #59).
+    pub fn open(path: &Path, node_name: &str, engine: &str) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -471,7 +495,9 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < MIGRATION_VERSION {
             if is_legacy(&conn)? {
-                rebuild_legacy(&mut conn, node_name)?;
+                rebuild_legacy(&mut conn, node_name, engine)?;
+            } else if needs_engine_rebuild(&conn)? {
+                rebuild_engine(&mut conn, engine)?;
             } else {
                 conn.execute_batch(&fresh_schema())?;
             }
@@ -488,6 +514,7 @@ impl Store {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
             node,
+            engine: engine.to_owned(),
         })
     }
 
@@ -496,13 +523,14 @@ impl Store {
         &self.node
     }
 
-    /// Persist one Tick; re-recording same `ts` replaces row
-    /// (`ON CONFLICT(node, ts)`), as `INSERT OR REPLACE` did in Python.
+    /// Persist one Tick stamped with this store's Engine; re-recording
+    /// same `(node, engine, ts)` replaces row (`ON CONFLICT(node, engine,
+    /// ts)`), as `INSERT OR REPLACE` did in Python.
     pub fn record_tick(&self, tick: &Tick) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             &tick_upsert_sql(),
-            rusqlite::params_from_iter(tick_values(&self.node, tick)),
+            rusqlite::params_from_iter(tick_values(&self.node, &self.engine, tick)),
         )?;
         Ok(())
     }
@@ -703,10 +731,12 @@ fn fresh_schema() -> String {
 }
 
 fn ticks_ddl(table: &str) -> String {
-    let mut sql =
-        format!("CREATE TABLE IF NOT EXISTS {table} (\n    node TEXT NOT NULL,\n    ts REAL,\n");
+    let mut sql = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (\n    node TEXT NOT NULL,\n    engine TEXT NOT NULL,\n    ts REAL,\n"
+    );
     sql.push_str(&column_defs(&TICK_COLUMNS));
-    sql.push_str("    PRIMARY KEY (node, ts)\n);");
+    sql.push_str(&column_defs(&QUANTILE_COLUMNS));
+    sql.push_str("    PRIMARY KEY (node, engine, ts)\n);");
     sql
 }
 
@@ -726,10 +756,11 @@ fn column_defs(cols: &[(&str, &str)]) -> String {
     out
 }
 
-/// Ticks upsert: `ON CONFLICT(node, ts)` replaces row in place — Python-era
-/// `INSERT OR REPLACE` semantics, expressed per ADR-0002.
+/// Ticks upsert: `ON CONFLICT(node, engine, ts)` replaces row in place —
+/// Python-era `INSERT OR REPLACE` semantics per ADR-0002, extended with
+/// the Engine dimension (spec #59).
 fn tick_upsert_sql() -> String {
-    let mut cols = vec!["node", "ts"];
+    let mut cols = vec!["node", "engine", "ts"];
     cols.extend(TICK_COLUMNS.iter().map(|(c, _)| *c));
     let placeholders = "?,".repeat(cols.len()).trim_end_matches(',').to_owned();
     let updates = TICK_COLUMNS
@@ -738,7 +769,7 @@ fn tick_upsert_sql() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "INSERT INTO ticks ({}) VALUES ({}) ON CONFLICT(node, ts) DO UPDATE SET {}",
+        "INSERT INTO ticks ({}) VALUES ({}) ON CONFLICT(node, engine, ts) DO UPDATE SET {}",
         cols.join(", "),
         placeholders,
         updates
@@ -746,9 +777,14 @@ fn tick_upsert_sql() -> String {
 }
 
 /// Bind values for ticks upsert, in column order.
-fn tick_values<'a>(node: &'a dyn rusqlite::ToSql, tick: &'a Tick) -> Vec<&'a dyn rusqlite::ToSql> {
+fn tick_values<'a>(
+    node: &'a dyn rusqlite::ToSql,
+    engine: &'a dyn rusqlite::ToSql,
+    tick: &'a Tick,
+) -> Vec<&'a dyn rusqlite::ToSql> {
     vec![
         node,
+        engine,
         &tick.ts,
         &tick.prefill_tok_s,
         &tick.decode_tok_s,
@@ -1095,11 +1131,31 @@ fn is_legacy(conn: &Connection) -> Result<bool, StoreError> {
     Ok(!has_node)
 }
 
+/// True when `ticks` exists but predates the Engine dimension: no
+/// `engine` column (v1-era Rust-core DB, spec #59).
+fn needs_engine_rebuild(conn: &Connection) -> Result<bool, StoreError> {
+    let has_ticks: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='ticks'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_ticks {
+        return Ok(false);
+    }
+    let has_engine: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('ticks') WHERE name='engine'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(!has_engine)
+}
+
 /// One-time data-preserving rebuild of legacy Python-era tables: rename
-/// aside, recreate with `node` column + composite PKs (fresh schema), copy
-/// every row under flag's Node name, drop originals. Atomic: failure
-/// mid-way rolls whole migration back.
-fn rebuild_legacy(conn: &mut Connection, node_name: &str) -> Result<(), StoreError> {
+/// aside, recreate with `node`/`engine` columns + composite PKs (fresh
+/// schema), copy every row under flag's Node name and the configured
+/// Engine, drop originals. Atomic: failure mid-way rolls whole migration
+/// back.
+fn rebuild_legacy(conn: &mut Connection, node_name: &str, engine: &str) -> Result<(), StoreError> {
     let txn = conn.transaction()?;
     txn.execute_batch(
         "ALTER TABLE ticks RENAME TO ticks_legacy;
@@ -1108,25 +1164,66 @@ fn rebuild_legacy(conn: &mut Connection, node_name: &str) -> Result<(), StoreErr
     )?;
     txn.execute_batch(&fresh_schema())?;
     txn.execute(
-        &legacy_copy_sql("ticks", &["ts"], &TICK_COLUMNS),
+        &legacy_copy_sql(
+            "ticks",
+            &["node", "engine", "ts"],
+            &["?", "?", "ts"],
+            &TICK_COLUMNS,
+        ),
+        [node_name, engine],
+    )?;
+    txn.execute(
+        &legacy_copy_sql("turns", &["node"], &["?"], &TURN_COLUMNS),
         [node_name],
     )?;
-    txn.execute(&legacy_copy_sql("turns", &[], &TURN_COLUMNS), [node_name])?;
     txn.execute_batch("DROP TABLE ticks_legacy; DROP TABLE turns_legacy;")?;
     txn.commit()?;
     Ok(())
 }
 
-/// `INSERT INTO <table> (node, <extra>, <cols>) SELECT ?, ... FROM
-/// <table>_legacy`, built from shared column lists.
-fn legacy_copy_sql(table: &str, extra: &[&str], cols: &[(&str, &str)]) -> String {
-    let names = extra
+/// One-time data-preserving rebuild of the Engine dimension (spec #59,
+/// ADR-0005): rename `ticks` aside, recreate with `engine` column +
+/// `(node, engine, ts)` PK + additive quantile columns, copy every row
+/// keeping its stamped node and gaining the configured Engine, drop the
+/// original. Quantiles land NULL. Atomic: failure mid-way rolls whole
+/// migration back.
+fn rebuild_engine(conn: &mut Connection, engine: &str) -> Result<(), StoreError> {
+    let txn = conn.transaction()?;
+    txn.execute_batch("ALTER TABLE ticks RENAME TO ticks_legacy;")?;
+    txn.execute_batch(&ticks_ddl("ticks"))?;
+    txn.execute(
+        &legacy_copy_sql(
+            "ticks",
+            &["node", "engine", "ts"],
+            &["node", "?", "ts"],
+            &TICK_COLUMNS,
+        ),
+        [engine],
+    )?;
+    txn.execute_batch("DROP TABLE ticks_legacy;")?;
+    txn.commit()?;
+    Ok(())
+}
+
+/// `INSERT INTO <table> (<head>, <cols>) SELECT <head_sel>, <cols> FROM
+/// <table>_legacy`, built from shared column lists. `head` names the
+/// leading columns; `head_sel` gives each one's SELECT expression — `?`
+/// for a bound literal (legacy rows lack the stamp), the column name when
+/// the legacy row already carries it.
+fn legacy_copy_sql(table: &str, head: &[&str], head_sel: &[&str], cols: &[(&str, &str)]) -> String {
+    let names = head
         .iter()
-        .map(|c| (*c).to_string())
-        .chain(cols.iter().map(|(c, _)| (*c).to_string()))
+        .copied()
+        .chain(cols.iter().map(|(c, _)| *c))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("INSERT INTO {table} (node, {names}) SELECT ?, {names} FROM {table}_legacy")
+    let selects = head_sel
+        .iter()
+        .copied()
+        .chain(cols.iter().map(|(c, _)| *c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {table} ({names}) SELECT {selects} FROM {table}_legacy")
 }
 
 #[cfg(test)]
@@ -1165,7 +1262,7 @@ mod tests {
     fn fresh_store_schema_is_python_plus_reservations() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("monitor.db");
-        let _store = Store::open(&path, "test-node").expect("open fresh store");
+        let _store = Store::open(&path, "test-node", "basalt").expect("open fresh store");
         let base = baseline_schema();
         let conn = rusqlite::Connection::open(&path).expect("reopen");
 
@@ -1197,16 +1294,41 @@ mod tests {
                     "{table}.{name} default"
                 );
             }
-            // Reserved addition: `node` only — TEXT NOT NULL.
+            // Reserved additions: ADR-0002 `node` everywhere; spec #59
+            // `engine` + additive quantile columns on `ticks`.
             let extra: Vec<&str> = cand
                 .iter()
                 .map(|c| c.0.as_str())
                 .filter(|n| !base_cols.iter().any(|bc| bc[0].as_str() == Some(n)))
                 .collect();
-            assert_eq!(extra, ["node"], "{table}: undeclared new columns");
+            let mut expect_extra = vec!["node"];
+            if table == "ticks" {
+                expect_extra.push("engine");
+                expect_extra.extend(QUANTILE_COLUMNS.iter().map(|(c, _)| *c));
+                // Quantile columns: REAL, nullable, no default, no key.
+                for (q, _) in QUANTILE_COLUMNS.iter() {
+                    let col = cand.iter().find(|c| c.0 == *q).expect("quantile column");
+                    assert_eq!(
+                        (col.1.as_str(), col.2, col.3.as_deref(), col.4),
+                        ("REAL", 0, None, 0),
+                        "{q} shape"
+                    );
+                }
+                let engine = cand
+                    .iter()
+                    .find(|c| c.0 == "engine")
+                    .expect("engine column");
+                assert_eq!(
+                    (engine.1.as_str(), engine.2),
+                    ("TEXT", 1),
+                    "engine column shape"
+                );
+            }
+            assert_eq!(extra, expect_extra, "{table}: undeclared new columns");
             let node = cand.iter().find(|c| c.0 == "node").expect("node column");
             assert_eq!((node.1.as_str(), node.2), ("TEXT", 1), "node column shape");
-            // Composite PKs: baseline PK columns plus `node`, node first.
+            // Composite PKs: baseline PK columns plus the reserved key
+            // prefix (`node`, and `engine` on ticks), reserved first.
             let base_pk: Vec<&str> = base_cols
                 .iter()
                 .filter(|bc| bc[4].as_i64().unwrap_or(0) > 0)
@@ -1218,6 +1340,9 @@ mod tests {
                 .map(|c| c.0.as_str())
                 .collect();
             let mut expect_pk = vec!["node"];
+            if table == "ticks" {
+                expect_pk.push("engine");
+            }
             expect_pk.extend(base_pk);
             assert_eq!(cand_pk, expect_pk, "{table} pk order");
         }
@@ -1257,13 +1382,14 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("user_version");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
     fn latest_tick_roundtrips_and_upserts_on_conflict() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open");
         assert!(store.latest_tick().expect("empty latest").is_none());
 
         let older = Tick {
@@ -1317,7 +1443,8 @@ mod tests {
     #[test]
     fn turns_upsert_filters_blank_ids_and_read_back_newest_first() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open");
         assert!(store.turns(10).expect("turns").is_empty());
 
         let first = Turn {
@@ -1359,7 +1486,8 @@ mod tests {
     #[test]
     fn history_buckets_averages_and_rounds_to_three_dp() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let store = Store::open(&dir.path().join("monitor.db"), "test-node").expect("open");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open");
 
         // Empty store: Python-era empty payload shape.
         let empty = store.history(None, 600).expect("history");
@@ -1401,7 +1529,7 @@ mod tests {
     fn db_info_reports_size_and_spans_and_prune_reclaims() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("monitor.db");
-        let store = Store::open(&path, "test-node").expect("open");
+        let store = Store::open(&path, "test-node", "basalt").expect("open");
 
         // Empty: counts zero, spans None, size covers created file.
         let info = store.db_info().expect("db_info");
@@ -1488,23 +1616,29 @@ mod tests {
             assert_eq!(version, 0);
         }
 
-        let store = Store::open(&path, "legacy-node").expect("migrate");
+        let store = Store::open(&path, "legacy-node", "basalt").expect("migrate");
         assert_eq!(store.node_name(), "legacy-node");
 
-        // Every legacy row survived, stamped with Node name.
+        // Every legacy row survived, stamped with Node name and the
+        // configured Engine.
         let conn = rusqlite::Connection::open(&path).expect("reopen");
-        let rows: Vec<(String, f64, Option<f64>)> = conn
-            .prepare("SELECT node, ts, prefill_tok_s FROM ticks ORDER BY ts")
+        let rows: Vec<(String, String, f64, Option<f64>)> = conn
+            .prepare("SELECT node, engine, ts, prefill_tok_s FROM ticks ORDER BY ts")
             .expect("select")
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .expect("query")
             .map(Result::unwrap)
             .collect();
         assert_eq!(
             rows,
             vec![
-                ("legacy-node".to_owned(), 100.0, Some(12.5)),
-                ("legacy-node".to_owned(), 200.0, None)
+                (
+                    "legacy-node".to_owned(),
+                    "basalt".to_owned(),
+                    100.0,
+                    Some(12.5)
+                ),
+                ("legacy-node".to_owned(), "basalt".to_owned(), 200.0, None)
             ]
         );
         let idx_sql: String = conn
@@ -1528,14 +1662,14 @@ mod tests {
             200.0
         );
 
-        // Migration state: version 1, second open with different flag name
+        // Migration state: version 2, second open with different flag name
         // keeps stamped Node (flag seeds only DBs lacking one).
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("version after");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         drop(store);
-        let again = Store::open(&path, "other-node").expect("other reopen");
+        let again = Store::open(&path, "other-node", "basalt").expect("other reopen");
         assert_eq!(again.node_name(), "legacy-node");
         assert!(again.latest_tick().expect("latest").is_some());
     }
@@ -1548,7 +1682,7 @@ mod tests {
         assert_eq!(stamped_node_name(&db).expect("check"), None);
         assert!(!db.exists());
         // Opening a store stamps the supplied name once.
-        let store = Store::open(&db, "lab-node").expect("open");
+        let store = Store::open(&db, "lab-node", "basalt").expect("open");
         assert_eq!(store.node_name(), "lab-node");
         assert_eq!(
             stamped_node_name(&db).expect("check"),
@@ -1556,11 +1690,141 @@ mod tests {
         );
         // A later open with another name never overrides the stamp.
         drop(store);
-        let again = Store::open(&db, "other-node").expect("reopen");
+        let again = Store::open(&db, "other-node", "basalt").expect("reopen");
         assert_eq!(again.node_name(), "lab-node");
         assert_eq!(
             stamped_node_name(&db).expect("check"),
             Some("lab-node".to_string())
         );
+    }
+
+    #[test]
+    fn v1_db_engine_rebuild_stamps_configured_engine_preserving_rows() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+
+        // v1-era Rust-core DB: `node` column, `(node, ts)` PK, no engine,
+        // stamped Node name, user_version 1.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("v1 conn");
+            let tick_cols = TICK_COLUMNS
+                .iter()
+                .map(|(c, t)| format!("{c} {t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let turn_cols = TURN_COLUMNS
+                .iter()
+                .map(|(c, t)| format!("{c} {t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_batch(&format!(
+                "CREATE TABLE ticks (node TEXT NOT NULL, ts REAL, {tick_cols}, PRIMARY KEY (node, ts));
+                 CREATE TABLE turns (node TEXT NOT NULL, {turn_cols}, PRIMARY KEY (node, id));
+                 CREATE INDEX idx_turns_started ON turns (started_at);
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta (key, value) VALUES ('node_name', 'v1-node');
+                 INSERT INTO ticks (node, ts, prefill_tok_s, model_state) VALUES
+                     ('v1-node', 100.0, 12.5, 'idle'),
+                     ('v1-node', 200.0, NULL, NULL),
+                     ('v1-node', 300.0, 7.5, 'busy');
+                 INSERT INTO turns (node, id, started_at, state) VALUES
+                     ('v1-node', 'req-1', 150.0, 'done'),
+                     ('v1-node', 'req-2', 250.0, 'done');
+                 PRAGMA user_version = 1;"
+            ))
+            .expect("v1 schema");
+        }
+
+        let store = Store::open(&path, "other-node", "basalt").expect("migrate");
+
+        // Node stamp preserved; every row stamped with the configured
+        // Engine; data and counts preserved.
+        assert_eq!(store.node_name(), "v1-node");
+        let conn = rusqlite::Connection::open(&path).expect("reopen");
+        let rows: Vec<(String, String, f64, Option<f64>)> = conn
+            .prepare("SELECT node, engine, ts, prefill_tok_s FROM ticks ORDER BY ts")
+            .expect("select")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("v1-node".to_owned(), "basalt".to_owned(), 100.0, Some(12.5)),
+                ("v1-node".to_owned(), "basalt".to_owned(), 200.0, None),
+                ("v1-node".to_owned(), "basalt".to_owned(), 300.0, Some(7.5)),
+            ]
+        );
+        // Quantile columns exist and stayed NULL (additive, unpopulated).
+        let quantiles_set: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM ticks WHERE {}",
+                    QUANTILE_COLUMNS
+                        .iter()
+                        .map(|(c, _)| format!("{c} IS NOT NULL"))
+                        .collect::<Vec<_>>()
+                        .join(" OR ")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .expect("quantile count");
+        assert_eq!(quantiles_set, 0);
+        // Turns untouched; single-Engine reads keep working.
+        assert_eq!(store.turns(10).expect("turns").len(), 2);
+        assert_eq!(
+            store.latest_tick().expect("latest").expect("some").ts,
+            300.0
+        );
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn record_tick_stamps_configured_engine_id() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("monitor.db");
+        // Store is engine-agnostic (ADR-0002 seam 3): stamps whatever
+        // Engine id it is configured with; validation lives in config.
+        let store = Store::open(&path, "test-node", "sglang").expect("open");
+        store
+            .record_tick(&Tick {
+                ts: 100.0,
+                prefill_tok_s: Some(3.5),
+                ..Tick::default()
+            })
+            .expect("record");
+        let conn = store.lock().expect("lock");
+        let row: (String, Option<f64>, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT engine, ttft_p50, tpot_p90, e2e_p99 FROM ticks WHERE ts = 100.0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("row");
+        assert_eq!(row.0, "sglang");
+        // Quantiles stay NULL until populated (#66 contract, #94 population).
+        assert_eq!((row.1, row.2, row.3), (None, None, None));
+        drop(conn);
+
+        // Same ts under a different Engine is a distinct row: the PK is
+        // (node, engine, ts).
+        let other = Store::open(&path, "test-node", "vllm").expect("open 2");
+        other
+            .record_tick(&Tick {
+                ts: 100.0,
+                ..Tick::default()
+            })
+            .expect("record other engine");
+        let count: i64 = store
+            .lock()
+            .expect("lock")
+            .query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, 2);
     }
 }

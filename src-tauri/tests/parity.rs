@@ -27,7 +27,7 @@ fn harvest_matches_python_baseline() {
     // 2. Persist through the Rust store.
     let tmp = tempfile::tempdir().expect("tempdir");
     let db = tmp.path().join("monitor.db");
-    let st = store::Store::open(&db, "parity-node").expect("open store");
+    let st = store::Store::open(&db, "parity-node", "basalt").expect("open store");
     st.record_tick(&harvest.tick).expect("record tick");
     st.upsert_turns(&harvest.turns).expect("upsert turns");
     drop(st);

@@ -425,8 +425,9 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let store =
-            Arc::new(Store::open(&dir.path().join("monitor.db"), "test-node").expect("open store"));
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open store"),
+        );
         let poller = Arc::new(Poller::new(
             crate::collector::create("basalt", "http://127.0.0.1:9", 3.0).expect("collector"),
             Arc::clone(&store),

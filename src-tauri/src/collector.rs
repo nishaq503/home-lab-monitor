@@ -761,8 +761,9 @@ basalt_quoted \"5\"\n";
     #[test]
     fn poller_records_liveness_and_status_transitions() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let store =
-            Arc::new(Store::open(&dir.path().join("monitor.db"), "test-node").expect("open"));
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", "basalt").expect("open"),
+        );
         let poller = Poller::new(Box::new(FakeEngine::new(2)), store.clone(), 1.0);
 
         // Before any pass: down, no status, every snapshot key present.

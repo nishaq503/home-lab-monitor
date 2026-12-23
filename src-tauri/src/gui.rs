@@ -182,7 +182,11 @@ fn open_settings(app: &tauri::AppHandle) {
 /// exactly like the headless CLI — one serving path for both modes
 /// (spec #13). A bind failure stays a hard error.
 fn start_backend(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(store::Store::open(&cfg.db_path, &cfg.node_name)?);
+    let store = Arc::new(store::Store::open(
+        &cfg.db_path,
+        &cfg.node_name,
+        &cfg.engine,
+    )?);
     let engine = collector::create(&cfg.engine, &cfg.basalt_url, cfg.http_timeout_s)?;
     let poller = Arc::new(collector::Poller::new(
         engine,

@@ -52,7 +52,11 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     }
     let cfg = &resolution.config;
 
-    let store = Arc::new(store::Store::open(&cfg.db_path, &cfg.node_name)?);
+    let store = Arc::new(store::Store::open(
+        &cfg.db_path,
+        &cfg.node_name,
+        &cfg.engine,
+    )?);
     let engine = collector::create(&cfg.engine, &cfg.basalt_url, cfg.http_timeout_s)?;
     let poller = Arc::new(collector::Poller::new(
         engine,
