@@ -13,6 +13,8 @@
 //! gauges and engine-down); delta and correlation rules open on the event
 //! and auto-resolve `hold_s` after the last one. Alerts persist in the
 //! `alerts` table (store.rs) with `resolved_at` + duration and join prune.
+//! Open/resolve events ride [`crate::delivery`] when the process wires
+//! one (#95) — tier routing, suppression, and the dead-man ping live there.
 //!
 //! The engine is per-Engine: each [`crate::collector::EnginePoller`] owns
 //! one and drives it after every pass, so engine-down and the gauge /
@@ -27,6 +29,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::delivery::{AlertEvent, Delivery};
 use crate::store::{Store, Tick, Turn, counter_deltas};
 
 /// Rolling window the tok/s dip rule compares against, in seconds: the
@@ -397,6 +400,8 @@ struct HoldState {
 #[derive(Debug)]
 struct OpenAlert {
     id: i64,
+    /// The episode's tier — resolutions ride only WARNING/CRITICAL (#95).
+    tier: Tier,
 }
 
 /// The per-Engine rule evaluator. Owned by one [`crate::collector::EnginePoller`]
@@ -408,6 +413,8 @@ pub struct RuleEngine {
     engine: String,
     config: AlertsConfig,
     store: Arc<Store>,
+    /// Alert delivery (#95): open/resolve events ride here when wired.
+    delivery: Option<Arc<Delivery>>,
     /// Previous pass's tick, the reset-safe delta baseline (#47).
     last_tick: Option<Tick>,
     /// `(ts, decode_tok_s)` samples inside the rolling dip window.
@@ -419,13 +426,21 @@ pub struct RuleEngine {
 
 impl RuleEngine {
     /// A fresh engine for `engine` evaluating against `config`, persisting
-    /// through `store`. No open state: the first pass re-baselines deltas
-    /// (all `None`) so a restart never counts a counter from zero.
-    pub fn new(engine: String, config: AlertsConfig, store: Arc<Store>) -> Self {
+    /// through `store`, and delivering open/resolve events through
+    /// `delivery` when present (#95). No open state: the first pass
+    /// re-baselines deltas (all `None`) so a restart never counts a
+    /// counter from zero.
+    pub fn new(
+        engine: String,
+        config: AlertsConfig,
+        store: Arc<Store>,
+        delivery: Option<Arc<Delivery>>,
+    ) -> Self {
         Self {
             engine,
             config,
             store,
+            delivery,
             last_tick: None,
             tok_window: VecDeque::new(),
             last_preemption: None,
@@ -560,7 +575,7 @@ impl RuleEngine {
                     if needs_open {
                         if let Some(id) = self.open_alert(spec.name, tier, value, now) {
                             if let Some(hold) = self.holds.get_mut(spec.name) {
-                                hold.open = Some(OpenAlert { id });
+                                hold.open = Some(OpenAlert { id, tier });
                             }
                         }
                     }
@@ -592,7 +607,7 @@ impl RuleEngine {
                 if needs_open {
                     if let Some(id) = self.open_alert(spec.name, tier, value, now) {
                         if let Some(hold) = self.holds.get_mut(spec.name) {
-                            hold.open = Some(OpenAlert { id });
+                            hold.open = Some(OpenAlert { id, tier });
                         }
                     }
                 }
@@ -608,7 +623,17 @@ impl RuleEngine {
             .store
             .open_alert(&self.engine, rule, tier.as_str(), value, now)
         {
-            Ok(id) => Some(id),
+            Ok(id) => {
+                self.deliver(&AlertEvent {
+                    tier,
+                    rule: rule.to_owned(),
+                    target: self.engine.clone(),
+                    value,
+                    ts: now,
+                    resolved: false,
+                });
+                Some(id)
+            }
             Err(e) => {
                 tracing::warn!(engine = %self.engine, rule, "open alert: {e}");
                 None
@@ -618,17 +643,45 @@ impl RuleEngine {
 
     /// Resolve this rule's open Alert (if any) and clear the hold state.
     fn resolve_open(&mut self, rule: &str, now: f64) {
-        let hold = self.holds.entry(rule.to_owned()).or_default();
-        if let Some(open) = hold.open.take() {
-            if let Err(e) = self.store.resolve_alert(open.id, now) {
-                // Put it back: a failed resolve must not lose the Alert.
-                hold.open = Some(open);
-                tracing::warn!(engine = %self.engine, rule, "resolve alert: {e}");
-                return;
-            }
+        // The hold borrow is scoped so the delivery call below (an
+        // &self borrow) doesn't conflict with it; a failed resolve
+        // returns early with the Alert put back, cleanup skipped.
+        let tier = {
+            let hold = self.holds.entry(rule.to_owned()).or_default();
+            let tier = if let Some(open) = hold.open.take() {
+                if let Err(e) = self.store.resolve_alert(open.id, now) {
+                    // Put it back: a failed resolve must not lose the Alert.
+                    hold.open = Some(open);
+                    tracing::warn!(engine = %self.engine, rule, "resolve alert: {e}");
+                    return;
+                }
+                Some(open.tier)
+            } else {
+                None
+            };
+            hold.breach_since = None;
+            hold.last_breach = None;
+            tier
+        };
+        // Resolutions ride only episodes that reached WARNING/CRITICAL (#95).
+        if let Some(tier) = tier.filter(|t| *t >= Tier::Warning) {
+            self.deliver(&AlertEvent {
+                tier,
+                rule: rule.to_owned(),
+                target: self.engine.clone(),
+                value: None,
+                ts: now,
+                resolved: true,
+            });
         }
-        hold.breach_since = None;
-        hold.last_breach = None;
+    }
+
+    /// Hand one event to the delivery layer (#95); inert when no
+    /// delivery is wired.
+    fn deliver(&self, event: &AlertEvent) {
+        if let Some(delivery) = &self.delivery {
+            delivery.deliver(event);
+        }
     }
 }
 
@@ -679,7 +732,7 @@ mod tests {
     }
 
     fn engine(config: AlertsConfig, store: Arc<Store>) -> RuleEngine {
-        RuleEngine::new("basalt".to_owned(), config, Arc::clone(&store))
+        RuleEngine::new("basalt".to_owned(), config, Arc::clone(&store), None)
     }
 
     /// A tick with `ts` and the gauge fields a test sets by hand.

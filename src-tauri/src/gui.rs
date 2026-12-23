@@ -8,11 +8,12 @@
 //! #12 footprint spike.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use home_lab_monitor::{collector, config, hub, server, shell, storage_box, store};
+use home_lab_monitor::{collector, config, delivery, hub, server, shell, storage_box, store};
 use serde_json::{Value, json};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 
@@ -38,6 +39,8 @@ struct TrayChrome {
     node: MenuItem<tauri::Wry>,
     liveness: MenuItem<tauri::Wry>,
     autostart: CheckMenuItem<tauri::Wry>,
+    /// #95: maintenance-mode toggle — mirrors the in-process flag.
+    maintenance: CheckMenuItem<tauri::Wry>,
 }
 
 /// Start the resident shell: probe the configured port (the owner/
@@ -65,15 +68,29 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         cfg.flush_interval_s,
         hub::TokenRegistry::open_default(),
     ));
+    // Alert delivery (#95): one layer per process; the maintenance flag
+    // is the tray toggle's truth (no config key — ADR-0003's autostart
+    // precedent), and the tray sink binds once the shell exists.
+    let maintenance = Arc::new(AtomicBool::new(false));
+    let delivery = Arc::new(delivery::Delivery::new(
+        cfg.delivery.clone(),
+        Arc::clone(&maintenance),
+        None,
+        cfg.http_timeout_s,
+    ));
 
     // First-run gate (ADR-0003): the wizard runs exactly when no config
     // file exists; skipping it writes the defaults and takes the same
     // finish path.
     let wizard = !config::config_file_path().is_some_and(|path| path.exists());
 
+    let mut local_backend = wizard;
     if !wizard {
         match shell::probe(&cfg.host, cfg.port)? {
-            shell::InstanceMode::Owner => start_backend(cfg, &hub_ctx)?,
+            shell::InstanceMode::Owner => {
+                start_backend(cfg, &hub_ctx, &delivery)?;
+                local_backend = true;
+            }
             shell::InstanceMode::Attach => tracing::info!(
                 "home-lab-monitor: {}:{} held by a running monitor — attaching",
                 cfg.host,
@@ -95,10 +112,15 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        // Tray-native alert delivery (#95): the plugin raises the OS
+        // notifications the delivery layer's tray sink shows.
+        .plugin(tauri_plugin_notification::init())
         .manage(ShellState {
             flags: flags.clone(),
         })
         .manage(hub_ctx)
+        .manage(Arc::clone(&delivery))
+        .manage(maintenance)
         .invoke_handler(tauri::generate_handler![
             wizard_initial,
             wizard_test,
@@ -115,11 +137,37 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 open_dashboard(app.handle(), &resolution)?;
             }
-            let tray = build_tray(app, &resolution)?;
+            let tray = build_tray(app, &resolution, local_backend)?;
             // The tray lives as long as its handle: dropping the
             // TrayIcon removes the icon, so manage keeps it alive for
             // the app's lifetime.
             app.manage(tray);
+            // #95: bind the tray notification sink now the shell exists —
+            // CAREFUL+ alerts ride OS notifications from here on.
+            let delivery = app.state::<Arc<delivery::Delivery>>().inner().clone();
+            let app_handle = app.handle().clone();
+            delivery.set_tray_sink(Arc::new(move |event: &delivery::AlertEvent| {
+                use tauri_plugin_notification::NotificationExt;
+                let tier = event.tier.as_str();
+                let title = if event.resolved {
+                    format!("home-lab-monitor — {tier} alert resolved")
+                } else {
+                    format!("home-lab-monitor — {tier} alert")
+                };
+                let value = event
+                    .value
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
+                let body = format!("{} · {} · {}", event.rule, event.target, value);
+                let result = app_handle
+                    .notification()
+                    .builder()
+                    .title(title)
+                    .body(body)
+                    .show();
+                if let Err(e) = result {
+                    tracing::warn!("tray notification failed: {e}");
+                }
+            }));
             spawn_tray_updates(app.handle().clone());
             Ok(())
         })
@@ -203,6 +251,7 @@ fn open_settings(app: &tauri::AppHandle) {
 fn start_backend(
     cfg: &config::Config,
     hub_ctx: &Arc<hub::HubContext>,
+    delivery: &Arc<delivery::Delivery>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let engine_ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
     let store = Arc::new(store::Store::open(
@@ -223,8 +272,12 @@ fn start_backend(
         Arc::clone(&store),
         cfg.tick_s,
         cfg.alerts.clone(),
+        Some(Arc::clone(delivery)),
     ));
     poller.run();
+    // #95: the dead-man pings the configured endpoints while the poller
+    // lives, stopping when it dies — suppression never touches it.
+    delivery.spawn_deadman(poller.alive());
 
     // Hub UI binding (#92): an exposed bind demands the HTTP Basic
     // credential from the 0600 store (ADR-0007).
@@ -295,13 +348,15 @@ fn start_backend(
 }
 
 /// Tray icon (spec #13 + tickets #19–20): Node name and Basalt
-/// liveness lines, then Show / Settings… / Start at login / Quit. The
-/// checkbox opens on the plugin's registered state (default off,
-/// ticket #20). Linux shows the tray icon only when a menu is set —
-/// the menu is set on every platform.
+/// liveness lines, then Show / Settings… / Start at login / Maintenance
+/// mode / Quit. The autostart checkbox opens on the plugin's registered
+/// state (default off, ticket #20); the maintenance toggle (#95) appears
+/// only when this process owns the backend. Linux shows the tray icon
+/// only when a menu is set — the menu is set on every platform.
 fn build_tray(
     app: &tauri::App,
     resolution: &config::Resolution,
+    local_backend: bool,
 ) -> tauri::Result<tauri::tray::TrayIcon> {
     let node = MenuItem::with_id(
         app,
@@ -322,13 +377,24 @@ fn build_tray(
         app.autolaunch().is_enabled().unwrap_or(false),
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(
+    let maintenance = CheckMenuItem::with_id(
         app,
-        &[
-            &node, &liveness, &separator, &show, &settings, &autostart, &quit,
-        ],
+        "maintenance",
+        "Maintenance mode",
+        true,
+        false,
+        None::<&str>,
     )?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    // The maintenance toggle controls this process's delivery; an
+    // attach-mode instance has no poller here to suppress (#95).
+    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> =
+        vec![&node, &liveness, &separator, &show, &settings, &autostart];
+    if local_backend {
+        items.push(&maintenance);
+    }
+    items.push(&quit);
+    let menu = Menu::with_items(app, &items)?;
     let mut builder = tauri::tray::TrayIconBuilder::new()
         .menu(&menu)
         .tooltip(tray_tooltip(&resolution))
@@ -336,6 +402,7 @@ fn build_tray(
             "show" => show_main(app),
             "settings" => open_settings(app),
             "autostart" => toggle_autostart(app),
+            "maintenance" => toggle_maintenance(app),
             "quit" => app.exit(0),
             _ => {}
         });
@@ -350,6 +417,7 @@ fn build_tray(
         node,
         liveness: liveness.clone(),
         autostart: autostart.clone(),
+        maintenance: maintenance.clone(),
     });
     builder.build(app.handle())
 }
@@ -372,6 +440,18 @@ fn toggle_autostart(app: &tauri::AppHandle) {
         }
         Err(e) => tracing::warn!("start-at-login toggle failed: {e}"),
     }
+}
+
+/// Tray maintenance-mode toggle (#95): the in-process flag is the truth
+/// (no config key — ADR-0003's autostart precedent), so the click
+/// inverts it and mirrors the checkbox. Delivery suppression only —
+/// events keep recording, the dead-man keeps pinging.
+fn toggle_maintenance(app: &tauri::AppHandle) {
+    let flag = app.state::<Arc<AtomicBool>>();
+    let now = !flag.load(Ordering::Relaxed);
+    flag.store(now, Ordering::Relaxed);
+    let _ = app.state::<TrayChrome>().maintenance.set_checked(now);
+    tracing::info!("maintenance mode toggled: {now}");
 }
 
 /// Tray tooltip (ADR-0003 host guardrail): app + Node name, plus the
@@ -542,7 +622,8 @@ fn wizard_finish(
     match shell::probe(&cfg.host, cfg.port) {
         Ok(shell::InstanceMode::Owner) => {
             let hub_ctx = app.state::<Arc<hub::HubContext>>().inner().clone();
-            start_backend(cfg, &hub_ctx).map_err(|e| e.to_string())?
+            let delivery = app.state::<Arc<delivery::Delivery>>().inner();
+            start_backend(cfg, &hub_ctx, delivery).map_err(|e| e.to_string())?
         }
         Ok(shell::InstanceMode::Attach) => tracing::info!(
             "home-lab-monitor: {}:{} held by a running monitor — attaching",

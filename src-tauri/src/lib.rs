@@ -13,6 +13,7 @@ pub mod bridge;
 pub mod collector;
 pub mod config;
 pub mod config_history;
+pub mod delivery;
 pub mod dispatcher;
 pub mod download;
 pub mod footprint;

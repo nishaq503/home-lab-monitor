@@ -776,6 +776,7 @@ mod tests {
             Arc::clone(&store),
             1.0,
             crate::rules::AlertsConfig::with_defaults(),
+            None,
         ));
         let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
         let hub = Arc::new(HubContext::new(30.0, registry));
@@ -817,6 +818,7 @@ mod tests {
             Arc::clone(&store),
             1.0,
             crate::rules::AlertsConfig::with_defaults(),
+            None,
         ));
         let registry = crate::hub::TokenRegistry::open(dir.path().join("pairing.json"));
         let hub = Arc::new(HubContext::new(30.0, registry));

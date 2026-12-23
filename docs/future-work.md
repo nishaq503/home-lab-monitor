@@ -745,3 +745,19 @@
   after every tick. Trigger: a churn warn fires after an engine upgrade
   with the family genuinely renamed/removed → update the required list
   and the marks doc together.
+- **Alert delivery residuals (#95)** — four deferred edges of the delivery
+  layer: (1) maintenance-mode auto-expiry — the spec marks it optional;
+  the toggle is manual and in-process (a restart clears it). Trigger: a
+  user leaves maintenance on and misses alerts → add a config expiry
+  (hours) or a tray countdown. (2) The toggle is per-process: an
+  attach-mode instance has no poller, so its tray hides the toggle and
+  the owner's flag is unreachable from it. Trigger: a user runs attach
+  expecting remote suppression → relay the toggle to the owner instance.
+  (3) Quiet-hours local time reads `/etc/localtime` (TZif — Linux,
+  macOS); Windows and minimal containers carry no zone file and fall
+  back to UTC. Trigger: a Windows target matters, or a user reports
+  quiet hours off by their UTC offset → add an offset source (registry
+  TZ, `TZ` env). (4) Tray OS notifications ride `tauri-plugin-notification`
+  untested headless (CI has no display); platform permission prompts
+  (macOS, Windows toasts) are unverified. Trigger: a user reports
+  missing tray notifications → check plugin permissions per platform.

@@ -8,9 +8,10 @@
 mod gui;
 
 use home_lab_monitor::{
-    bridge, collector, config, hub, secrets, server, slack, storage_box, store,
+    bridge, collector, config, delivery, hub, secrets, server, slack, storage_box, store,
 };
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,11 +80,21 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         .iter()
         .map(|e| collector::create(&e.id, &e.url, cfg.http_timeout_s))
         .collect::<Result<Vec<_>, _>>()?;
+    // Alert delivery (#95): one layer per process — headless binds no
+    // tray; the dead-man pings the configured endpoints while the poller
+    // lives.
+    let delivery = Arc::new(delivery::Delivery::new(
+        cfg.delivery.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        cfg.http_timeout_s,
+    ));
     let poller = Arc::new(collector::Poller::new(
         collectors,
         Arc::clone(&store),
         cfg.tick_s,
         cfg.alerts.clone(),
+        Some(Arc::clone(&delivery)),
     ));
 
     // One poll thread per Engine, for the life of the process; its stop
@@ -91,6 +102,7 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // bracket). When `main` returns, runtime exits and the threads die
     // with it.
     poller.run();
+    delivery.spawn_deadman(poller.alive());
 
     // Hub ingest context (#83, #91): presence signals + the default
     // flush interval the ingest responses carry + the pairing registry.

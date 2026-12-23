@@ -44,6 +44,11 @@
 //! consistent `VACUUM INTO` snapshots to the designated box over SFTP.
 //! A half-designated push section refuses.
 //!
+//! The `[delivery]` section (#95) carries alert delivery: `webhook_url`
+//! / `ntfy_url` (JSON POST endpoints), the quiet-hours window
+//! (`quiet_start` / `quiet_end`, "HH:MM" local), and `deadman_interval_s`
+//! (default 60). Maintenance mode is a tray toggle — no config key.
+//!
 //! Deliberately **no `autostart` key**: OS autostart plugin's state is truth
 //! (ADR-0003). Bad values degrade — key falls back to default, warning returned
 //! for entry point to log — instead of bricking startup. Non-loopback `host`
@@ -54,6 +59,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use crate::collector::ENGINES;
+use crate::delivery::{DEFAULT_DEADMAN_INTERVAL_S, DeliveryConfig, QuietHours};
 use crate::rules::{AlertsConfig, RULES, RuleConfig, RuleSpec};
 use std::collections::BTreeMap;
 
@@ -163,6 +169,9 @@ pub struct Config {
     /// Resolved alert-rule config (`[alerts.<rule>]`): the 11-signal
     /// registry at its defaults when no section is present.
     pub alerts: AlertsConfig,
+    /// Resolved delivery config (`[delivery]`, #95): endpoints, quiet
+    /// hours, dead-man cadence; inert by default.
+    pub delivery: DeliveryConfig,
     /// Storage box designation (`[storage_box]`); inert by default.
     pub storage_box: StorageBoxConfig,
 }
@@ -397,6 +406,7 @@ pub fn resolve(
         None => Vec::new(),
     };
     let alerts = resolve_alerts(file.alerts.as_ref(), &mut warnings)?;
+    let delivery = resolve_delivery(file.delivery.as_ref(), &mut warnings);
     let tick_s = float_key(
         flags.tick_s,
         file.tick_s,
@@ -513,6 +523,7 @@ pub fn resolve(
             agent,
             repos,
             alerts,
+            delivery,
             storage_box,
         },
         warnings,
@@ -1170,6 +1181,7 @@ struct FileConfig {
     agent: Option<AgentFileSection>,
     repos: Option<Vec<RepoFileEntry>>,
     alerts: Option<BTreeMap<String, AlertRuleFile>>,
+    delivery: Option<DeliveryFileSection>,
     storage_box: Option<StorageBoxFileSection>,
 }
 
@@ -1227,6 +1239,18 @@ struct AlertRuleFile {
     bad: Option<f64>,
     crit: Option<f64>,
     hold_s: Option<f64>,
+}
+
+/// One `[delivery]` table (#95): every key optional, unknown keys
+/// rejected (the whole file degrades like any malformed one).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryFileSection {
+    webhook_url: Option<String>,
+    ntfy_url: Option<String>,
+    quiet_start: Option<String>,
+    quiet_end: Option<String>,
+    deadman_interval_s: Option<f64>,
 }
 
 /// Validate `[[repos]]` file entries: unique safe names, non-empty
@@ -1353,6 +1377,79 @@ fn opt_stop(
     }
 }
 
+/// Resolve the `[delivery]` section (#95): the webhook/ntfy endpoints,
+/// the quiet-hours window, and the dead-man cadence. Every invalid
+/// value degrades to its default with a warning (ADR-0003); absent keys
+/// default silently.
+fn resolve_delivery(
+    section: Option<&DeliveryFileSection>,
+    warnings: &mut Vec<String>,
+) -> DeliveryConfig {
+    let mut config = DeliveryConfig::default();
+    let Some(section) = section else {
+        return config;
+    };
+    config.webhook_url = url_key(
+        section.webhook_url.as_deref(),
+        "delivery.webhook_url",
+        warnings,
+    );
+    config.ntfy_url = url_key(section.ntfy_url.as_deref(), "delivery.ntfy_url", warnings);
+    // Quiet hours: one recurring daily window; a half-set, malformed, or
+    // equal-stop pair disables it with a warning.
+    match (section.quiet_start.as_deref(), section.quiet_end.as_deref()) {
+        (Some(start), Some(end)) => match (parse_hh_mm(start), parse_hh_mm(end)) {
+            (Some(s), Some(e)) if s == e => warnings.push(format!(
+                "delivery.quiet_hours: start equals end ({start}); quiet hours disabled"
+            )),
+            (Some(s), Some(e)) => {
+                config.quiet_hours = Some(QuietHours {
+                    start_min: s,
+                    end_min: e,
+                })
+            }
+            _ => warnings.push(format!(
+                "delivery.quiet_start/quiet_end: \"{start}\"/\"{end}\" must be HH:MM (24-hour); quiet hours disabled"
+            )),
+        },
+        (Some(_), None) | (None, Some(_)) => warnings.push(
+            "delivery.quiet_hours: quiet_start and quiet_end must both be set; quiet hours disabled"
+                .to_owned(),
+        ),
+        (None, None) => {}
+    }
+    config.deadman_interval_s = match section.deadman_interval_s {
+        None => DEFAULT_DEADMAN_INTERVAL_S,
+        Some(v) if v.is_finite() && v > 0.0 => v,
+        Some(v) => {
+            warnings.push(format!(
+                "delivery.deadman_interval_s: {v} must be positive and finite; using {DEFAULT_DEADMAN_INTERVAL_S}"
+            ));
+            DEFAULT_DEADMAN_INTERVAL_S
+        }
+    };
+    config
+}
+
+/// A configured URL: trimmed; an empty value degrades to unset with a
+/// warning.
+fn url_key(value: Option<&str>, key: &str, warnings: &mut Vec<String>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        warnings.push(format!("{key}: empty URL; treated as unset"));
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+/// Parse "HH:MM" (24-hour) to minutes since midnight; `None` when the
+/// shape or range is wrong.
+fn parse_hh_mm(value: &str) -> Option<u32> {
+    let (hour, minute) = value.split_once(':')?;
+    let (hour, minute) = (hour.parse::<u32>().ok()?, minute.parse::<u32>().ok()?);
+    (hour <= 23 && minute <= 59).then(|| hour * 60 + minute)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1397,6 +1494,7 @@ mod tests {
                 },
                 repos: vec![],
                 alerts: AlertsConfig::with_defaults(),
+                delivery: DeliveryConfig::default(),
                 storage_box: StorageBoxConfig {
                     receive: false,
                     dir: None,
@@ -2272,5 +2370,58 @@ dir = \"snapshots\"
             "{:?}",
             r.warnings
         );
+    }
+
+    #[test]
+    fn delivery_section_defaults_when_absent() {
+        let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.delivery, DeliveryConfig::default());
+        assert!(r.warnings.is_empty());
+    }
+
+    #[test]
+    fn delivery_section_parses_every_key() {
+        let toml = "[delivery]\nwebhook_url = \"https://hook.example/x\"\nntfy_url = \"https://ntfy.sh/t\"\nquiet_start = \"22:00\"\nquiet_end = \"07:00\"\ndeadman_interval_s = 30\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.delivery,
+            DeliveryConfig {
+                webhook_url: Some("https://hook.example/x".to_owned()),
+                ntfy_url: Some("https://ntfy.sh/t".to_owned()),
+                quiet_hours: Some(QuietHours {
+                    start_min: 1320,
+                    end_min: 420
+                }),
+                deadman_interval_s: 30.0,
+            }
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn delivery_invalid_values_degrade_with_warnings() {
+        let toml = "[delivery]\nwebhook_url = \"  \"\nquiet_start = \"25:00\"\nquiet_end = \"07:00\"\ndeadman_interval_s = 0\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        let d = &r.config.delivery;
+        assert_eq!(d.webhook_url, None);
+        assert_eq!(d.quiet_hours, None);
+        assert_eq!(d.deadman_interval_s, DEFAULT_DEADMAN_INTERVAL_S);
+        assert!(r.warnings.len() >= 3, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn delivery_half_set_quiet_hours_disable_with_warning() {
+        let toml = "[delivery]\nquiet_start = \"22:00\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.delivery.quiet_hours, None);
+        assert!(r.warnings.iter().any(|w| w.contains("both be set")));
+    }
+
+    #[test]
+    fn delivery_equal_quiet_stops_disable_with_warning() {
+        let toml = "[delivery]\nquiet_start = \"22:00\"\nquiet_end = \"22:00\"\n";
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.delivery.quiet_hours, None);
+        assert!(r.warnings.iter().any(|w| w.contains("start equals end")));
     }
 }

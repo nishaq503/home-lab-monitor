@@ -9,6 +9,7 @@
 //! [`VllmCollector`], [`SglangCollector`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::DEFAULT_HTTP_TIMEOUT_S;
+use crate::delivery::Delivery;
 use crate::rules::{AlertsConfig, RuleEngine};
 use crate::secrets::Secret;
 use crate::store::{Store, Tick, Turn, now_secs, round3};
@@ -203,6 +205,8 @@ struct EnginePoller {
     tick_s: f64,
     state: Mutex<PollerState>,
     rules: Mutex<RuleEngine>,
+    /// #95: shared dead-man liveness flag — drops when this loop unwinds.
+    alive: Arc<AtomicBool>,
 }
 
 impl EnginePoller {
@@ -273,6 +277,18 @@ impl EnginePoller {
     /// that is stop signal. Desktop shell keeps polling while dashboard
     /// window hidden (close ≠ quit).
     fn run(&self) {
+        // #95 dead-man: the shared alive flag drops when this loop ends
+        // by unwinding (a panic) — pings stop, which is the dead-man's
+        // alarm. Process exit kills threads without unwinding; pings stop
+        // with the process either way. Any Engine's death marks the poller
+        // compromised — per-Engine liveness still rides the engine-down rule.
+        struct AliveGuard<'a>(&'a AtomicBool);
+        impl Drop for AliveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        let _guard = AliveGuard(&*self.alive);
         loop {
             let t0 = now_secs();
             self.poll_once();
@@ -361,19 +377,25 @@ pub struct Poller {
     engines: Vec<Arc<EnginePoller>>,
     /// Resolved alert-rule config, for the snapshot `alerts` payload.
     alerts: AlertsConfig,
+    /// #95 dead-man seam: drops when any Engine poll loop ends by
+    /// unwinding — the dead-man stops pinging on silence.
+    alive: Arc<AtomicBool>,
 }
 
 impl Poller {
     /// Assemble the fan-out from registered collectors — one per
     /// configured Engine, in config order — the store to persist
-    /// through, and the resolved tick interval in seconds (uniform
-    /// cadence across Engines).
+    /// through, the resolved tick interval in seconds (uniform cadence
+    /// across Engines), and the alert delivery layer each Engine's rule
+    /// engine drives when present (#95).
     pub fn new(
         collectors: Vec<Box<dyn EngineCollector>>,
         store: Arc<Store>,
         tick_s: f64,
         alerts: AlertsConfig,
+        delivery: Option<Arc<Delivery>>,
     ) -> Self {
+        let alive = Arc::new(AtomicBool::new(true));
         let engines = collectors
             .into_iter()
             .map(|collector| {
@@ -383,15 +405,21 @@ impl Poller {
                     store: Arc::clone(&store),
                     tick_s,
                     state: Mutex::new(PollerState::default()),
+                    alive: Arc::clone(&alive),
                     rules: Mutex::new(RuleEngine::new(
                         name.to_owned(),
                         alerts.clone(),
                         Arc::clone(&store),
+                        delivery.clone(),
                     )),
                 })
             })
             .collect();
-        Self { engines, alerts }
+        Self {
+            engines,
+            alerts,
+            alive,
+        }
     }
 
     /// One pass per Engine: harvest, persist, record outcome, and
@@ -411,6 +439,12 @@ impl Poller {
             let engine = Arc::clone(engine);
             std::thread::spawn(move || engine.run());
         }
+    }
+
+    /// The dead-man's liveness flag (#95): every Engine poll loop drops
+    /// it when its loop ends by unwinding.
+    pub fn alive(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
     }
 
     /// `/api/snapshot` `monitor` payload: the frozen keys describe the
@@ -2451,6 +2485,7 @@ basalt_quoted \"5\"\n";
             store.clone(),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         // Before any pass: down, no status, every snapshot key present.
@@ -2510,6 +2545,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         poller.poll_once();
@@ -2555,6 +2591,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             MIN_TICK_S,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         poller.run();
@@ -2835,6 +2872,7 @@ basalt_quoted \"5\"\n";
             store.clone(),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         poller.poll_once();
@@ -2862,6 +2900,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
 
@@ -3113,6 +3152,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
 
@@ -3276,6 +3316,7 @@ basalt_quoted \"5\"\n";
             store.clone(),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         poller.poll_once();
@@ -3543,6 +3584,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
         assert_eq!(poller.snapshot()["up"], json!(true));
@@ -3570,6 +3612,7 @@ basalt_quoted \"5\"\n";
             store.clone(),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         poller.poll_once();
@@ -3599,6 +3642,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
 
@@ -3817,6 +3861,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
         let s = poller.snapshot();
@@ -3867,6 +3912,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
         assert_eq!(poller.snapshot()["up"], json!(true));
@@ -3957,6 +4003,7 @@ basalt_quoted \"5\"\n";
             store.clone(),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
 
         poller.poll_once();
@@ -4161,6 +4208,7 @@ basalt_quoted \"5\"\n";
             Arc::clone(&store),
             1.0,
             AlertsConfig::with_defaults(),
+            None,
         );
         poller.poll_once();
         assert_eq!(
