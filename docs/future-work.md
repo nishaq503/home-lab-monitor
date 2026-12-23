@@ -666,3 +666,16 @@
   counts Tick/Turn only, so the reclaimed-bytes estimate slightly
   understates once alerts accumulate. Trigger: alert rows grow numerous
   enough to matter → add an alert count to the estimate.
+- **Event markers sit at bucket start, not event time (#90)** — the marker
+  layer reads `/api/history`'s per-bucket events feed (#75), so a marker's
+  x is the bucket start: up to one bucket (6 s at the default 1 h window)
+  off the true event time, and same-bucket events share one marker by
+  design (the aggregation the ticket asks for). Trigger: sub-bucket event
+  timing wanted (short-window debugging) → the feed grows per-tick event
+  timestamps (additive) and markers place from those.
+- **Conversation markers ride the cache/KV subject charts (#90)** —
+  park/unpark/evict markers map to the cache hit-ratio and KV/conversation
+  charts, not the expert-lookups chart (tiered lookups are IO placement,
+  not conversation lifecycle); restarts cover every Operational chart
+  anyway. Trigger: operators want conversation events on the lookups
+  chart too → add `"conversations"` to its `ann()` class list.

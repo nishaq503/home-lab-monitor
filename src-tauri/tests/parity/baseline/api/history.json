@@ -12,6 +12,7 @@
         "conv_restores": 0.0,
         "draft_accepted": 0.0,
         "draft_total": 0.0,
+        "engine_restarts": null,
         "kv_refused_admit": 0.0,
         "kv_refused_grow": 0.0,
         "look_peer": 0.0,

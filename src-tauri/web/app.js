@@ -49,6 +49,7 @@ const PAL = {
 	c5: "#8fd4ff",
 	c6: "#d4a4ff",
 	ref: "#8a93a3",
+	mark: "#ff9f43",
 	grid: "#262b36",
 };
 
@@ -65,6 +66,7 @@ function svgEl(tag, attrs) {
  *   stacked?: bool,          // bands share one time grid (history buckets)
  *   yMin?: number, yMax?: number, unit?: string,
  *   refs?: [{v: number, label?: string}],
+ *   markers?: [{t: number, label: string}], // vertical event markers (#90)
  *   height?: number,
  * }
  */
@@ -255,6 +257,19 @@ function renderChart(container, spec) {
 		}
 	}
 
+	// Event markers (#90, spec #57 Family 5): a vertical line per marker
+	// plus a wide transparent hit band carrying the native <title> hover
+	// label — no tooltip machinery.
+	for (const m of spec.markers || []) {
+		const x = X(m.t);
+		svg.appendChild(svgEl("line", { x1: x, x2: x, y1: PT, y2: H - PB, stroke: PAL.mark, "stroke-width": 1 }));
+		const hit = svgEl("line", { x1: x, x2: x, y1: PT, y2: H - PB, stroke: "transparent", "stroke-width": 8 });
+		const ttl = document.createElementNS(NS, "title");
+		ttl.textContent = m.label;
+		hit.appendChild(ttl);
+		svg.appendChild(hit);
+	}
+
 	// legend (HTML) with last-known value per series
 	const leg = document.createElement("div");
 	leg.className = "legend";
@@ -393,6 +408,48 @@ const lastOf = (arr) => {
 	for (let i = arr.length - 1; i >= 0; i--) if (arr[i][1] != null) return arr[i][1];
 	return 0;
 };
+
+/** Hover label for one history bucket's event marker (spec #57 Family 5,
+ * #90): the bucket's counts for the class, null when it counted none. */
+function markerLabel(p, cls) {
+	const ev = p.events || {};
+	const pos = (v) => (v > 0 ? v : null);
+	if (cls === "preemptions") {
+		const v = pos(ev.preemptions_total);
+		return v == null ? null : `${int(v)} preemption${v === 1 ? "" : "s"}`;
+	}
+	if (cls === "conversations") {
+		const parts = [
+			[pos(ev.conv_parked), "parked"],
+			[pos(ev.conv_restores), "restored"],
+			[pos(ev.conv_evictions), "evicted"],
+		]
+			.filter(([v]) => v != null)
+			.map(([v, w]) => `${int(v)} ${w}`);
+		return parts.length ? parts.join(" · ") : null;
+	}
+	if (cls === "restarts") {
+		const v = pos(ev.engine_restarts);
+		return v == null ? null : `${int(v)} engine restart${v === 1 ? "" : "s"}`;
+	}
+	return null;
+}
+
+/** Event markers for one chart (spec #57 Family 5, #90): one per bucket
+ * where a class counted — the feed's per-bucket SUM already aggregates
+ * adjacent same-kind events; cross-kind labels in one bucket merge. */
+function ann(c, ...classes) {
+	const out = [];
+	for (const p of c.points) {
+		const parts = [];
+		for (const cls of classes) {
+			const label = markerLabel(p, cls);
+			if (label) parts.push(label);
+		}
+		if (parts.length) out.push({ t: p.t, label: `${tstr(p.t)} · ${parts.join(" · ")}` });
+	}
+	return out;
+}
 
 const kvPctOf = (t) => (t.kv_used != null && t.kv_capacity ? (t.kv_used / t.kv_capacity) * 100 : null);
 const vramPctOf = (t) => (t.gpu_used != null && t.gpu_total ? (t.gpu_used / t.gpu_total) * 100 : null);
@@ -624,7 +681,10 @@ function tokenHistogram(turns, field) {
 }
 
 /** Chart specs per group: [{title, spec}] fed to renderSpec (SVG charts or
- * histogram bars). */
+ * histogram bars). Event markers (#90) ride the Operational tier's tick
+ * charts only: restarts on every one, preemptions on the queue pressure
+ * chart, conversation events on the cache/KV charts. Serving (per-turn)
+ * and throughput (Core tier) charts carry none. */
 function chartsFor(key, c) {
 	const G = 2 ** 30;
 	if (key === "serving") {
@@ -694,6 +754,7 @@ function chartsFor(key, c) {
 				spec: {
 					unit: "",
 					height: 200,
+					markers: ann(c, "restarts"),
 					series: [
 						{ name: "running", color: PAL.c1, points: c.col("running") },
 						{ name: "waiting", color: PAL.c2, points: c.col("waiting") },
@@ -706,6 +767,7 @@ function chartsFor(key, c) {
 				spec: {
 					unit: "",
 					height: 200,
+					markers: ann(c, "preemptions", "restarts"),
 					series: [
 						{ name: "preemptions", color: PAL.c4, points: c.events("preemptions_total") },
 						{ name: "kv refused", color: PAL.c2, points: sum2(c.events("kv_refused_admit"), c.events("kv_refused_grow")) },
@@ -727,6 +789,7 @@ function chartsFor(key, c) {
 					unit: "%",
 					height: 200,
 					refs: [{ v: THRESH.cache[1], label: `floor ${THRESH.cache[1]}%` }],
+					markers: ann(c, "conversations", "restarts"),
 					series: [
 						{ name: "prefix-cache hit", color: PAL.c3, points: c.col("cache_pct") },
 						{ name: "expert hit (vram tier)", color: PAL.c6, points: c.col("expert_hit_pct") },
@@ -738,6 +801,7 @@ function chartsFor(key, c) {
 				spec: {
 					unit: " tok",
 					height: 200,
+					markers: ann(c, "conversations", "restarts"),
 					series: [
 						{ name: "KV cells held", color: PAL.c1, points: c.col("kv_used"), area: true },
 						{ name: "conversation (slot 0)", color: PAL.c4, points: c.col("slot_ctx") },
@@ -749,6 +813,7 @@ function chartsFor(key, c) {
 				spec: {
 					unit: "",
 					height: 200,
+					markers: ann(c, "restarts"),
 					series: [
 						{ name: "vram", color: PAL.c1, points: c.events("look_vram") },
 						{ name: "ram", color: PAL.c2, points: c.events("look_ram") },
@@ -767,6 +832,7 @@ function chartsFor(key, c) {
 					stacked: true,
 					unit: " GiB",
 					height: 200,
+					markers: ann(c, "restarts"),
 					refs: c.points.length && c.points[c.points.length - 1].gpu_total != null ? [{ v: c.points[c.points.length - 1].gpu_total / G, label: "total" }] : [],
 					series: [
 						{ name: "experts", color: PAL.c1, points: c.gibCol("gpu_experts") },
@@ -781,6 +847,7 @@ function chartsFor(key, c) {
 					stacked: true,
 					unit: " GiB",
 					height: 200,
+					markers: ann(c, "restarts"),
 					refs: c.points.length && c.points[c.points.length - 1].ram_total != null ? [{ v: c.points[c.points.length - 1].ram_total / G, label: "total" }] : [],
 					series: [
 						{ name: "experts", color: PAL.c1, points: c.gibCol("ram_experts") },
@@ -791,7 +858,11 @@ function chartsFor(key, c) {
 			},
 			{
 				title: "GPU expert slots held",
-				spec: { height: 160, series: [{ name: "GPU expert slots", color: PAL.c5, points: c.col("expert_slots"), area: true }] },
+				spec: {
+					height: 160,
+					markers: ann(c, "restarts"),
+					series: [{ name: "GPU expert slots", color: PAL.c5, points: c.col("expert_slots"), area: true }],
+				},
 			},
 		];
 	if (key === "hardware") {
@@ -801,6 +872,7 @@ function chartsFor(key, c) {
 				title: "GPU — temp °C · power W · util %",
 				spec: {
 					height: 200,
+					markers: ann(c, "restarts"),
 					refs: [
 						{ v: THRESH.temp[1], label: `temp ${THRESH.temp[1]} °C` },
 						{ v: THRESH.util[1], label: `util ${THRESH.util[1]}%` },
@@ -818,6 +890,7 @@ function chartsFor(key, c) {
 					yMax: 100,
 					unit: "%",
 					height: 200,
+					markers: ann(c, "restarts"),
 					refs: [{ v: 95, label: "warn 95%" }],
 					series: [{ name: "VRAM %", color: PAL.c1, points: vramPctPts, area: true }],
 				},

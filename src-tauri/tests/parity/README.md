@@ -56,8 +56,9 @@ rows are deduped — against static fixtures every tick shares one value row. Th
 history `events` payload's counter _values_ are normalized to null too: the static
 stub's constant counters make every post-first delta 0, but whether the window's
 first tick shares a bucket with the rest is wall-clock phase — so the `events`
-_shape_ (every bucket carries every counter key) is the parity contract, and the
-sums are unit-tested in `store.rs`.
+_shape_ (every bucket carries every counter key, plus the additive
+`engine_restarts` restart count, #90) is the parity contract, and the sums
+are unit-tested in `store.rs`.
 
 The reserved seams are whitelisted: ADR-0002 — `node` columns (rows and schema),
 composite PKs, the additive `node_name` API field, and the `meta` table; ADR-0005 /

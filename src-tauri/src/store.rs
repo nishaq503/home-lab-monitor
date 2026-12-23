@@ -371,6 +371,17 @@ fn counter_value(tick: &Tick, name: &str) -> Option<f64> {
     }
 }
 
+/// Engine restart detection (spec #57 #47 reset safety), shared by the
+/// delta mechanism and the history event feed's restart count (#90): an
+/// `uptime_s` drop between consecutive Engine samples re-baselines every
+/// counter.
+fn engine_restarted(prev: Option<&Tick>, cur: &Tick) -> bool {
+    match (prev.and_then(|p| p.uptime_s), cur.uptime_s) {
+        (Some(before), Some(after)) => after < before,
+        _ => false,
+    }
+}
+
 /// Reset-safe per-counter deltas between two consecutive Engine samples —
 /// the one mechanism every monitor-computed delta path shares (spec #57
 /// Family 2, #47): raw counters are kept, deltas are computed at
@@ -383,10 +394,7 @@ fn counter_value(tick: &Tick, name: &str) -> Option<f64> {
 /// the rest still delta. `prev: None` (first sample) deltas everything
 /// `None`; a counter NULL on either side deltas `None`.
 pub fn counter_deltas(prev: Option<&Tick>, cur: &Tick) -> BTreeMap<&'static str, Option<f64>> {
-    let restarted = match (prev.and_then(|p| p.uptime_s), cur.uptime_s) {
-        (Some(before), Some(after)) => after < before,
-        _ => false,
-    };
+    let restarted = engine_restarted(prev, cur);
     EVENT_COUNTERS
         .iter()
         .map(|&name| {
@@ -581,6 +589,9 @@ pub struct HistoryPoint {
     /// ([`counter_deltas`]) over the bucket's ticks (spec #57 Family 2
     /// event feed). `None` per counter when the bucket has no computable
     /// delta for it — never sampled, or every delta straddling a reset.
+    /// Plus the additive `engine_restarts` count (#90): Engine restarts
+    /// detected in the bucket by the shared uptime-drop detection; `None`
+    /// when the bucket saw none.
     pub events: BTreeMap<&'static str, Option<f64>>,
 }
 
@@ -1443,6 +1454,9 @@ fn row_to_point(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryPoint> {
 /// delta straddling a reset) reports `None`. Returns one `(t, counts)`
 /// per bucket, oldest first — the same bucket sequence and order as the
 /// AVG query's points, so callers align the two by position.
+///
+/// Plus the additive `engine_restarts` count (#90): restarts detected in
+/// the bucket by the shared uptime-drop detection ([`engine_restarted`]).
 fn event_counts(
     conn: &Connection,
     node: &str,
@@ -1464,8 +1478,8 @@ fn event_counts(
         "SELECT ts, {cols} FROM ticks WHERE node = ? AND engine = ? AND ts >= ? ORDER BY ts"
     ))?;
     let rows = stmt.query_map(rusqlite::params![node, engine, since], row_to_tick)?;
-    let finish = |acc: &[Acc; EVENT_COUNTERS.len()]| {
-        EVENT_COUNTERS
+    let finish = |acc: &[Acc; EVENT_COUNTERS.len()], restarts: f64| {
+        let mut counts: BTreeMap<&'static str, Option<f64>> = EVENT_COUNTERS
             .iter()
             .enumerate()
             .map(|(i, &name)| {
@@ -1478,23 +1492,39 @@ fn event_counts(
                     },
                 )
             })
-            .collect()
+            .collect();
+        // None (not 0) when the bucket saw no restart, like the counters.
+        counts.insert(
+            "engine_restarts",
+            if restarts > 0.0 {
+                Some(round3(restarts))
+            } else {
+                None
+            },
+        );
+        counts
     };
     let mut out: Vec<(f64, BTreeMap<&'static str, Option<f64>>)> = Vec::new();
     let mut prev: Option<Tick> = None;
     let mut key: Option<i64> = None;
     let mut acc = [Acc::default(); EVENT_COUNTERS.len()];
+    let mut restarts = 0.0;
     for tick in rows {
         let tick = tick?;
         let k = (tick.ts / bucket).trunc() as i64;
         if key != Some(k) {
             if let Some(pk) = key.replace(k) {
-                out.push((pk as f64 * bucket, finish(&acc)));
+                out.push((pk as f64 * bucket, finish(&acc, restarts)));
             }
             acc = [Acc::default(); EVENT_COUNTERS.len()];
+            restarts = 0.0;
         }
+        let restarted = engine_restarted(prev.as_ref(), &tick);
         let deltas = counter_deltas(prev.as_ref(), &tick);
         prev = Some(tick);
+        if restarted {
+            restarts += 1.0;
+        }
         for (i, &name) in EVENT_COUNTERS.iter().enumerate() {
             if let Some(delta) = deltas[name] {
                 acc[i].sum += delta;
@@ -1503,7 +1533,7 @@ fn event_counts(
         }
     }
     if let Some(pk) = key {
-        out.push((pk as f64 * bucket, finish(&acc)));
+        out.push((pk as f64 * bucket, finish(&acc, restarts)));
     }
     Ok(out)
 }
@@ -2121,6 +2151,11 @@ mod tests {
         assert_eq!(hist.points[2].events["preemptions_total"], Some(2.0));
         assert_eq!(hist.points[2].events["kv_refused_admit"], Some(2.0));
         assert_eq!(hist.points[2].events["queue_refused_full"], None);
+        // Engine restarts (#90): the restart tick (uptime drop at base-2)
+        // counts in its bucket only — the marker source for every chart.
+        assert_eq!(hist.points[1].events["engine_restarts"], Some(1.0));
+        assert_eq!(hist.points[0].events["engine_restarts"], None);
+        assert_eq!(hist.points[2].events["engine_restarts"], None);
         // A counter with no data anywhere stays NULL in every bucket.
         assert!(hist.points.iter().all(|p| p.events["look_vram"].is_none()));
     }
