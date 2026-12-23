@@ -48,8 +48,9 @@ use crate::ssh::{HubSsh, SshError, SshTarget};
 /// Dispatcher protocol version. Pinned per Node at provisioning, checked
 /// by the Hub at connect; moves when the verb set or wire shape changes
 /// (adding a verb is a protocol change, ADR-0008). v2: `load`/`unload`
-/// registered with their per-engine adapters (#79).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// registered with their per-engine adapters (#79). v3: `configure` read
+/// mode reports the config file `path` (config history, #80).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The fixed remote command for one Dispatcher session — template text
 /// carrying no Node data (#38). With the `command=` forced-command line
@@ -591,9 +592,10 @@ fn handle_restart(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
 }
 
 /// `configure`: read mode (no `content`) returns the Engine config
-/// file's drift hash + content; write mode (`content`) replaces the
-/// file atomically and returns the new hash. The drift-check workflow
-/// (history repo, rollback) sits above this verb (#80).
+/// file's drift hash + content + path (v3, #80); write mode (`content`)
+/// replaces the file atomically and returns the new hash. The
+/// drift-check workflow (history repo, rollback) sits above this verb
+/// (#80).
 fn handle_configure(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
     let engine = engine_arg(ctx, args)?;
     let path = ctx
@@ -612,6 +614,7 @@ fn handle_configure(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> 
             Ok(json!({
                 "hash": sha256_hex(content.as_bytes()),
                 "content": content,
+                "path": path.display().to_string(),
             }))
         }
         Some(Value::String(content)) => {
@@ -975,7 +978,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
 
 /// Canonical lowercase hex sha256 — the drift hash (the digest the
 /// config-history repo records alongside, #80).
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1611,6 +1614,9 @@ mod tests {
             "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
         );
         assert_eq!(data["content"], "hello\n");
+        // v3 (#80): read mode reports the config file path, so the Hub's
+        // config history can name it in the commit message.
+        assert_eq!(data["path"], config_path.display().to_string());
 
         // Write mode: content is data, never a command — shell
         // metacharacters ride verbatim into the file.

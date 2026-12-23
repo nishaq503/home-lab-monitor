@@ -437,12 +437,15 @@
   start. Trigger: a Node runs served-name aliases, or the Model inventory
   carries aliases → compare against `/v1/models` served ids (vLLM) /
   `/model_info` (SGLang) before translating.
-- **Config-file launches refuse the swap translation** — #79's restart
-  translation needs the model argument in argv; a vLLM/SGLang launched with
-  `--config` carries no model token and refuses honestly (pointing at
-  `configure`). The config-write + restart swap path belongs to #80's
-  config history. Trigger: #80 lands → translate config-file launches via
-  configure write + restart instead of refusing.
+- **Config-file launches still refuse the swap translation** — #79's
+  restart translation needs the model argument in argv; a vLLM/SGLang
+  launched with `--config` carries no model token and refuses honestly
+  (pointing at `configure`). #80 landed the write + restart machinery
+  (`config_history`: drift-checked `configure` write, history commit,
+  `restart` verb) but did not wire it into the load translation — that
+  stays #79 adapter territory. Trigger: a vLLM/SGLang Node actually
+  runs config-file launches → translate via `ConfigHistory::apply` +
+  restart instead of refusing.
 - **vLLM wake budget is unverified against live hardware** — #79 retries
   `/wake_up` 3× at 100 ms; the OOM-fragile window on a shared card
   (spec §Corrections, #50) is unmeasured, so the budget may be too tight
@@ -455,3 +458,25 @@
   (the swap still restarts — only the warning is missed). Trigger: a Node
   where fp8 is flag-determined → read the quantization from the launch args
   or `/model_info` instead of the name.
+- **HF_TOKEN leak guard is shape-based Hub-side** — #80's config-history
+  guard refuses content carrying the HF_TOKEN shape (`hf_` + 20+
+  alphanumerics) or any secret the Hub stores (the PAT, Node keys); the
+  token value itself is Node-local (ADR-0007) and can never be checked
+  here, so a non-hf-shaped secret pasted into a config file (a raw
+  registry API key, an Ollama token) would pass the guard and land in
+  the history repo. Trigger: a Node stores a non-hf-shaped engine read
+  token in its config file → extend the guard (Node-side secret-hash
+  reporting, or a refuse-on-store-pattern rule).
+- **Hub-side protocol changes are not gated by the version pin** — the
+  pin compares the Node's reported protocol against the pin taken at
+  provisioning (both Node-side), so a Hub upgraded past a Node's
+  protocol (e.g. v3's `configure` path field, #80) passes the check and
+  fails at first use with an honest re-provision error. Trigger: the
+  first mixed-version fleet hits that error in the field → decide
+  whether `check_version` should also compare against the Hub's
+  `PROTOCOL_VERSION`.
+- **The config-history repo is a constructor argument** — #80's
+  `ConfigHistory::open(base, repo)` takes the fleet-wide gh repo from
+  the caller; no config.toml/UI surface picks it yet (the PAT rides
+  `HubSecrets` per #63). Trigger: the management UI (#84) or a settings
+  ticket lands → add the repo selection to the config surface.
