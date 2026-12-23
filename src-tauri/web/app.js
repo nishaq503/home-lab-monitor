@@ -341,6 +341,13 @@ const kvPctOf = (t) => (t.kv_used != null && t.kv_capacity ? (t.kv_used / t.kv_c
 const vramPctOf = (t) => (t.gpu_used != null && t.gpu_total ? (t.gpu_used / t.gpu_total) * 100 : null);
 const ttftOf = (turns) => turns.map((x) => x.first_token_s).filter((v) => v != null);
 
+/** Stored turns inside the selected chart window (windowS = 0 → all loaded). */
+const windowTurns = (turns) => {
+	if (!windowS) return turns;
+	const cutoff = Date.now() / 1000 - windowS;
+	return turns.filter((x) => (x.started_at || 0) >= cutoff);
+};
+
 /** Uptime-Kuma-style heartbeat bar: one beat per turn, colored by outcome. */
 function beatStrip(turns, slowS = 1) {
 	return turns
@@ -396,7 +403,9 @@ function bannerState(c) {
 function tilesFor(key, c) {
 	const t = c.snap?.tick || {};
 	const tt = ttftOf(c.turns);
-	const walls = c.turns.map((x) => x.wallclock_s).filter((v) => v != null);
+	const walls = windowTurns(c.turns)
+		.map((x) => x.wallclock_s)
+		.filter((v) => v != null);
 	const kvPct = kvPctOf(t);
 	const vramPct = vramPctOf(t);
 	const ramPct = t.ram_used != null && t.ram_total ? (t.ram_used / t.ram_total) * 100 : null;
@@ -408,7 +417,9 @@ function tilesFor(key, c) {
 				{ label: "TTFT p50", value: nf(percentile(tt, 50), 2) + " s" },
 				{ label: "TTFT p90", value: nf(percentile(tt, 90), 2) + " s", tierColor: tier(percentile(tt, 90), THRESH.ttft) },
 				{ label: "TTFT p99", value: nf(percentile(tt, 99), 2) + " s", tierColor: tier(percentile(tt, 99), THRESH.ttft), spark: tt.slice(-80), color: PAL.c1 },
-				{ label: "wall mean", value: walls.length ? nf(walls.reduce((a, b) => a + b, 0) / walls.length, 1) + " s" : "–" },
+				{ label: "wall p50", value: nf(percentile(walls, 50), 1) + " s" },
+				{ label: "wall p90", value: nf(percentile(walls, 90), 1) + " s" },
+				{ label: "wall p99", value: nf(percentile(walls, 99), 1) + " s" },
 			];
 		case "throughput":
 			return [
@@ -561,10 +572,12 @@ function chartsFor(key, c) {
 			{
 				title: "Cache hit ratios — prefix · expert (VRAM tier)",
 				spec: {
-					yMin: cacheFloor,
+					// keep the floor ref on-scale when data never dips near it
+					yMin: Math.min(cacheFloor, THRESH.cache[1]),
 					yMax: 100,
 					unit: "%",
 					height: 200,
+					refs: [{ v: THRESH.cache[1], label: `floor ${THRESH.cache[1]}%` }],
 					series: [
 						{ name: "prefix-cache hit", color: PAL.c3, points: c.col("cache_pct") },
 						{ name: "expert hit (vram tier)", color: PAL.c6, points: c.col("expert_hit_pct") },
@@ -639,6 +652,10 @@ function chartsFor(key, c) {
 				title: "GPU — temp °C · power W · util %",
 				spec: {
 					height: 200,
+					refs: [
+						{ v: THRESH.temp[1], label: `temp ${THRESH.temp[1]} °C` },
+						{ v: THRESH.util[1], label: `util ${THRESH.util[1]}%` },
+					],
 					series: [
 						{ name: "temp °C", color: PAL.c4, points: c.col("gpu_temp") },
 						{ name: "power W", color: PAL.c2, points: c.col("gpu_power") },
@@ -720,6 +737,11 @@ function turnsBlock(c, filter) {
 		)}</div>` +
 		`<div class="tablewrap"><table id="turn-table">${turnsHtml(rows)}</table></div>`
 	);
+}
+
+/** Queue-time quartet placeholder: Engine ask A1 (per-turn queue wait) has no data yet. */
+function queueTimeBlocked() {
+	return `<div class="panel"><h3>Queue-time percentiles (p50 / p90 / p99)</h3><div class="empty">blocked on Engine — ask A1: per-turn queue wait (s) is not in the ring records yet</div></div>`;
 }
 
 // -------------------------------------------------------------- app state
@@ -857,7 +879,8 @@ function renderRows() {
 	const rows = GROUPS.map(([k, label]) => {
 		const br = all.filter((b) => b.group === k);
 		const badge = br.length ? `<span class="rowbadge${br.some((b) => b.level === "bad") ? "" : " warn"}">${br.length}</span>` : "";
-		const body = k === "turns" ? turnsBlock(c, filter) : `<div class="tiles">${tilesHtml(c, k)}</div>` + chartsHtml(c, k);
+		const body =
+			k === "turns" ? turnsBlock(c, filter) : `<div class="tiles">${tilesHtml(c, k)}</div>` + (k === "queue" ? queueTimeBlocked() : "") + chartsHtml(c, k);
 		const isOpen = open["row-" + k] !== false;
 		return `<details class="row" id="row-${k}"${isOpen ? " open" : ""}><summary>${label}${badge}</summary><div class="rowbody">${body}</div></details>`;
 	});

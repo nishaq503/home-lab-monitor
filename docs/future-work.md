@@ -304,3 +304,19 @@
   UI owns entry order and count); hand-written comments inside it are
   lost, everything else stays verbatim. Trigger: comment-loss reports →
   per-entry surgery.
+- **Wall percentile tiles see only the newest 150 loaded turns** — #68
+  computes wall p50/p90/p99 client-side from `/api/turns?limit=150`
+  inside the selected window; on a busy node whose 150-turn span is
+  shorter than the window, p90/p99 silently cover less than the window.
+  Trigger: windowed tiles disagree with operator expectation on a busy
+  node → raise the fetch limit toward the server cap (500) or add
+  server-side windowing to `/api/turns`.
+- **Queue-time quartet waits on Engine ask A1** — #68 renders the
+  queue-time percentiles area as a "blocked on Engine" panel; the
+  quartet itself needs per-turn queue wait (s) in the ring records.
+  Trigger: A1 lands → replace the panel with p50/p90/p99 tiles from
+  the stored field.
+- **TTFT p99 tile sparkline draws nothing** — `spark: tt.slice(-80)`
+  passes bare numbers to `sparkline()`, which reads `[t, v]` pairs, so
+  the svg stays empty (pre-existing, not #68's). Trigger: next
+  sparkline work → pass `[started_at, first_token_s]` pairs.
