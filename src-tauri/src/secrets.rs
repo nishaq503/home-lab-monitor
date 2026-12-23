@@ -197,7 +197,7 @@ fn list_files(dir: &Path, suffix: &str) -> Result<Vec<String>, SecretError> {
 }
 
 /// Refuse names that are not a safe single path component under the store.
-fn validate_name(name: &str, what: &'static str) -> Result<(), SecretError> {
+pub(crate) fn validate_name(name: &str, what: &'static str) -> Result<(), SecretError> {
     let reason = if name.is_empty() {
         Some("empty")
     } else if name == "." || name == ".." {
@@ -245,7 +245,13 @@ impl HubSecrets {
         Ok(Self::open(&secrets_base()?))
     }
 
-    fn node_key_path(&self, node: &str) -> Result<PathBuf, SecretError> {
+    /// Path of the stored private key file for `node` — the ssh `-i`
+    /// identity ([`crate::ssh`]). The file itself is 0600; only the path
+    /// leaves the store.
+    ///
+    /// # Errors
+    /// Invalid node name.
+    pub fn node_key_path(&self, node: &str) -> Result<PathBuf, SecretError> {
         validate_name(node, "node name")?;
         Ok(self.dir.join("nodes").join(format!("{node}.key")))
     }

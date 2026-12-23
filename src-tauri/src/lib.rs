@@ -14,6 +14,7 @@ pub mod footprint;
 pub mod secrets;
 pub mod server;
 pub mod shell;
+pub mod ssh;
 pub mod store;
 pub mod stub;
 

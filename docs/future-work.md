@@ -232,7 +232,39 @@
   Windows deployment of a fleet machine.
 - **The store holds key material; it never generates it** — no crypto
   dependency landed with #63: ed25519 pairs are produced externally
-  (ssh-keygen) or by the provisioning tickets (#64/#93/#102) and handed
-  to `put_node_key`/`put_box_key`/`put_authorized` as values. Trigger:
-  Hub-side pair generation at box designation or Node pairing — add an
-  ed25519/ssh-key crate or shell out to ssh-keygen in that ticket.
+  (ssh-keygen) or by the provisioning tickets and handed to
+  `put_node_key`/`put_box_key`/`put_authorized` as values. #64 landed
+  the Node-client half: `ssh::generate_keypair` shells out to the system
+  ssh-keygen (named-dependencies constraint — no crypto crate). Trigger:
+  #93/#102 box-key generation — same ssh-keygen route, or an ed25519/
+  ssh-key crate if that constraint ever changes.
+- **Host-key pinning is manual per Node** — #64 replaced TOFU with
+  out-of-band fingerprint delivery (console-read fingerprint vs the
+  network-captured key line; a mismatch refuses the pin, and every
+  connection uses the pinned file as its only host-key source). Fleet
+  scaling repeats the delivery per Node; a host CA with short-lived
+  certificates (and KRL revocation) would automate it. Trigger: fleet
+  size where per-Node fingerprint delivery hurts, or a Node re-key event.
+- **Key injection needs one-time access on the dedicated account** —
+  #64's Hub-executed injection (ssh-copy-id equivalent) rides a one-time
+  key already authorized as the SSH user; password bootstrap is not
+  possible (no sshpass under the named-dependencies constraint), so
+  password-only Nodes fall back to the manual-paste path. Trigger: a
+  Node that cannot grant any key-based one-time access.
+- **Provisioning does not roll back** — a failure after the pin/store
+  steps (e.g. the injection ssh call) leaves the minted key stored and
+  the host key pinned; re-provisioning overwrites both, so state
+  converges. Trigger: a UI flow needing atomic provision-or-nothing.
+- **Remote output encoding stops at the transport** — #64's
+  `encode_remote_output` (lossy UTF-8, control chars mapped to U+FFFD)
+  keeps escape/NUL bytes out of logs and error strings; the rendering
+  surface must still HTML-escape at render time. Trigger: #106 (the
+  management UI) wiring remote output into the web view.
+- **SSH port is fixed at 22** — the hardened argument set carries no
+  `-p`; Nodes are reached on the default port. Trigger: a Node that must
+  listen elsewhere.
+- **No live sshd in the test path** — #64 verifies pinning and injection
+  against the real ssh client (dead endpoint, flag posture, keygen
+  fingerprint cross-check) but no test stands up an sshd; the full loop
+  (restrict line honored, forced command) lands with #72's Dispatcher.
+  Trigger: #72.
