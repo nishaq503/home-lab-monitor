@@ -243,7 +243,7 @@ impl RecoverySink for LogSink {
 /// wiring always provides a store).
 fn audit_lifecycle(audit: &Option<Arc<Store>>, verb: &str, repo: &str, result: &str) {
     if let Some(store) = audit {
-        record_agent(store, verb, Some(repo), result);
+        record_agent(store, verb, Some(repo), None, result);
     }
 }
 
@@ -998,6 +998,17 @@ impl Supervisor {
                     interaction.clear(&self.repo);
                 }
             }
+            // #108: a subagent lifecycle frame becomes an agent event
+            // for the fleet data path — metadata only: the subagent
+            // identity the frame carries, never frame text. The frame
+            // also rides the routing layer above (the #logs dump and
+            // the digest); this row is the Hub drill-down's data.
+            "subagent_lifecycle" => {
+                if let Some(store) = &self.cfg.audit {
+                    let detail = frame.get("name").and_then(Value::as_str);
+                    record_agent(store, "subagent", Some(&self.repo), detail, "ok");
+                }
+            }
             // #107: a turn in flight marks the repo busy — the doorbell
             // steers these instead of prompting a fresh turn on top.
             "agent_start" | "turn_start" | "message_update" | "tool_execution_start" => {
@@ -1119,6 +1130,7 @@ elif [ -n "$HLM_FAKE_INFOONLY" ]; then
 fi
 if [ -n "$HLM_FAKE_BUSY" ]; then printf '%s\n' '{"type":"turn_start"}'; fi
 if [ -n "$HLM_FAKE_SETTLE" ]; then printf '%s\n' '{"type":"session_settled"}'; fi
+if [ -n "$HLM_FAKE_SUBAGENT" ]; then printf '%s\n' "{\"type\":\"subagent_lifecycle\",\"name\":\"${HLM_FAKE_SUBAGENT}\",\"status\":\"started\"}"; fi
 while IFS= read -r line; do
   if [ -n "$HLM_FAKE_RELAY_LOG" ]; then
     printf '%s %s\n' "$(date +%s%3N)" "$line" >> "$HLM_FAKE_RELAY_LOG"
@@ -1808,6 +1820,45 @@ exit 0
             assert_eq!(row.target.as_deref(), Some("home"));
             assert_eq!(row.result, "ok");
         }
+    }
+
+    #[test]
+    fn subagent_lifecycle_frames_become_agent_events() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let script = fake_child(
+            dir.path(),
+            "fake-omp.sh",
+            &[("HLM_FAKE_MODE", "rpc"), ("HLM_FAKE_SUBAGENT", "scout")],
+        );
+        let (_sdir, store) = audit_store();
+        let mut cfg = test_cfg(dir.path(), &script);
+        cfg.audit = Some(Arc::clone(&store));
+        let bridge = Bridge::new(cfg, Arc::new(LogSink));
+        bridge.start();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                store
+                    .agent_rows("test-node", 20)
+                    .expect("rows")
+                    .iter()
+                    .any(|r| r.verb.as_deref() == Some("subagent"))
+            }),
+            "the subagent event never arrived"
+        );
+        bridge.stop();
+        let row = store
+            .agent_rows("test-node", 20)
+            .expect("rows")
+            .into_iter()
+            .find(|r| r.verb.as_deref() == Some("subagent"))
+            .expect("subagent row");
+        // Metadata only: the subagent identity the frame carries,
+        // never frame text (#108's fleet data path).
+        assert_eq!(row.surface, "agent");
+        assert_eq!(row.node, "test-node");
+        assert_eq!(row.target.as_deref(), Some("home"));
+        assert_eq!(row.detail.as_deref(), Some("scout"));
+        assert_eq!(row.result, "ok");
     }
 
     #[test]

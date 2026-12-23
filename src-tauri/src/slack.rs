@@ -694,7 +694,7 @@ impl SlackTransport {
     /// and the inbound kind, never message or command text.
     fn reject(&self, channel: &str, kind: &str) {
         match &self.store {
-            Some(store) => record_agent(store, kind, Some(channel), "rejected"),
+            Some(store) => record_agent(store, kind, Some(channel), None, "rejected"),
             None => tracing::warn!(
                 channel,
                 kind,

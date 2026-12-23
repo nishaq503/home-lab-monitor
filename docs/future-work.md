@@ -991,3 +991,21 @@
   the Model's params through the engine config (the config file layer
   is the source of truth; params apply on load). Trigger: a per-Model
   params store or verb lands → make the modal editable.
+- **Subagent events carry the name only (#108)** — the fleet data
+  path stamps one `surface=agent` row per `subagent_lifecycle` frame
+  with the frame's `name` as `detail`; `status`/`phase` stay chat-side
+  (the #logs dump and the digest), because the frame shape is not
+  pinned beyond #52's probe. Trigger: the rpc-wire subagent schema is
+  pinned (the `rpc-wire.schema.json` path #107 left open) → carry the
+  phase into `detail` so the drill-down can show subagent state.
+- **The Hub's stale-blocked mark names the repo, not the question
+  (#108)** — #104's `StaleBlocked.question` (the question's first
+  line) stays Node-local: audit rows are metadata-only, so the Hub
+  fleet panel marks `stale-blocked ×N · <ago>` per repo instead.
+  Trigger: a user wants question context on the Hub → decide a
+  metadata-safe summary (e.g. a method label) and extend the row.
+- **Agent-panel staleness keys off Node online (#108)** — the panel
+  marks stale while the Node is not reporting, because agent rows and
+  ticks ride the same flush (one watermark, one batch): fresh ticks
+  imply fresh agent data. Trigger: agent events ever get their own
+  cadence or transport → give the panel its own staleness signal.

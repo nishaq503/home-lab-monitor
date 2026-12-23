@@ -54,6 +54,11 @@ const SERVER: &str = "home-lab-monitor/0.1";
 /// (#96/#106) reads this feed, deeper history stays in the table.
 const AUDIT_FEED_LIMIT: i64 = 50;
 
+/// Agent feed cap (#108, spec #57 Family 7 fleet data path): the fleet
+/// drill-down's agent panel (Node → repo → orchestrator → subagent)
+/// renders from these; older rows stay in the audit table.
+const AGENT_FEED_LIMIT: i64 = 200;
+
 /// Alert event-history feed cap (#96 rides it): newest first, capped.
 const ALERT_FEED_LIMIT: i64 = 50;
 
@@ -499,6 +504,7 @@ fn api_get(
     match path {
         "/api/snapshot" => finish(snapshot_value(store, poller, hub)),
         "/api/fleet" => finish(fleet_value(store, hub)),
+        "/api/agents" => finish(agents_value(query, store)),
         "/api/history" => finish(history_value(query, store)),
         "/api/turns" => finish(turns_value(query, store)),
         "/api/db" => finish(db_value(store)),
@@ -648,6 +654,20 @@ fn fleet_value(store: &Store, hub: &HubContext) -> Result<Value, String> {
         "stale_after_s": STALE_AFTER_S,
         "nodes": nodes,
     }))
+}
+
+/// `/api/agents` payload (#108, spec #57 Family 7 fleet data path):
+/// one Node's `surface=agent` rows from the consolidated store — the
+/// fleet drill-down's agent panel walks Node → repo → orchestrator →
+/// subagent from them. Newest first, capped at [`AGENT_FEED_LIMIT`].
+/// The additive `node` param works like `/api/history`'s; absent, the
+/// store's own Node.
+fn agents_value(query: Option<&str>, store: &Store) -> Result<Value, String> {
+    let node = query_param(query, "node").unwrap_or(store.node_name());
+    let rows = store
+        .agent_rows(&node, AGENT_FEED_LIMIT)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "node": node, "rows": to_value(rows)? }))
 }
 
 fn turns_value(query: Option<&str>, store: &Store) -> Result<Value, String> {
@@ -1336,6 +1356,7 @@ mod tests {
         // A foreign-Node agent row rides the export too (#103).
         f.store
             .record_audit(&crate::store::AuditRow {
+                detail: None,
                 ts: 300.0,
                 surface: "agent".to_owned(),
                 verb: Some("message".to_owned()),
@@ -1850,6 +1871,7 @@ mod tests {
 
         f.store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 10.0,
                 surface: "hub-ui".to_owned(),
                 verb: Some("kill".to_owned()),
@@ -1860,6 +1882,7 @@ mod tests {
             .expect("audit");
         f.store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 20.0,
                 surface: "chat".to_owned(),
                 verb: Some("load".to_owned()),
@@ -1886,6 +1909,7 @@ mod tests {
         for i in 0..55 {
             f.store
                 .record_audit(&AuditRow {
+                    detail: None,
                     ts: f64::from(i),
                     surface: "auto".to_owned(),
                     verb: Some("state".to_owned()),
@@ -2263,6 +2287,42 @@ mod tests {
     }
 
     #[test]
+    fn the_agents_route_serves_a_nodes_agent_rows_newest_first() {
+        let f = fixture();
+        // Seed the consolidated store through the ingest seam (#103's
+        // ride + #108's detail): a foreign Node's lifecycle row and a
+        // subagent event row.
+        let body = json!({
+            "node": "gpu-box",
+            "ticks": [],
+            "audit": [
+                { "ts": 100.0, "surface": "agent", "verb": "spawn", "node": "gpu-box", "target": "webapp", "result": "ok" },
+                { "ts": 101.0, "surface": "agent", "verb": "subagent", "node": "gpu-box", "target": "webapp", "detail": "scout", "result": "ok" },
+            ],
+        })
+        .to_string();
+        let (status, _, _) = post_ingest(f.port, &body, Some(&f.token));
+        assert_eq!(status, 200);
+
+        let (status, _, body) = get(f.port, "/api/agents?node=gpu-box");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        let rows = v["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2);
+        // Newest first; the subagent event carries its detail (#108),
+        // a row without one carries no key (additive wire).
+        assert_eq!(rows[0]["verb"], json!("subagent"));
+        assert_eq!(rows[0]["detail"], json!("scout"));
+        assert_eq!(rows[1]["verb"], json!("spawn"));
+        assert!(rows[1].get("detail").is_none());
+        // A Node with no agent rows answers empty, never 500.
+        let (status, _, body) = get(f.port, "/api/agents?node=silent-box");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["rows"], json!([]));
+    }
+
+    #[test]
     fn the_fleet_route_serves_the_fleet_surface() {
         let f = fixture();
         let (status, headers, _) = get(f.port, "/fleet");
@@ -2338,6 +2398,7 @@ mod tests {
         let f = fixture();
         f.store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 10.0,
                 surface: "hub-ui".to_owned(),
                 verb: Some("kill".to_owned()),

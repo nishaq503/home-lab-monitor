@@ -1652,6 +1652,7 @@ mod tests {
                 audit: Vec::new(),
             }],
             audit: vec![AuditRow {
+                detail: None,
                 ts: 1000.0,
                 surface: "agent".to_owned(),
                 verb: Some("message".to_owned()),
@@ -1703,6 +1704,7 @@ mod tests {
             Failover::default(),
         );
         let row = |verb: &str| AuditRow {
+            detail: None,
             ts: 500.0,
             surface: "agent".to_owned(),
             verb: Some(verb.to_owned()),
@@ -1723,12 +1725,22 @@ mod tests {
         // Nothing new since: nothing re-sent (the watermark holds).
         pusher.flush_once().expect("flush");
         assert_eq!(hub.bodies().len(), 1, "an empty backlog sends nothing");
-        // Outage: the row spools — the watermark does not advance.
+        // Outage: the rows spool — the watermark does not advance.
         hub.set_alive(false);
         store.record_audit(&row("spawn")).expect("record");
+        // #108: a subagent event row spools with its detail — the
+        // drill-down's data survives the outage.
+        store
+            .record_audit(&AuditRow {
+                target: Some("webapp".to_owned()),
+                result: "ok".to_owned(),
+                detail: Some("scout".to_owned()),
+                ..row("subagent")
+            })
+            .expect("record");
         assert!(pusher.flush_once().is_err());
         hub.set_alive(true);
-        // Recovery: the spooled row replays; the pushed one does not.
+        // Recovery: the spooled rows replay; the pushed ones do not.
         pusher.flush_once().expect("flush");
         let bodies = hub.bodies();
         assert_eq!(
@@ -1741,10 +1753,10 @@ mod tests {
             batch
                 .audit
                 .iter()
-                .map(|r| r.verb.as_deref())
+                .map(|r| (r.verb.as_deref(), r.detail.as_deref()))
                 .collect::<Vec<_>>(),
-            vec![Some("spawn")],
-            "only the outage row replayed"
+            vec![(Some("spawn"), None), (Some("subagent"), Some("scout"))],
+            "only the outage rows replayed, detail intact"
         );
     }
 }

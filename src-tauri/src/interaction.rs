@@ -251,7 +251,7 @@ impl Interaction {
     /// command text).
     fn audit(&self, verb: &str, repo: &str, result: &str) {
         if let Some(store) = &self.store {
-            record_agent(store, verb, Some(repo), result);
+            record_agent(store, verb, Some(repo), None, result);
         }
     }
 

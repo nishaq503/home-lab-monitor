@@ -255,3 +255,104 @@
   font-family: ui-monospace, monospace;
   color: var(--fg);
 }
+
+/* ------------------------------------------------------------ agent panel */
+
+/* #108's fleet data path: the Node → repo → orchestrator → subagent
+ * walk. Same world as the table/tiles (static tints, no motion); the
+ * stale banner rides the --warn token like the header's connection
+ * lost note. */
+
+.fleet-stale {
+  color: var(--warn);
+  font-size: 12px;
+  margin: 0 0 8px;
+}
+.agent-empty {
+  color: var(--muted);
+  background: var(--card);
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 14px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.agent-panel {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+.agent-repo {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.agent-repo:last-child {
+  border-bottom: 0;
+}
+.agent-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 3px 0;
+}
+.agent-orch {
+  padding-left: 16px;
+}
+.agent-sub {
+  padding-left: 32px;
+}
+.agent-name {
+  color: var(--fg);
+  font-family: ui-monospace, monospace;
+}
+.agent-repo > .agent-row:first-child .agent-name {
+  font-weight: 600;
+}
+.agent-last {
+  margin-left: auto;
+}
+.agent-ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.agent-stalechip {
+  display: inline-block;
+  border: 1px solid var(--warn);
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10px;
+  color: var(--warn);
+  line-height: 16px;
+}
+.agent-events {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 12px;
+}
+.agent-event {
+  display: flex;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 0;
+}
+.ae-ts {
+  min-width: 64px;
+  font-family: ui-monospace, monospace;
+}
+.ae-verb {
+  color: var(--fg);
+}
+.ae-where {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ae-result.bad {
+  color: var(--bad);
+}

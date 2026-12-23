@@ -58,15 +58,24 @@ impl Surface {
 /// a Slack inbound verdict. Metadata only (spec #57): `verb` is the
 /// event kind (`spawn` / `resume` / `spin-down` / `crash-recovery` /
 /// `question-re-issue` for lifecycle; `message` / `reaction` for a
-/// reply-auth reject; `alert` for a suppressed `#alerts` soft ping and
-/// `command` for an on-demand digest request — #105), `target` the
-/// repo or channel name, `result` `ok` / `error` / `rejected` /
-/// `suppressed` — never message or command text.
+/// reply-auth reject; `alert` for a suppressed `#alerts` soft ping,
+/// `command` for an on-demand digest request — #105; `subagent` for a
+/// subagent lifecycle event — #108), `target` the repo or channel
+/// name, `result` `ok` / `error` / `rejected` / `suppressed` — never
+/// message or command text. `detail` is the additive structured
+/// metadata (#108): the subagent identity on `subagent` rows,
+/// `None` elsewhere.
 ///
 /// An audit gap never takes the agent plane down: the event still
 /// flows, and the gap is logged (ADR-0004, the [`AuditedVerbs`]
 /// precedent).
-pub fn record_agent(store: &Store, verb: &str, target: Option<&str>, result: &str) {
+pub fn record_agent(
+    store: &Store,
+    verb: &str,
+    target: Option<&str>,
+    detail: Option<&str>,
+    result: &str,
+) {
     let row = AuditRow {
         ts: now_secs(),
         surface: Surface::Agent.wire().to_owned(),
@@ -74,6 +83,7 @@ pub fn record_agent(store: &Store, verb: &str, target: Option<&str>, result: &st
         node: store.node_name().to_owned(),
         target: target.map(str::to_owned),
         result: result.to_owned(),
+        detail: detail.map(str::to_owned),
     };
     if let Err(e) = store.record_audit(&row) {
         tracing::error!(error = %e, verb, "agent audit row not written");
@@ -137,6 +147,7 @@ impl<D: NodeVerbs> NodeVerbs for AuditedVerbs<D> {
             node: target.node.clone(),
             target: target_of(args),
             result: result_of(&outcome).to_owned(),
+            detail: None,
         };
         if let Err(e) = self.store.record_audit(&row) {
             // An audit gap must not take management down: the verb

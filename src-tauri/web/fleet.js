@@ -10,9 +10,10 @@
  * power) for every Node — the gauges ride the Tick's columns, NULL
  * where a Node's Engines do not expose them. LLM-serving stats only
  * where Engine ticks exist (the drill-down is per Node+Engine, so a
- * Node without an Engine never reaches them). Harness stats only from
- * Nodes running an agent harness — the agent data path is #108; until
- * it lands no Node reports harness data and nothing renders.
+ * Node without an Engine never reaches them). The agent panel (#108)
+ * walks Node → repo → orchestrator → subagent from the ingested
+ * `surface=agent` rows — metadata only; stale while the Node is not
+ * reporting (events spool on the Node and replay on reconnect).
  *
  * CPU and disk columns: the tick schema carries no Node-side hardware
  * collector yet (spec #57 "Not Engine asks" — DCGM/nvidia-smi is
@@ -49,6 +50,7 @@ const ago = (ts, now) => {
 
 let fleet = null; // /api/fleet payload
 let hist = null; // /api/history payload of the drilled-into Node
+let agents = null; // /api/agents payload of the drilled-into Node (#108)
 let stale = false; // last fetch failed; last data still on screen
 let sort = { key: "node", dir: 1 };
 const view = { node: null, engine: null, w: 3600 };
@@ -250,6 +252,20 @@ async function loadHistory() {
 	render();
 }
 
+async function loadAgents() {
+	const n = currentNode();
+	if (!n) {
+		agents = null;
+		return;
+	}
+	try {
+		agents = await jget(`/api/agents?node=${view.node}`);
+	} catch {
+		/* keep last panel */
+	}
+	render();
+}
+
 // --------------------------------------------------------------- rendering
 
 function render() {
@@ -327,6 +343,7 @@ function drillHtml(n, now) {
 			.map(([label, value]) => `<div class="tile"><div class="tv">${value}</div><div class="tl">${esc(label)}</div></div>`)
 			.join("")}</div>` +
 		servingHtml(t) +
+		agentPanelHtml(n, now) +
 		`<div class="fleet-section">trend · ${esc(view.engine || "no Engine")} · ${view.w}s</div>` +
 		`<div class="fleet-charts">${chartsHtml()}</div>`
 	);
@@ -353,6 +370,101 @@ function servingHtml(t) {
 		`<div class="fleet-section">serving · ${esc(view.engine || "")}</div>` +
 		`<dl class="fleet-serving">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>`
 	);
+}
+
+// Agent panel (#108, spec #57 Family 7 fleet data path): the
+// drill-down walks Node → repo → orchestrator → subagent from the
+// ingested `surface=agent` rows. Metadata only — rows never carry
+// message or command text. While the Node is not reporting (Hub
+// asleep or Node offline) the panel is stale: the events spool on
+// the Node and replay on reconnect — chat control never depends on
+// the Hub, and the panel catches up at wake.
+function agentPanelHtml(n, now) {
+	const rows = agents && agents.node === n.node ? agents.rows : null;
+	let html = `<div class="fleet-section">agents</div>`;
+	if (!n.online) {
+		html +=
+			`<div class="fleet-stale" role="status">stale — Node not reporting · ` +
+			(rows && rows.length ? `latest agent event ${esc(ago(rows[0].ts, now))}` : "no agent events yet") +
+			` · events spool on the Node and replay on reconnect</div>`;
+	}
+	if (rows == null) {
+		return html + `<div class="agent-empty">connecting…</div>`;
+	}
+	if (!rows.length) {
+		return html + `<div class="agent-empty">no agent events yet — a Node reports agent events once its Bridge runs an agent session</div>`;
+	}
+	// Bucket by repo: lifecycle and event rows name the repo as their
+	// target; channel-scoped rows (#fleet rejects, digest commands)
+	// ride the recent list, not the hierarchy.
+	const repos = new Map();
+	for (const r of rows) {
+		const repo = repoOf(r.target);
+		if (repo == null) continue;
+		let e = repos.get(repo);
+		if (!e) {
+			e = { state: null, last: null, blocked: 0, blockedLast: null, subs: new Map() };
+			repos.set(repo, e);
+		}
+		if (e.last == null) e.last = r.ts; // rows arrive newest first
+		if (r.verb === "stale-blocked") {
+			e.blocked += 1;
+			if (e.blockedLast == null) e.blockedLast = r.ts;
+		} else if (e.state == null) {
+			// The newest lifecycle verb settles the orchestrator's state.
+			if (r.verb === "spawn" || r.verb === "resume" || r.verb === "spin-up") e.state = "running";
+			else if (r.verb === "spin-down") e.state = "spun down";
+		}
+		if (r.verb === "subagent") {
+			const name = r.detail || "(unnamed)";
+			if (!e.subs.has(name)) e.subs.set(name, r.ts);
+		}
+	}
+	const tree = [...repos.entries()]
+		.sort((a, b) => a[0].localeCompare(b[0]))
+		.map(([repo, e]) => {
+			const subs = [...e.subs.entries()].sort((a, b) => b[1] - a[1]);
+			return (
+				`<div class="agent-repo">` +
+				`<div class="agent-row"><span class="agent-name">${esc(repo)}</span>` +
+				`<span class="fleet-seen agent-last">last event ${esc(ago(e.last, now))}</span></div>` +
+				`<div class="agent-row agent-orch"><span class="agent-name">orchestrator</span>` +
+				(e.state ? `<span class="echip${e.state === "running" ? " agent-ok" : ""}">${esc(e.state)}</span>` : `<span class="echip">state unknown</span>`) +
+				(e.blocked
+					? `<span class="agent-stalechip" title="deferred questions dropped to the digest with a fleet mark (#104)">stale-blocked ×${e.blocked} · ${esc(ago(e.blockedLast, now))}</span>`
+					: "") +
+				`</div>` +
+				subs
+					.map(
+						([name, ts]) =>
+							`<div class="agent-row agent-sub"><span class="agent-name">${esc(name)}</span><span class="fleet-seen agent-last">${esc(ago(ts, now))}</span></div>`,
+					)
+					.join("") +
+				`</div>`
+			);
+		})
+		.join("");
+	const recent = rows
+		.slice(0, 20)
+		.map(
+			(r) =>
+				`<div class="agent-event"><span class="ae-ts">${esc(ago(r.ts, now))}</span>` +
+				`<span class="ae-verb">${esc(r.verb || "—")}</span>` +
+				`<span class="ae-where">${esc([r.target, r.detail].filter(Boolean).join(" · ") || n.node)}</span>` +
+				`<span class="ae-result${r.result === "rejected" ? " bad" : ""}">${esc(r.result)}</span></div>`,
+		)
+		.join("");
+	return html + `<div class="agent-panel">${tree}</div>` + `<div class="fleet-section">recent agent events</div>` + `<div class="agent-events">${recent}</div>`;
+}
+
+// The repo a row's target names: lifecycle rows name the repo
+// directly; rejects name the `#repo-<name>` channel; other channels
+// (#fleet, #alerts, #logs) sit outside the hierarchy.
+function repoOf(target) {
+	if (target == null) return null;
+	if (target.startsWith("#repo-")) return target.slice(6);
+	if (target.startsWith("#")) return null;
+	return target;
 }
 
 // --------------------------------------------------------------- charts
@@ -427,6 +539,7 @@ $("fleet-main").addEventListener("click", (e) => {
 		view.node = null;
 		view.engine = null;
 		hist = null;
+		agents = null;
 		writeUrl();
 		render();
 		loadHistory();
@@ -460,9 +573,11 @@ function openNode(name) {
 	view.node = name;
 	view.engine = null; // currentNode() settles it to the Node's first Engine
 	hist = null;
+	agents = null;
 	writeUrl();
 	render();
 	loadHistory();
+	loadAgents();
 }
 
 // ------------------------------------------------------------------ boot
@@ -471,12 +586,16 @@ readUrl();
 render();
 loadFleet();
 loadHistory();
+loadAgents();
 setInterval(loadFleet, 5000);
 setInterval(loadHistory, 10000);
+setInterval(loadAgents, 10000);
 
 window.addEventListener("popstate", () => {
 	readUrl();
 	hist = null;
+	agents = null;
 	render();
 	loadHistory();
+	loadAgents();
 });

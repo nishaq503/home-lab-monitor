@@ -518,13 +518,13 @@ impl FleetManager {
 
     fn audit_command(&self, result: &str) {
         if let Some(store) = &self.audit {
-            record_agent(store, "command", Some(CHANNEL_FLEET), result);
+            record_agent(store, "command", Some(CHANNEL_FLEET), None, result);
         }
     }
 
     fn audit_spinup(&self, repo: &str, result: &str) {
         if let Some(store) = &self.audit {
-            record_agent(store, "spin-up", Some(repo), result);
+            record_agent(store, "spin-up", Some(repo), None, result);
         }
     }
 }
@@ -649,6 +649,7 @@ mod tests {
     use super::*;
     use crate::bridge::tests::fake_child;
     use crate::bridge::{Bridge, BridgeConfig, LogSink};
+    use crate::hub::{Failover, Pusher};
     use crate::slack::fake::{FakeSlack, channel_calls, test_cfg, token, wait_until};
     use crate::slack::{ReplyPin, SlackTransport};
     use crate::store::Store;
@@ -927,6 +928,60 @@ mod tests {
             h.relay_log().contains(r#""type":"prompt""#),
             "an idle session is prompted, not steered: {}",
             h.relay_log()
+        );
+    }
+
+    #[test]
+    fn chat_control_is_unaffected_while_the_hub_is_unreachable() {
+        let h = Harness::start(
+            &[("webapp", true)],
+            None,
+            &[("HLM_FAKE_SUBAGENT", "scout")],
+            forever(),
+            forever(),
+        );
+        assert!(h.wait_live("webapp"), "webapp never came up");
+        // The Hub is unreachable for the whole test: the pusher's
+        // flush fails — the chat path must not notice (spec #57
+        // Family 7: Node-direct; the Hub stays out of the agent
+        // path).
+        let pusher = Pusher::new(
+            Arc::clone(&h.store),
+            "http://127.0.0.1:1",
+            None,
+            30.0,
+            1.0,
+            Failover::default(),
+        );
+        h.route_goal("webapp", "fix the login bug", "333.444");
+        assert!(
+            wait_until(Duration::from_secs(5), || h
+                .relay_log()
+                .contains("fix the login bug")),
+            "the goal never reached the session: {}",
+            h.relay_log()
+        );
+        // A #fleet command during the outage records its row through
+        // the chat path — and gives the flush a backlog to push.
+        h.route_fleet("just noise", Some("U1"));
+        assert!(
+            pusher.flush_once().is_err(),
+            "the dead Hub must refuse the flush"
+        );
+        // The agent events spool locally while the Hub is down —
+        // they replay on reconnect (the hub.rs outage test).
+        let rows = h.store.agent_rows(NODE, 50).expect("rows");
+        assert!(
+            rows.iter().any(|r| r.verb.as_deref() == Some("spawn")),
+            "the lifecycle event spooled locally"
+        );
+        assert!(
+            rows.iter().any(|r| r.verb.as_deref() == Some("subagent")),
+            "the subagent event spooled locally"
+        );
+        assert!(
+            rows.iter().any(|r| r.verb.as_deref() == Some("command")),
+            "the #fleet command row spooled locally"
         );
     }
 

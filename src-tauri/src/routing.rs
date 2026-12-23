@@ -127,7 +127,7 @@ impl Routing {
         if self.gate.suppressed_now() {
             tracing::debug!(target, "routing: #alerts soft ping suppressed");
             if let Some(store) = &self.store {
-                record_agent(store, "alert", Some(target), "suppressed");
+                record_agent(store, "alert", Some(target), None, "suppressed");
             }
             return;
         }
@@ -251,7 +251,7 @@ impl InboundRouter for Routing {
                     .is_some_and(|t| t.trim().eq_ignore_ascii_case(DIGEST_COMMAND));
             if asked {
                 if let Some(store) = &self.store {
-                    record_agent(store, "command", Some(batch.channel), "ok");
+                    record_agent(store, "command", Some(batch.channel), None, "ok");
                 }
                 self.digest_now(repo);
             } else {

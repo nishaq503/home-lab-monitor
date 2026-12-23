@@ -177,8 +177,25 @@ const META_SQL: &str =
 /// idempotently on every open — outside the rebuild migrations and
 /// exempt from Prune (Tick/Turn-only), so rows persist and ride Hub
 /// snapshots to the Storage box. `verb`/`target` stay nullable for row
-/// kinds beyond verb executions (#103 agent rows).
-const AUDIT_SQL: &str = "CREATE TABLE IF NOT EXISTS audit (\n    ts REAL NOT NULL,\n    surface TEXT NOT NULL,\n    verb TEXT,\n    node TEXT NOT NULL,\n    target TEXT,\n    result TEXT NOT NULL\n);";
+/// kinds beyond verb executions (#103 agent rows); `detail` is the
+/// additive #108 column (agent event structured metadata).
+const AUDIT_SQL: &str = "CREATE TABLE IF NOT EXISTS audit (\n    ts REAL NOT NULL,\n    surface TEXT NOT NULL,\n    verb TEXT,\n    node TEXT NOT NULL,\n    target TEXT,\n    result TEXT NOT NULL,\n    detail TEXT\n);";
+
+/// The additive `detail` column (#108, the fleet data path): agent
+/// event rows carry structured metadata (the subagent identity the
+/// drill-down walks to). Idempotent on every open like the table
+/// itself — pre-#108 DBs pick it up without a version bump.
+fn add_audit_detail(conn: &Connection) -> Result<(), StoreError> {
+    let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('audit') WHERE name = 'detail'",
+        [],
+        |r| r.get(0),
+    )?;
+    if present == 0 {
+        conn.execute_batch("ALTER TABLE audit ADD COLUMN detail TEXT")?;
+    }
+    Ok(())
+}
 
 /// Alert episode table (spec #57 Family 2, ADR-0006): additive, created
 /// idempotently on every open like the audit table. One row per opened
@@ -509,9 +526,10 @@ pub struct AuditRow {
     pub surface: String,
     /// Verb wire name; `None` for row kinds that are not verb
     /// executions. On `surface=agent` rows (#103) it is the event
-    /// kind: an inbound reject (`message` / `reaction`) or a Bridge
+    /// kind: an inbound reject (`message` / `reaction`), a Bridge
     /// lifecycle event (`spawn` / `resume` / `spin-down` /
-    /// `crash-recovery` / `question-re-issue`).
+    /// `crash-recovery` / `question-re-issue`), or a subagent event
+    /// (`subagent` — #108's fleet data path).
     pub verb: Option<String>,
     /// The Node the verb targeted; on agent rows, the Node that
     /// recorded the event.
@@ -524,6 +542,13 @@ pub struct AuditRow {
     /// Outcome: `ok`, `refused`, `error`, or `rejected` (an inbound
     /// that failed the reply-auth pin, #103).
     pub result: String,
+    /// Structured metadata for agent event rows (#108): on `subagent`
+    /// rows the subagent identity the Hub drill-down walks to.
+    /// `None` elsewhere. Additive on the wire (older peers ignore the
+    /// key, newer ones default it) and in the dedup key; never
+    /// message or command text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// One alert episode row (spec #57 Family 2, ADR-0006): an opened Alert
@@ -724,7 +749,9 @@ impl Store {
         }
         // Additive audit table (#82): idempotent on every open, so
         // every migration path above lands it without a version bump.
+        // The `detail` column (#108) lands the same way on pre-#108 DBs.
         conn.execute_batch(AUDIT_SQL)?;
+        add_audit_detail(&conn)?;
         // Additive alert table (spec #57 Family 2, ADR-0006): idempotent
         // on every open like the audit table — every migration path lands
         // it without a version bump.
@@ -1003,15 +1030,16 @@ impl Store {
     pub fn record_audit(&self, row: &AuditRow) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO audit (ts, surface, verb, node, target, result) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO audit (ts, surface, verb, node, target, result, detail) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 row.ts,
                 row.surface,
                 row.verb,
                 row.node,
                 row.target,
-                row.result
+                row.result,
+                row.detail
             ],
         )?;
         Ok(())
@@ -1025,7 +1053,7 @@ impl Store {
     pub fn audit_events(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT ts, surface, verb, node, target, result FROM audit \
+            "SELECT ts, surface, verb, node, target, result, detail FROM audit \
              ORDER BY ts DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -1037,6 +1065,7 @@ impl Store {
                     node: row.get(3)?,
                     target: row.get(4)?,
                     result: row.get(5)?,
+                    detail: row.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1053,7 +1082,7 @@ impl Store {
     pub fn agent_audit_after(&self, since: i64) -> Result<Vec<(i64, AuditRow)>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT rowid, ts, surface, verb, node, target, result FROM audit \
+            "SELECT rowid, ts, surface, verb, node, target, result, detail FROM audit \
              WHERE surface = 'agent' AND rowid > ?1 ORDER BY rowid",
         )?;
         let rows = stmt
@@ -1067,6 +1096,7 @@ impl Store {
                         node: row.get(4)?,
                         target: row.get(5)?,
                         result: row.get(6)?,
+                        detail: row.get(7)?,
                     },
                 ))
             })?
@@ -1089,12 +1119,43 @@ impl Store {
         )?)
     }
 
+    /// The newest `surface=agent` rows for one Node, newest first,
+    /// capped at `limit` (#108, the fleet data path): the Hub fleet
+    /// drill-down's agent panel reads them from the consolidated
+    /// store — the Node's own rows and the ones ingested from it ride
+    /// the same table.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn agent_rows(&self, node: &str, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT ts, surface, verb, node, target, result, detail FROM audit \
+             WHERE surface = 'agent' AND node = ?1 ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![node, limit], |row| {
+                Ok(AuditRow {
+                    ts: row.get(0)?,
+                    surface: row.get(1)?,
+                    verb: row.get(2)?,
+                    node: row.get(3)?,
+                    target: row.get(4)?,
+                    result: row.get(5)?,
+                    detail: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Merge ingested agent audit rows (#103, the Hub side of the
     /// ingest seam): insert each row that is not already present —
-    /// the six columns are the dedup key, so a replayed batch (a
-    /// lost-success flush re-pushing its backlog) never duplicates.
-    /// Append-only like [`Self::record_audit`]: never updates or
-    /// deletes.
+    /// the dedup key is the row's columns plus the additive `detail`
+    /// (#108: two events differing only in detail are distinct), so
+    /// a replayed batch (a lost-success flush re-pushing its backlog)
+    /// never duplicates. Append-only like [`Self::record_audit`]:
+    /// never updates or deletes.
     ///
     /// Returns the number of rows actually inserted.
     ///
@@ -1105,13 +1166,14 @@ impl Store {
         let mut inserted = 0;
         for row in rows {
             inserted += conn.execute(
-                "INSERT INTO audit (ts, surface, verb, node, target, result) \
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
+                "INSERT INTO audit (ts, surface, verb, node, target, result, detail) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
                  WHERE NOT EXISTS ( \
                      SELECT 1 FROM audit \
                      WHERE ts = ?1 AND surface = ?2 \
                        AND IFNULL(verb, '') = IFNULL(?3, '') AND node = ?4 \
                        AND IFNULL(target, '') = IFNULL(?5, '') AND result = ?6 \
+                       AND IFNULL(detail, '') = IFNULL(?7, '') \
                  )",
                 rusqlite::params![
                     row.ts,
@@ -1119,7 +1181,8 @@ impl Store {
                     row.verb,
                     row.node,
                     row.target,
-                    row.result
+                    row.result,
+                    row.detail
                 ],
             )?;
         }
@@ -1136,7 +1199,7 @@ impl Store {
     pub fn export_audit(&self) -> Result<Vec<AuditRow>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT ts, surface, verb, node, target, result FROM audit \
+            "SELECT ts, surface, verb, node, target, result, detail FROM audit \
              WHERE surface = 'agent' AND node != ? ORDER BY rowid",
         )?;
         let rows = stmt
@@ -1148,6 +1211,7 @@ impl Store {
                     node: row.get(3)?,
                     target: row.get(4)?,
                     result: row.get(5)?,
+                    detail: row.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3212,6 +3276,7 @@ mod tests {
         for i in 0..3 {
             store
                 .record_audit(&AuditRow {
+                    detail: None,
                     ts: 100.0 + f64::from(i),
                     surface: "hub-ui".to_owned(),
                     verb: Some("kill".to_owned()),
@@ -3224,6 +3289,7 @@ mod tests {
         // A verb that targets the Node as a whole carries no target.
         store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 50.0,
                 surface: "auto".to_owned(),
                 verb: Some("df".to_owned()),
@@ -3237,6 +3303,7 @@ mod tests {
         assert_eq!(
             rows[0],
             AuditRow {
+                detail: None,
                 ts: 102.0,
                 surface: "hub-ui".to_owned(),
                 verb: Some("kill".to_owned()),
@@ -3274,6 +3341,7 @@ mod tests {
             .expect("turns");
         store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 100.0,
                 surface: "chat".to_owned(),
                 verb: Some("load".to_owned()),
@@ -3297,6 +3365,7 @@ mod tests {
         let store =
             Store::open(&dir.path().join("monitor.db"), "hub-node", &["basalt"]).expect("open");
         let agent_row = |verb: &str, node: &str| AuditRow {
+            detail: None,
             ts: 1000.0,
             surface: "agent".to_owned(),
             verb: Some(verb.to_owned()),
@@ -3353,6 +3422,121 @@ mod tests {
     }
 
     #[test]
+    fn agent_event_detail_round_trips_and_dedups_per_event() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "hub-node", &["basalt"]).expect("open");
+        // #108: an agent event carries structured detail (the
+        // subagent identity) — two events in the same second that
+        // differ only in detail are distinct rows, never dedup
+        // collapses (#103's key extends additively).
+        let event = |detail: &str| AuditRow {
+            ts: 1000.0,
+            surface: "agent".to_owned(),
+            verb: Some("subagent".to_owned()),
+            node: "node-a".to_owned(),
+            target: Some("webapp".to_owned()),
+            detail: Some(detail.to_owned()),
+            result: "ok".to_owned(),
+        };
+        store.record_audit(&event("alpha")).expect("audit");
+        assert_eq!(
+            store
+                .ingest_audit(&[event("alpha"), event("beta"), event("beta")])
+                .expect("ingest"),
+            1,
+            "only the unseen detail replays in"
+        );
+        // The detail rides the spool query and the box export.
+        let backlog = store.agent_audit_after(0).expect("backlog");
+        assert_eq!(backlog.len(), 2, "alpha + the ingested beta");
+        assert!(
+            backlog.iter().all(|(_, r)| r
+                .detail
+                .as_deref()
+                .is_some_and(|d| d == "alpha" || d == "beta")),
+            "detail rides the replay backlog"
+        );
+        let exported = store.export_audit().expect("export");
+        assert_eq!(exported.len(), 2, "alpha + beta, both node-a");
+    }
+
+    #[test]
+    fn agent_rows_serve_the_drill_down_newest_first_per_node() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "hub-node", &["basalt"]).expect("open");
+        let row = |verb: &str, node: &str, ts: f64| AuditRow {
+            ts,
+            surface: "agent".to_owned(),
+            verb: Some(verb.to_owned()),
+            node: node.to_owned(),
+            target: Some("webapp".to_owned()),
+            detail: None,
+            result: "ok".to_owned(),
+        };
+        store
+            .record_audit(&row("spawn", "node-a", 1.0))
+            .expect("audit");
+        store
+            .record_audit(&row("subagent", "node-a", 2.0))
+            .expect("audit");
+        store
+            .record_audit(&row("spawn", "node-b", 3.0))
+            .expect("audit");
+        store
+            .record_audit(&AuditRow {
+                surface: "hub-ui".to_owned(),
+                ..row("load", "node-a", 4.0)
+            })
+            .expect("audit");
+        // Newest first, agent rows only, the asked Node only.
+        let rows = store.agent_rows("node-a", 10).expect("rows");
+        assert_eq!(
+            rows.iter().map(|r| r.verb.as_deref()).collect::<Vec<_>>(),
+            vec![Some("subagent"), Some("spawn")],
+            "newest first, agent rows only"
+        );
+        assert_eq!(store.agent_rows("node-b", 10).expect("rows").len(), 1);
+        // The cap holds: one row within a limit of 1.
+        assert_eq!(store.agent_rows("node-a", 1).expect("rows").len(), 1);
+    }
+
+    #[test]
+    fn agent_detail_column_lands_on_pre_108_dbs_on_open() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("monitor.db");
+        {
+            // A pre-#108 DB: the six-column audit table, no detail.
+            let conn = rusqlite::Connection::open(&path).expect("create");
+            conn.execute_batch(&format!(
+                "{}{}{}{}PRAGMA user_version = 2;",
+                ticks_ddl("ticks"),
+                turns_ddl("turns"),
+                META_SQL,
+                "CREATE TABLE audit (ts REAL NOT NULL, surface TEXT NOT NULL, \
+                 verb TEXT, node TEXT NOT NULL, target TEXT, result TEXT NOT NULL);"
+            ))
+            .expect("pre-108 schema");
+        }
+        let store = Store::open(&path, "test-node", &["basalt"]).expect("open");
+        // The additive column lands on open, and a detail row reads back.
+        store
+            .record_audit(&AuditRow {
+                ts: 1.0,
+                surface: "agent".to_owned(),
+                verb: Some("subagent".to_owned()),
+                node: "test-node".to_owned(),
+                target: Some("webapp".to_owned()),
+                detail: Some("alpha".to_owned()),
+                result: "ok".to_owned(),
+            })
+            .expect("audit");
+        let rows = store.agent_rows("test-node", 10).expect("rows");
+        assert_eq!(rows[0].detail.as_deref(), Some("alpha"));
+    }
+
+    #[test]
     fn audit_table_is_added_to_existing_dbs_on_open() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("monitor.db");
@@ -3372,6 +3556,7 @@ mod tests {
         // read back through it.
         store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 1.0,
                 surface: "hub-ui".to_owned(),
                 verb: Some("state".to_owned()),

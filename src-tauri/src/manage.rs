@@ -456,6 +456,7 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
     /// One best-effort `hub-ui` audit row for a box-key cleanup-delete.
     fn record_cleanup_row(&self, node: &str, model: &str, result: &str) {
         let row = AuditRow {
+            detail: None,
             ts: now_secs(),
             surface: Surface::HubUi.wire().to_owned(),
             verb: Some("box-cleanup-delete".to_owned()),
@@ -1009,6 +1010,7 @@ mod tests {
         let (api, store, _dir) = api(FakeNode::new());
         store
             .record_audit(&AuditRow {
+                detail: None,
                 ts: 10.0,
                 surface: "hub-ui".to_owned(),
                 verb: Some("kill".to_owned()),
