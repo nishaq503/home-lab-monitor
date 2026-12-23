@@ -11,6 +11,7 @@
 pub mod bridge;
 pub mod collector;
 pub mod config;
+pub mod dispatcher;
 pub mod footprint;
 pub mod secrets;
 pub mod server;

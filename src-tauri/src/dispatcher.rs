@@ -1,0 +1,1772 @@
+//! Node-side forced-command Dispatcher endpoint + Hub-side invocation
+//! (ticket #72, spec #57 Family 6 §Plane & security; ADR-0008; #38
+//! structural rules).
+//!
+//! The Dispatcher is the Node's only inbound command surface: one request
+//! per SSH session — verb + JSON arguments on **stdin**, JSON result on
+//! **stdout**. Never argv interpolation: the Hub-side command is fixed
+//! template text ([`DISPATCHER_COMMAND`]) and every dynamic value rides
+//! the stdin envelope (#38: sshd executes via the shell `-c`, the remote
+//! shell re-parses whatever the command carries).
+//!
+//! The verb allowlist is closed: [`Verb`] is the frozen set. Adding a
+//! verb is a protocol change (ADR-0008), and [`PROTOCOL_VERSION`] moves
+//! with it — the Hub pins the version at provisioning ([`HubDispatcher::
+//! pin_version`]) and checks it at connect ([`HubDispatcher::call`]); a
+//! mismatch refuses verbs and prompts re-provision.
+//!
+//! Per-verb validation lives at the trust boundary, before any engine
+//! API call: model-name charset ([`validate_model_name`]), path
+//! containment under the models dir ([`resolve_under`]), download host
+//! allowlist = HuggingFace + Ollama registry ([`validate_download_host`]).
+//!
+//! Confirmations (kill/restart, box-cleanup delete) and the audit table
+//! sit ABOVE the protocol (#82 audit, #106 confirm UI) — not inside it.
+//! sudo is deliberately never used: verbs run as the dedicated non-root
+//! SSH user against loopback engine APIs and user-owned files (#38 blast
+//! radius); a verb needing more answers with an honest refusal, never a
+//! fake success.
+//!
+//! Node facts (models dir, per-Engine config paths) live in
+//! `dispatcher.toml` beside the monitor config — kept out of
+//! `config.toml` so the shell UI's engine save (which rewrites
+//! `[[engines]]`) never drops them (docs/node-ssh-setup.md).
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::ssh::{HubSsh, SshError, SshTarget};
+
+/// Dispatcher protocol version. Pinned per Node at provisioning, checked
+/// by the Hub at connect; moves when the verb set or wire shape changes
+/// (adding a verb is a protocol change, ADR-0008).
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The fixed remote command for one Dispatcher session — template text
+/// carrying no Node data (#38). With the `command=` forced-command line
+/// installed (docs/node-ssh-setup.md) sshd runs the forced command and
+/// ignores this; without it, the binary must be on the SSH user's PATH.
+pub const DISPATCHER_COMMAND: &str = "home-lab-monitor dispatcher";
+
+/// Maximum stdin envelope size (bytes): the configure content cap plus
+/// overhead. Anything larger is refused before parsing.
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum configure content size (bytes): engine config files are
+/// small; the cap keeps the envelope bounded.
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Grace period for an engine process to exit after SIGTERM before
+/// restart reports it as still running.
+const RESTART_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The closed verb allowlist (ADR-0008). The ADR's full set also carries
+/// `load`/`unload` (adapters, #79), `download` (#81), `archive`/
+/// `pull-back` (#102), and `box-cleanup-delete` (#93/#102) — each
+/// registers here together with its handler and validation when its
+/// ticket lands (incremental freeze: no stub handlers, no fake success
+/// responses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// Version handshake: protocol + app version.
+    Version,
+    /// Declared Engines + on-disk Models inventory.
+    List,
+    /// Live per-Engine state via the loopback engine API.
+    State,
+    /// Terminate the Engine's process (same-uid, #38 no-sudo posture).
+    Kill,
+    /// Restart the Engine's process (same-uid, #38 no-sudo posture).
+    Restart,
+    /// Read or write the Engine's config file; returns its drift hash.
+    Configure,
+    /// Disk-space pre-flight under the models dir.
+    Df,
+}
+
+impl Verb {
+    /// The wire name of this verb.
+    pub fn wire(&self) -> &'static str {
+        match self {
+            Verb::Version => "version",
+            Verb::List => "list",
+            Verb::State => "state",
+            Verb::Kill => "kill",
+            Verb::Restart => "restart",
+            Verb::Configure => "configure",
+            Verb::Df => "df",
+        }
+    }
+
+    /// Parse a wire name; `None` when outside the closed allowlist.
+    pub fn parse(name: &str) -> Option<Verb> {
+        match name {
+            "version" => Some(Verb::Version),
+            "list" => Some(Verb::List),
+            "state" => Some(Verb::State),
+            "kill" => Some(Verb::Kill),
+            "restart" => Some(Verb::Restart),
+            "configure" => Some(Verb::Configure),
+            "df" => Some(Verb::Df),
+            _ => None,
+        }
+    }
+}
+
+/// Verb arguments: a JSON object (never a bare value).
+pub type Args = Map<String, Value>;
+
+/// One Dispatcher response: the verdict plus either result data or the
+/// refusal. Shared by both sides — the Node serializes it, the Hub
+/// deserializes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    /// True when the verb executed; false on any refusal.
+    pub ok: bool,
+    /// Result data on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    /// The refusal on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+}
+
+/// A refusal: stable code plus a human-readable message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Stable machine-readable code (`bad_request`, `verb_not_allowed`,
+    /// `validation`, `unconfigured`, `unsupported`, `io`).
+    pub code: String,
+    /// Human-readable reason (output-safe: never carries key material).
+    pub message: String,
+}
+
+impl Response {
+    /// A successful response carrying `data`.
+    fn ok(data: Value) -> Self {
+        Self {
+            ok: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    /// A refusal carrying `code` and `message`.
+    fn refused(code: &'static str, message: String) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(ErrorBody {
+                code: code.to_owned(),
+                message,
+            }),
+        }
+    }
+}
+
+/// One Dispatcher request as it arrives on stdin: the verb rides as a
+/// raw string so an out-of-allowlist verb gets `verb_not_allowed`
+/// (distinct from a malformed envelope), and the arguments are checked
+/// to be a JSON object before the typed dispatch.
+#[derive(Debug, Deserialize)]
+struct RawRequest {
+    /// The verb name as sent (allowlist-checked after parsing).
+    verb: String,
+    /// Verb arguments as sent.
+    #[serde(default)]
+    args: Value,
+}
+
+/// Node-side refusal: the trust-boundary verdict, carried as the
+/// response envelope's error.
+#[derive(Debug, thiserror::Error)]
+pub enum NodeError {
+    /// Per-verb validation refused the arguments at the trust boundary.
+    #[error("{0}")]
+    Validation(String),
+    /// The Node is not set up for this verb (missing config declaration).
+    #[error("{0}")]
+    Unconfigured(String),
+    /// The verb's mechanism is unavailable on this Node (e.g. no /proc).
+    #[error("{0}")]
+    Unsupported(String),
+    /// Filesystem or command failure.
+    #[error("io: {0}")]
+    Io(String),
+}
+
+impl NodeError {
+    /// The stable wire code for this refusal.
+    fn code(&self) -> &'static str {
+        match self {
+            NodeError::Validation(_) => "validation",
+            NodeError::Unconfigured(_) => "unconfigured",
+            NodeError::Unsupported(_) => "unsupported",
+            NodeError::Io(_) => "io",
+        }
+    }
+}
+
+/// Execute one request envelope against `ctx` (the Node-side protocol
+/// seam: the exact stdin→stdout contract, testable by piping bytes).
+///
+/// The process always answers with one JSON response — a refusal exits
+/// 0 like a success, so the Hub's transport keeps the stdout envelope
+/// (a non-zero ssh exit would discard it).
+pub fn dispatch_with(request: &[u8], ctx: &NodeContext) -> Response {
+    let raw: RawRequest = match serde_json::from_slice(request) {
+        Ok(r) => r,
+        Err(e) => {
+            return Response::refused(
+                "bad_request",
+                format!("request is not a Dispatcher envelope: {e}"),
+            );
+        }
+    };
+    let Some(verb) = Verb::parse(&raw.verb) else {
+        return Response::refused(
+            "verb_not_allowed",
+            format!("verb {:?} is not in the closed allowlist", raw.verb),
+        );
+    };
+    let args: Args = match raw.args {
+        Value::Object(map) => map,
+        Value::Null => Map::new(),
+        other => {
+            return Response::refused(
+                "bad_request",
+                format!("args must be a JSON object, got {other}"),
+            );
+        }
+    };
+    let result = match verb {
+        Verb::Version => Ok(version_data()),
+        Verb::List => handle_list(ctx),
+        Verb::State => Ok(handle_state(ctx)),
+        Verb::Kill => handle_kill(ctx, &args),
+        Verb::Restart => handle_restart(ctx, &args),
+        Verb::Configure => handle_configure(ctx, &args),
+        Verb::Df => handle_df(ctx, &args),
+    };
+    match result {
+        Ok(data) => Response::ok(data),
+        Err(e) => Response::refused(e.code(), e.to_string()),
+    }
+}
+
+/// The version handshake payload: the pinned protocol version plus the
+/// binary's version.
+fn version_data() -> Value {
+    json!({
+        "protocol": PROTOCOL_VERSION,
+        "app": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// Node facts the verbs execute against: the declared Engines (monitor
+/// config), the models dir, and the per-Engine config paths
+/// (dispatcher.toml).
+#[derive(Debug, Clone)]
+pub struct NodeContext {
+    /// Declared Engines with their loopback URLs (monitor config).
+    pub engines: Vec<crate::config::EngineEntry>,
+    /// Per-request HTTP timeout toward an Engine (monitor config).
+    pub http_timeout_s: f64,
+    /// Resolved models dir — the containment root for path-carrying
+    /// verbs.
+    pub models_dir: PathBuf,
+    /// Per-Engine config file paths declared in dispatcher.toml.
+    pub engine_config_paths: HashMap<String, PathBuf>,
+    /// Config-load failure(s), when any: verbs needing the missing
+    /// facts refuse with it; `version` keeps working so the Hub can
+    /// still handshake a misconfigured Node.
+    pub config_error: Option<String>,
+}
+
+/// dispatcher.toml — the Dispatcher's deployment facts (ticket #72):
+/// the models dir and the per-Engine config file paths.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatcherFile {
+    /// Models dir (leading `~` expands); default `~/models`.
+    models_dir: Option<String>,
+    /// Per-Engine config file declarations.
+    #[serde(default)]
+    engines: Vec<DispatcherEngine>,
+}
+
+/// One `[[engines]]` entry of dispatcher.toml.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatcherEngine {
+    /// Engine id (registry vocabulary, case-normalized).
+    id: String,
+    /// The Engine's config file (leading `~` expands).
+    config_path: String,
+}
+
+impl NodeContext {
+    /// Load the Node facts: monitor config (declared Engines, HTTP
+    /// timeout) plus dispatcher.toml (models dir, per-Engine config
+    /// paths). Load failures degrade into [`NodeContext::config_error`]
+    /// rather than bricking the handshake.
+    pub fn load() -> Self {
+        let mut errors: Vec<String> = Vec::new();
+        let mut engines = Vec::new();
+        let mut http_timeout_s = crate::config::DEFAULT_HTTP_TIMEOUT_S;
+        match crate::config::load(&crate::config::Flags::default()) {
+            Ok(resolution) => {
+                engines = resolution.config.engines;
+                http_timeout_s = resolution.config.http_timeout_s;
+            }
+            Err(e) => errors.push(format!("config.toml: {e}")),
+        }
+        let mut models_dir = default_models_dir();
+        let mut engine_config_paths = HashMap::new();
+        if let Some(base) = crate::config::config_dir() {
+            let path = base.join("dispatcher.toml");
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match toml::from_str::<DispatcherFile>(&text) {
+                    Ok(file) => {
+                        if let Some(dir) = file.models_dir {
+                            models_dir = expand_tilde(&dir);
+                        }
+                        for engine in file.engines {
+                            engine_config_paths.insert(
+                                engine.id.to_lowercase(),
+                                expand_tilde(&engine.config_path),
+                            );
+                        }
+                    }
+                    Err(e) => errors.push(format!("dispatcher.toml: {e}")),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("dispatcher.toml: {e}")),
+            }
+        }
+        Self {
+            engines,
+            http_timeout_s,
+            models_dir,
+            engine_config_paths,
+            config_error: if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("; "))
+            },
+        }
+    }
+}
+
+/// Default models dir: `~/models` (docs/node-ssh-setup.md documents the
+/// override). Empty when the home dir is unknown — path-carrying verbs
+/// then refuse honestly.
+fn default_models_dir() -> PathBuf {
+    std::env::home_dir().map_or_else(PathBuf::new, |home| home.join("models"))
+}
+
+/// Expand a leading `~` under the home dir; other paths verbatim.
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let (Some(home), Some(rest)) = (std::env::home_dir(), raw.strip_prefix('~')) {
+        return home.join(rest.trim_start_matches('/'));
+    }
+    PathBuf::from(raw)
+}
+
+/// The Node-side command entry (`home-lab-monitor dispatcher`): read one
+/// request envelope from stdin, write one JSON response to stdout.
+///
+/// stdout is the protocol channel — no logging subscriber is installed
+/// in this mode (a subscriber would corrupt the envelope); the response
+/// envelope is the observability.
+///
+/// # Errors
+/// Stdin read failure, an oversized envelope, or a stdout write failure.
+pub fn cmd_dispatcher() -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .take(u64::try_from(MAX_REQUEST_BYTES + 1).unwrap_or(u64::MAX))
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_REQUEST_BYTES {
+        let response = Response::refused(
+            "bad_request",
+            format!("request exceeds the {MAX_REQUEST_BYTES}-byte cap"),
+        );
+        return write_response(&response);
+    }
+    let ctx = NodeContext::load();
+    let response = dispatch_with(&buf, &ctx);
+    write_response(&response)
+}
+
+/// Write one response envelope plus newline to stdout.
+///
+/// # Errors
+/// A stdout write failure.
+fn write_response(response: &Response) -> Result<(), Box<dyn std::error::Error>> {
+    let mut line = serde_json::to_vec(response)?;
+    line.push(b'\n');
+    let mut stdout = std::io::stdout();
+    stdout.write_all(&line)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// `list`: declared Engines + on-disk Models inventory (names relative
+/// to the models dir, byte sizes).
+fn handle_list(ctx: &NodeContext) -> Result<Value, NodeError> {
+    let engines: Vec<Value> = ctx
+        .engines
+        .iter()
+        .map(|e| json!({ "id": e.id, "url": e.url }))
+        .collect();
+    let mut models = Vec::new();
+    collect_models(&ctx.models_dir, &ctx.models_dir, &mut models)?;
+    models.sort_by(|a, b| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .cmp(&b.get("name").and_then(Value::as_str))
+    });
+    let mut data = json!({
+        "engines": engines,
+        "models": models,
+        "models_dir": ctx.models_dir.display().to_string(),
+    });
+    if let Some(config_error) = &ctx.config_error {
+        data["config_error"] = json!(config_error);
+    }
+    Ok(data)
+}
+
+/// Recursive models-dir walk: regular files only (symlinks and dirs
+/// never ride the inventory), names relative to the models dir. A
+/// missing models dir is an empty inventory, not an error.
+fn collect_models(root: &Path, dir: &Path, out: &mut Vec<Value>) -> Result<(), NodeError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == root => return Ok(()),
+        Err(e) => return Err(NodeError::Io(format!("{}: {e}", dir.display()))),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| NodeError::Io(format!("{}: {e}", dir.display())))?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_models(root, &path, out)?;
+        }
+        if file_type.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            let name = path.strip_prefix(root).unwrap_or(&path);
+            out.push(json!({
+                "name": name.display().to_string(),
+                "size_bytes": meta.len(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// `state`: live per-Engine state via each Engine's loopback liveness
+/// endpoint ([`crate::collector::liveness_path`]). An unreachable Engine
+/// is a per-Engine entry with the encoded error, never a whole-verb
+/// failure.
+fn handle_state(ctx: &NodeContext) -> Value {
+    let timeout_s = if ctx.http_timeout_s.is_finite() && ctx.http_timeout_s > 0.0 {
+        ctx.http_timeout_s
+    } else {
+        crate::config::DEFAULT_HTTP_TIMEOUT_S
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
+        .build()
+        .into();
+    let mut engines = Vec::with_capacity(ctx.engines.len());
+    for engine in &ctx.engines {
+        let entry = match crate::collector::liveness_path(&engine.id) {
+            None => json!({
+                "id": engine.id,
+                "url": engine.url,
+                "reachable": false,
+                "error": "no liveness path for this engine id",
+            }),
+            Some(path) => {
+                let url = format!("{}{path}", engine.url);
+                match agent
+                    .get(&url)
+                    .call()
+                    .and_then(|mut r| r.body_mut().read_to_string())
+                {
+                    Ok(text) => match serde_json::from_str::<Value>(&text) {
+                        Ok(status) => json!({
+                            "id": engine.id,
+                            "url": engine.url,
+                            "reachable": true,
+                            "status": status,
+                        }),
+                        Err(_) => json!({
+                            "id": engine.id,
+                            "url": engine.url,
+                            "reachable": true,
+                            "status_text": crate::ssh::encode_remote_output(text.as_bytes()),
+                        }),
+                    },
+                    Err(e) => json!({
+                        "id": engine.id,
+                        "url": engine.url,
+                        "reachable": false,
+                        "error": crate::ssh::encode_remote_output(e.to_string().as_bytes()),
+                    }),
+                }
+            }
+        };
+        engines.push(entry);
+    }
+    json!({ "engines": engines })
+}
+
+/// `kill`: terminate the Engine's same-uid processes (SIGTERM — the
+/// clean-restart path, docs/research/engine-management-surfaces.md).
+/// Nothing running is an empty `killed` list, not an error.
+fn handle_kill(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let engine = engine_arg(ctx, args)?;
+    let pids = find_engine_pids(engine_tokens(&engine))?;
+    for pid in &pids {
+        signal_pid(*pid, "TERM")?;
+    }
+    Ok(json!({ "killed": pids }))
+}
+
+/// `restart`: SIGTERM the Engine's processes, wait them out (bounded),
+/// and respawn each with its recorded argv/cwd/env. An Engine with no
+/// running process is refused — restart cannot invent a start command.
+fn handle_restart(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let engine = engine_arg(ctx, args)?;
+    let pids = find_engine_pids(engine_tokens(&engine))?;
+    if pids.is_empty() {
+        return Err(NodeError::Validation(format!(
+            "engine {engine:?} has no running process to restart"
+        )));
+    }
+    let mut restarted = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let argv = read_proc_cmdline(pid)?;
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        let env = read_proc_environ(pid);
+        signal_pid(pid, "TERM")?;
+        let stopped = wait_exit(pid, RESTART_EXIT_TIMEOUT);
+        let new_pid = if stopped && !argv.is_empty() {
+            Some(respawn(&argv, cwd.as_deref(), &env)?)
+        } else {
+            None
+        };
+        restarted.push(json!({ "pid": pid, "stopped": stopped, "new_pid": new_pid }));
+    }
+    Ok(json!({ "restarted": restarted }))
+}
+
+/// `configure`: read mode (no `content`) returns the Engine config
+/// file's drift hash + content; write mode (`content`) replaces the
+/// file atomically and returns the new hash. The drift-check workflow
+/// (history repo, rollback) sits above this verb (#80).
+fn handle_configure(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    let engine = engine_arg(ctx, args)?;
+    let path = ctx
+        .engine_config_paths
+        .get(&engine)
+        .ok_or_else(|| {
+            NodeError::Unconfigured(format!(
+                "engine {engine:?} has no config_path in dispatcher.toml"
+            ))
+        })?
+        .clone();
+    match args.get("content") {
+        None => {
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| NodeError::Io(format!("{}: {e}", path.display())))?;
+            Ok(json!({
+                "hash": sha256_hex(content.as_bytes()),
+                "content": content,
+            }))
+        }
+        Some(Value::String(content)) => {
+            if content.len() > MAX_CONFIG_BYTES {
+                return Err(NodeError::Validation(format!(
+                    "content exceeds the {MAX_CONFIG_BYTES}-byte cap"
+                )));
+            }
+            write_atomic(&path, content.as_bytes())?;
+            Ok(json!({ "hash": sha256_hex(content.as_bytes()) }))
+        }
+        Some(other) => Err(NodeError::Validation(format!(
+            "args: content must be a string, got {other}"
+        ))),
+    }
+}
+
+/// The nearest existing ancestor of `path` (the path itself when it
+/// exists): df reports the filesystem a not-yet-created download target
+/// would land on.
+fn nearest_existing(path: &Path) -> PathBuf {
+    let mut current = path;
+    loop {
+        if current.exists() {
+            return current.to_path_buf();
+        }
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// `df`: disk-space pre-flight — free bytes on the filesystem holding
+/// `path` (default: the models dir; any carried path is
+/// containment-checked under it). The Hub compares against the download
+/// size (#81); HF's own check is warning-only, so this is the real gate.
+fn handle_df(ctx: &NodeContext, args: &Args) -> Result<Value, NodeError> {
+    if ctx.models_dir.as_os_str().is_empty() {
+        return Err(NodeError::Unconfigured(
+            "models dir unknown (home dir unavailable; set models_dir in dispatcher.toml)".into(),
+        ));
+    }
+    let path = match args.get("path") {
+        None => ctx.models_dir.clone(),
+        Some(Value::String(s)) => resolve_under(&ctx.models_dir, s)?,
+        Some(other) => {
+            return Err(NodeError::Validation(format!(
+                "args: path must be a string, got {other}"
+            )));
+        }
+    };
+    // df reports the filesystem of an existing path; a download target
+    // need not exist yet, so the probe rides the nearest ancestor.
+    let probe = nearest_existing(&path);
+    let out = Command::new("df")
+        .args(["-P", "-k"])
+        .arg(&probe)
+        .output()
+        .map_err(|e| NodeError::Io(format!("df: {e}")))?;
+    if !out.status.success() {
+        return Err(NodeError::Io(format!(
+            "df {}: {}",
+            path.display(),
+            crate::ssh::encode_remote_output(&out.stderr).trim()
+        )));
+    }
+    let text = crate::ssh::encode_remote_output(&out.stdout);
+    let line = text
+        .lines()
+        .nth(1)
+        .ok_or_else(|| NodeError::Io("df: no output".into()))?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let available_k = fields
+        .get(3)
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| NodeError::Io(format!("df: unexpected output: {line}")))?;
+    Ok(json!({
+        "path": path.display().to_string(),
+        "free_bytes": available_k.saturating_mul(1024),
+    }))
+}
+
+/// The `engine` argument: a registry-charset id declared in this
+/// Node's monitor config (the declared set is the authorization —
+/// #38 blast radius: one verb, one declared Engine).
+fn engine_arg(ctx: &NodeContext, args: &Args) -> Result<String, NodeError> {
+    let engine = args
+        .get("engine")
+        .and_then(Value::as_str)
+        .ok_or_else(|| NodeError::Validation("args: engine must be a string".into()))?;
+    if engine.is_empty()
+        || !engine
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    {
+        return Err(NodeError::Validation(format!(
+            "engine {engine:?}: outside the id charset [a-z0-9.-]"
+        )));
+    }
+    if let Some(config_error) = &ctx.config_error {
+        return Err(NodeError::Unconfigured(format!(
+            "node config unavailable ({config_error}); engine {engine:?} cannot be checked"
+        )));
+    }
+    if !ctx.engines.iter().any(|e| e.id == engine) {
+        return Err(NodeError::Validation(format!(
+            "engine {engine:?} is not declared in this node's monitor config"
+        )));
+    }
+    Ok(engine.to_owned())
+}
+
+/// Process-name tokens per Engine id — the /proc cmdline vocabulary
+/// (docs/research/engine-management-surfaces.md's process models: bare
+/// `bin/basalt serve`, `llama-server`, `vllm serve`, `sglang serve`,
+/// `ollama serve`).
+fn engine_tokens(id: &str) -> &'static [&'static str] {
+    match id {
+        "basalt" => &["basalt"],
+        "ollama" => &["ollama"],
+        "llama.cpp" | "llama.cpp-router" => &["llama-server", "llama-service"],
+        "vllm" => &["vllm"],
+        "sglang" => &["sglang"],
+        _ => &[],
+    }
+}
+
+/// The calling process's uid, parsed from /proc/self/status (#38: verbs
+/// signal only same-uid processes — no sudo, ever).
+fn current_uid() -> Result<u32, NodeError> {
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| NodeError::Unsupported(format!("/proc unavailable: {e}")))?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let uid = rest.split_whitespace().next().ok_or_else(|| {
+                NodeError::Unsupported("/proc/self/status carries no Uid value".into())
+            })?;
+            return uid
+                .parse()
+                .map_err(|e| NodeError::Unsupported(format!("uid parse: {e}")));
+        }
+    }
+    Err(NodeError::Unsupported(
+        "/proc/self/status carries no Uid line".into(),
+    ))
+}
+
+/// Pids of the Engine's processes: same-uid processes whose cmdline
+/// carries one of the Engine's binary tokens (basename match). Linux
+/// only — /proc is the process table; other platforms answer
+/// `unsupported` rather than pretending.
+fn find_engine_pids(tokens: &[&str]) -> Result<Vec<i32>, NodeError> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uid = current_uid()?;
+    let self_pid = std::process::id();
+    let mut pids = Vec::new();
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|e| NodeError::Unsupported(format!("/proc unavailable: {e}")))?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid == i32::try_from(self_pid).unwrap_or(-1) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        if !cmdline_matches(&cmdline, tokens) {
+            continue;
+        }
+        if process_uid(pid) == Some(uid) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+/// True when any NUL-separated cmdline element's basename is one of
+/// `tokens` (the recorded /proc cmdline shape: `argv\0argv\0...\0`).
+fn cmdline_matches(cmdline: &[u8], tokens: &[&str]) -> bool {
+    String::from_utf8_lossy(cmdline)
+        .split('\0')
+        .any(|arg| match arg.rsplit_once(['/', '\\']) {
+            Some((_, last)) => tokens.contains(&last),
+            None => tokens.contains(&arg),
+        })
+}
+
+/// The uid owning `pid`, from /proc/<pid>/status; None when unreadable.
+fn process_uid(pid: i32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Signal one pid (kill(1): the pid is numeric — no shell, no argv
+/// interpolation surface).
+fn signal_pid(pid: i32, sig: &str) -> Result<(), NodeError> {
+    let pid_str = pid.to_string();
+    // The signal flag carries its own `-`: `kill 0 <pid>` would signal
+    // the caller's whole process group (PID 0), not send signal 0.
+    let flag = format!("-{sig}");
+    let out = Command::new("kill")
+        .args([&flag, pid_str.as_str()])
+        .output()
+        .map_err(|e| NodeError::Io(format!("kill {sig} {pid}: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(NodeError::Io(format!(
+            "kill {sig} {pid}: {}",
+            crate::ssh::encode_remote_output(&out.stderr)
+        )))
+    }
+}
+
+/// The NUL-separated argv of `pid` as owned strings.
+fn read_proc_cmdline(pid: i32) -> Result<Vec<String>, NodeError> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map_err(|e| NodeError::Io(format!("/proc/{pid}/cmdline: {e}")))?;
+    Ok(String::from_utf8_lossy(&raw)
+        .split('\0')
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The environment of `pid` (best effort: unreadable env degrades to
+/// empty — the respawn still rides argv/cwd).
+fn read_proc_environ(pid: i32) -> Vec<(String, String)> {
+    match std::fs::read(format!("/proc/{pid}/environ")) {
+        Ok(raw) => String::from_utf8_lossy(&raw)
+            .split('\0')
+            .filter_map(|item| {
+                item.split_once('=')
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Wait until `pid` no longer exists in /proc, bounded by `timeout`.
+fn wait_exit(pid: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Respawn one recorded process: argv verbatim, recorded cwd/env,
+/// output to the null device (the engine daemonizes away from the
+/// Dispatcher session).
+fn respawn(
+    argv: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<u32, NodeError> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| NodeError::Io("empty argv".into()))?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    if !env.is_empty() {
+        command.env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| NodeError::Io(format!("respawn {program}: {e}")))?;
+    Ok(child.id())
+}
+
+/// Write `bytes` to `path` atomically: pid-suffixed temp file in the
+/// same dir, then rename (a failed write never leaves a half file).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| NodeError::Io(format!("{}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, path).map_err(|e| NodeError::Io(format!("{}: {e}", path.display())))
+}
+
+/// Canonical lowercase hex sha256 — the drift hash (the digest the
+/// config-history repo records alongside, #80).
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Model-name charset validation (trust boundary, ADR-0008): the name
+/// addresses a model artifact — registry ids (`org/model`), file names,
+/// or relative paths under the models dir. Allowed: `[A-Za-z0-9._-]`
+/// within `/`-separated components; refused: empty names, empty/`.`/
+/// `..` components, leading/trailing `/`, `//`, control characters,
+/// names beyond 256 bytes. Consumers: load/unload (#79), download
+/// (#81), archive/pull-back (#102) — registered with their handlers.
+///
+/// # Errors
+/// [`NodeError::Validation`] on any refused shape.
+pub fn validate_model_name(name: &str) -> Result<(), NodeError> {
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        return Err(NodeError::Validation(format!(
+            "model name {name:?}: empty, over 256 bytes, or carries control characters"
+        )));
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return Err(NodeError::Validation(format!(
+            "model name {name:?}: leading, trailing, or doubled /"
+        )));
+    }
+    for component in name.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(NodeError::Validation(format!(
+                "model name {name:?}: empty or . / .. component"
+            )));
+        }
+        if !component
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(NodeError::Validation(format!(
+                "model name {name:?}: component {component:?} outside [A-Za-z0-9._-]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Download host allowlist (trust boundary, ADR-0008): HuggingFace +
+/// Ollama registry — exact hosts, no wildcards, no ports, no userinfo
+/// (the `hf`/`ollama` tools resolve their own CDNs; the argument is the
+/// host the user named). Consumer: download (#81).
+///
+/// # Errors
+/// [`NodeError::Validation`] on any host outside the allowlist.
+pub fn validate_download_host(host: &str) -> Result<(), NodeError> {
+    const ALLOWED: &[&str] = &["huggingface.co", "registry.ollama.ai"];
+    let lower = host.to_ascii_lowercase();
+    if ALLOWED.contains(&lower.as_str()) {
+        Ok(())
+    } else {
+        Err(NodeError::Validation(format!(
+            "download host {host:?}: not in the allowlist ({})",
+            ALLOWED.join(", ")
+        )))
+    }
+}
+
+/// Containment check: resolve `input` under `dir` and refuse anything
+/// that escapes it — `..` components, absolute paths outside, and
+/// symlinks resolving outside are all rejected (the trust-boundary
+/// rule for path-carrying verbs: the models dir is the root).
+///
+/// # Errors
+/// [`NodeError::Validation`] when the path escapes the models dir or
+/// carries control characters.
+pub fn resolve_under(dir: &Path, input: &str) -> Result<PathBuf, NodeError> {
+    if input.is_empty() || input.contains('\0') || input.chars().any(char::is_control) {
+        return Err(NodeError::Validation(format!(
+            "path {input:?}: empty or carries control characters"
+        )));
+    }
+    let candidate = if input.starts_with('/') {
+        PathBuf::from(input)
+    } else {
+        dir.join(input)
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(NodeError::Validation(format!(
+            "path {input:?}: must not contain .."
+        )));
+    }
+    let dir_real = canonicalize_existing(dir)?;
+    let candidate_real = canonicalize_existing(&candidate)?;
+    if !candidate_real.starts_with(&dir_real) {
+        return Err(NodeError::Validation(format!(
+            "path {input:?}: escapes the models dir"
+        )));
+    }
+    Ok(candidate_real)
+}
+
+/// Canonicalize `path`, or its longest existing ancestor when the tail
+/// does not exist yet (a download target need not exist); the returned
+/// path keeps the uneaten tail verbatim.
+fn canonicalize_existing(path: &Path) -> Result<PathBuf, NodeError> {
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    let mut tail: Vec<&OsStr> = Vec::new();
+    let mut current = path;
+    let base = loop {
+        if let Ok(real) = current.canonicalize() {
+            break real;
+        }
+        match current.parent() {
+            Some(parent) if parent != current => {
+                if let Some(name) = current.file_name() {
+                    tail.push(name);
+                }
+                current = parent;
+            }
+            _ => {
+                return Err(NodeError::Validation(format!(
+                    "{}: cannot be resolved",
+                    path.display()
+                )));
+            }
+        }
+    };
+    let mut out = base;
+    for name in tail.iter().rev() {
+        out.push(name);
+    }
+    Ok(out)
+}
+
+/// Hub-side Dispatcher error: transport, pin state, version skew, or a
+/// refused verb.
+#[derive(Debug, thiserror::Error)]
+pub enum DispError {
+    /// The ssh transport failed (#64 posture).
+    #[error(transparent)]
+    Transport(#[from] SshError),
+    /// The Node has no pinned Dispatcher version — provisioning's
+    /// version pin has not run.
+    #[error(
+        "node {node:?} has no pinned dispatcher version: run the provisioning version pin (HubDispatcher::pin_version)"
+    )]
+    NotPinned {
+        /// The Node without a pin.
+        node: String,
+    },
+    /// The Node's Dispatcher version does not match the pin: verbs are
+    /// refused until the Node is re-provisioned.
+    #[error(
+        "node {node:?} dispatcher version mismatch: pinned {pinned}, node reports {reported} — verbs refused; re-provision the node"
+    )]
+    VersionMismatch {
+        /// The Node whose answer diverged.
+        node: String,
+        /// The pinned protocol version.
+        pinned: u32,
+        /// The version the Node reported.
+        reported: u32,
+    },
+    /// The Node answered with something that is not a response envelope.
+    #[error("dispatcher answered a malformed response: {0}")]
+    BadResponse(String),
+    /// The Node refused the verb.
+    #[error("verb {verb} refused by the node: {message} ({code})")]
+    VerbRefused {
+        /// The verb that was refused.
+        verb: String,
+        /// The refusal's stable code.
+        code: String,
+        /// The refusal's message.
+        message: String,
+    },
+}
+
+/// Hub-side Dispatcher: one request per SSH session over the #64
+/// transport — fixed command template ([`DISPATCHER_COMMAND`]), the
+/// envelope on stdin, the response envelope on stdout. Rooted at the
+/// same base dir as [`HubSsh`]; the per-Node version pin lives at
+/// `<base>/ssh/dispatcher_versions/<node>`.
+#[derive(Debug, Clone)]
+pub struct HubDispatcher {
+    base: PathBuf,
+    ssh: HubSsh,
+}
+
+impl HubDispatcher {
+    /// Store rooted at `base` (a config-dir-like directory).
+    pub fn open(base: &Path) -> Self {
+        Self {
+            base: base.to_path_buf(),
+            ssh: HubSsh::open(base),
+        }
+    }
+
+    /// Store under the platform config dir.
+    ///
+    /// # Errors
+    /// [`SshError::NoConfigDir`] when the platform provides none.
+    pub fn open_default() -> Result<Self, SshError> {
+        Ok(Self::open(
+            &crate::config::config_dir().ok_or(SshError::NoConfigDir)?,
+        ))
+    }
+
+    /// Path of the pinned version file for `node`.
+    ///
+    /// # Errors
+    /// Invalid node name.
+    pub fn pin_path(&self, node: &str) -> Result<PathBuf, SshError> {
+        crate::secrets::validate_name(node, "node name")?;
+        Ok(self.base.join("ssh/dispatcher_versions").join(node))
+    }
+
+    /// Read the pinned protocol version for `node`; `None` when the
+    /// Node was never pinned.
+    ///
+    /// # Errors
+    /// Invalid node name or an unreadable pin file.
+    pub fn read_pin(&self, node: &str) -> Result<Option<u32>, SshError> {
+        let path = self.pin_path(node)?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => text
+                .trim()
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| SshError::Refused {
+                    what: "dispatcher version pin",
+                    reason: "pin file does not carry a version number",
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(SshError::Io { path, source }),
+        }
+    }
+
+    /// Pin `node`'s Dispatcher version (provisioning's final step): the
+    /// version handshake session, then the pin file.
+    ///
+    /// # Errors
+    /// Transport failure, a malformed handshake answer, or pin-write
+    /// failure.
+    pub fn pin_version(&self, target: &SshTarget) -> Result<u32, DispError> {
+        let response = self.session(target, Verb::Version, &Map::new())?;
+        let protocol = version_from(&response)?;
+        let path = self.pin_path(&target.node)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| SshError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::write(&path, protocol.to_string()).map_err(|source| SshError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        tracing::info!(node = %target.node, protocol, "dispatcher: version pinned");
+        Ok(protocol)
+    }
+
+    /// Invoke one verb on `target`: the connect-time version check (the
+    /// pin exists and the Node reports the pinned protocol — a mismatch
+    /// refuses before the verb session ever runs), then the verb
+    /// session.
+    ///
+    /// # Errors
+    /// [`DispError::NotPinned`] without a pin, [`DispError::VersionMismatch`]
+    /// on skew, transport failure, or [`DispError::VerbRefused`] when the
+    /// Node refuses.
+    pub fn call(&self, target: &SshTarget, verb: Verb, args: &Args) -> Result<Value, DispError> {
+        let pinned = self
+            .read_pin(&target.node)?
+            .ok_or_else(|| DispError::NotPinned {
+                node: target.node.clone(),
+            })?;
+        if verb != Verb::Version {
+            let reported = self.remote_protocol(target)?;
+            check_version(&target.node, pinned, reported)?;
+        }
+        let response = self.session(target, verb, args)?;
+        if response.ok {
+            Ok(response.data.unwrap_or(Value::Null))
+        } else {
+            let error = response
+                .error
+                .ok_or_else(|| DispError::BadResponse("refusal without an error body".into()))?;
+            Err(DispError::VerbRefused {
+                verb: verb.wire().to_owned(),
+                code: error.code,
+                message: error.message,
+            })
+        }
+    }
+
+    /// One Dispatcher session: build the envelope, run the fixed
+    /// command with it on stdin, parse the stdout response.
+    fn session(&self, target: &SshTarget, verb: Verb, args: &Args) -> Result<Response, DispError> {
+        let envelope = build_request(verb, args);
+        let out = self.ssh.run(target, DISPATCHER_COMMAND, &envelope)?;
+        parse_response(&out.stdout)
+    }
+
+    /// The protocol version the Node reports (one handshake session).
+    fn remote_protocol(&self, target: &SshTarget) -> Result<u32, DispError> {
+        let response = self.session(target, Verb::Version, &Map::new())?;
+        version_from(&response)
+    }
+}
+
+/// The connect-time version check: the Node's reported protocol must
+/// equal the pin; a mismatch refuses with the re-provision prompt
+/// (acceptance criterion 3).
+fn check_version(node: &str, pinned: u32, reported: u32) -> Result<(), DispError> {
+    if reported == pinned {
+        Ok(())
+    } else {
+        Err(DispError::VersionMismatch {
+            node: node.to_owned(),
+            pinned,
+            reported,
+        })
+    }
+}
+
+/// The protocol version out of a version-handshake response.
+fn version_from(response: &Response) -> Result<u32, DispError> {
+    response
+        .data
+        .as_ref()
+        .and_then(|data| data.get("protocol"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            DispError::BadResponse("version handshake carries no protocol version".to_owned())
+        })
+}
+
+/// Build one stdin envelope: verb + JSON args — every dynamic value
+/// rides the envelope (#38: data on stdin, never argv interpolation).
+pub fn build_request(verb: Verb, args: &Args) -> Vec<u8> {
+    let request = json!({ "verb": verb.wire(), "args": args });
+    let mut line = serde_json::to_vec(&request).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+/// Parse one stdout response envelope.
+pub fn parse_response(text: &str) -> Result<Response, DispError> {
+    serde_json::from_str(text.trim()).map_err(|e| {
+        DispError::BadResponse(format!(
+            "{e}: {}",
+            crate::ssh::encode_remote_output(text.as_bytes())
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> NodeContext {
+        NodeContext {
+            engines: Vec::new(),
+            http_timeout_s: 1.0,
+            models_dir: PathBuf::from("/nonexistent-models"),
+            engine_config_paths: HashMap::new(),
+            config_error: None,
+        }
+    }
+
+    fn ctx_with_engines(engines: &[(&str, &str)]) -> NodeContext {
+        NodeContext {
+            engines: engines
+                .iter()
+                .map(|(id, url)| crate::config::EngineEntry {
+                    id: (*id).to_owned(),
+                    url: (*url).to_owned(),
+                })
+                .collect(),
+            ..ctx()
+        }
+    }
+
+    // --- protocol seam: allowlist + envelope ---------------------------
+
+    #[test]
+    fn version_verb_executes_with_stdin_json() {
+        let response = dispatch_with(b"{\"verb\":\"version\"}", &ctx());
+        assert!(response.ok);
+        let data = response.data.expect("data");
+        assert_eq!(data["protocol"], PROTOCOL_VERSION);
+        assert_eq!(data["app"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn non_allowlisted_verb_is_refused() {
+        for verb in [
+            "rm",
+            "version; rm -rf /",
+            "load",
+            "download",
+            "",
+            "VERSION",
+            " box-cleanup-delete",
+            "$(id)",
+            "`id`",
+        ] {
+            let request = format!("{{\"verb\":{}}}", json!(verb));
+            let response = dispatch_with(request.as_bytes(), &ctx());
+            assert!(!response.ok, "verb {verb:?} must be refused");
+            assert_eq!(response.error.expect("error").code, "verb_not_allowed");
+        }
+    }
+
+    #[test]
+    fn malformed_envelope_is_refused_as_bad_request() {
+        for raw in [
+            "",
+            "not json",
+            "[]",
+            "{\"verb\":42}",
+            "{\"args\":{}}",
+            "{\"verb\":\"version\",\"args\":[1]}",
+        ] {
+            let response = dispatch_with(raw.as_bytes(), &ctx());
+            assert!(!response.ok, "{raw:?} must be refused");
+            assert_eq!(response.error.expect("error").code, "bad_request");
+        }
+    }
+
+    #[test]
+    fn every_allowlisted_verb_reaches_its_handler() {
+        // Every wire name parses, and no verb is silently refused as
+        // out-of-allowlist: each answers with its own verdict (the
+        // handlers' refusals carry validation/unconfigured/io codes).
+        for verb in [
+            Verb::Version,
+            Verb::List,
+            Verb::State,
+            Verb::Kill,
+            Verb::Restart,
+            Verb::Configure,
+            Verb::Df,
+        ] {
+            assert_eq!(Verb::parse(verb.wire()), Some(verb));
+            let request = build_request(verb, &Map::new());
+            let response = dispatch_with(&request, &ctx());
+            let code = response.error.map(|e| e.code);
+            assert_ne!(
+                code.as_deref(),
+                Some("verb_not_allowed"),
+                "{} must be allowlisted",
+                verb.wire()
+            );
+        }
+    }
+
+    // --- argv-injection structural rule --------------------------------
+
+    #[test]
+    fn injection_payloads_cannot_execute() {
+        // The verb field never executes: metacharacter payloads are
+        // refused as out-of-allowlist, and the Hub-side command is a
+        // fixed template — data only ever rides the stdin envelope.
+        let payloads = [
+            "version; touch /tmp/pwned",
+            "version && id",
+            "version | id",
+            "`id`",
+            "$(id)",
+        ];
+        for payload in payloads {
+            let response = dispatch_with(
+                format!("{{\"verb\":{}}}", json!(payload)).as_bytes(),
+                &ctx(),
+            );
+            assert!(!response.ok);
+            assert_eq!(response.error.expect("error").code, "verb_not_allowed");
+        }
+        // The command template carries no interpolation surface.
+        assert_eq!(DISPATCHER_COMMAND, "home-lab-monitor dispatcher");
+        // Args data with metacharacters is refused by validation and
+        // never reaches a command line: engine ids are charset-checked.
+        let request = json!({"verb": "kill", "args": {"engine": "basalt; touch /tmp/pwned"}});
+        let response = dispatch_with(request.to_string().as_bytes(), &ctx());
+        assert!(!response.ok);
+        assert_eq!(response.error.expect("error").code, "validation");
+    }
+
+    // --- per-verb validation -------------------------------------------
+
+    #[test]
+    fn model_name_charset_enforced() {
+        for good in [
+            "Qwen/Qwen3-8B-GGUF",
+            "llama-3.2-1b.gguf",
+            "org/model/file.gguf",
+            "model_v2.safetensors",
+            "a",
+        ] {
+            assert!(validate_model_name(good).is_ok(), "{good:?} must pass");
+        }
+        for bad in [
+            "",
+            "../etc/passwd",
+            "a/../b",
+            "a//b",
+            "/abs/path",
+            "trailing/",
+            "leading/./x",
+            "semi; rm -rf /",
+            "back`tick`",
+            "dollar$(id)",
+            "pipe|id",
+            "na me",
+            "emoji🦀",
+            "null\0byte",
+            &"x".repeat(257),
+        ] {
+            let err = validate_model_name(bad).expect_err("{bad:?} must be refused");
+            assert!(matches!(err, NodeError::Validation(_)));
+        }
+        assert!(validate_model_name(&"x".repeat(256)).is_ok());
+    }
+
+    #[test]
+    fn path_containment_under_models_dir_enforced() {
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).expect("models dir");
+        // Contained: existing dir, missing tail (download target).
+        assert!(resolve_under(&models, "sub").is_ok());
+        assert!(resolve_under(&models, "org/model/file.gguf").is_ok());
+        assert!(resolve_under(&models, ".").is_ok());
+        // Escapes: .., absolute outside, symlink pointing out.
+        for bad in ["..", "../x", "sub/../../etc", "/etc/passwd", ""] {
+            let err = resolve_under(&models, bad).expect_err("{bad:?} must be refused");
+            assert!(matches!(err, NodeError::Validation(_)), "{bad:?}: {err}");
+        }
+        std::fs::create_dir(dir.path().join("outside")).expect("outside");
+        std::os::unix::fs::symlink(dir.path().join("outside"), models.join("escape"))
+            .expect("symlink");
+        let err = resolve_under(&models, "escape").expect_err("symlink escape must be refused");
+        assert!(matches!(err, NodeError::Validation(_)));
+    }
+
+    #[test]
+    fn download_host_allowlist_enforced() {
+        for good in ["huggingface.co", "registry.ollama.ai", "HuggingFace.co"] {
+            assert!(validate_download_host(good).is_ok(), "{good:?} must pass");
+        }
+        for bad in [
+            "evil.com",
+            "huggingface.co.evil.com",
+            "nothuggingface.co",
+            "huggingface.co:8443",
+            "user@huggingface.co",
+            "ollama.com",
+            "",
+            "https://huggingface.co",
+        ] {
+            let err = validate_download_host(bad).expect_err("{bad:?} must be refused");
+            assert!(matches!(err, NodeError::Validation(_)));
+        }
+    }
+
+    // --- df pre-flight ---------------------------------------------------
+
+    #[test]
+    fn df_reports_free_space_and_refuses_escapes() {
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let mut context = ctx();
+        context.models_dir = dir.path().join("models");
+        std::fs::create_dir(&context.models_dir).expect("models dir");
+        let response = dispatch_with(&build_request(Verb::Df, &Map::new()), &context);
+        assert!(response.ok, "{:?}", response.error);
+        let data = response.data.expect("data");
+        assert!(data["free_bytes"].as_u64().expect("free bytes") > 0);
+        assert_eq!(data["path"], context.models_dir.display().to_string());
+        // Carried path: contained subpath ok, escape refused, wrong type refused.
+        let request = json!({"verb": "df", "args": {"path": "org/model.gguf"}});
+        assert!(dispatch_with(request.to_string().as_bytes(), &context).ok);
+        let request = json!({"verb": "df", "args": {"path": "../../etc"}});
+        let response = dispatch_with(request.to_string().as_bytes(), &context);
+        assert!(!response.ok);
+        assert_eq!(response.error.expect("error").code, "validation");
+        let request = json!({"verb": "df", "args": {"path": 42}});
+        assert!(!dispatch_with(request.to_string().as_bytes(), &context).ok);
+        // Unknown models dir (home unavailable): honest refusal.
+        let mut empty = ctx();
+        empty.models_dir = PathBuf::new();
+        let response = dispatch_with(&build_request(Verb::Df, &Map::new()), &empty);
+        assert!(!response.ok);
+        assert_eq!(response.error.expect("error").code, "unconfigured");
+    }
+
+    // --- configure + drift hash -----------------------------------------
+
+    #[test]
+    fn configure_reads_hash_and_writes_verbatim() {
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let config_path = dir.path().join("basalt_config.json");
+        std::fs::write(&config_path, "hello\n").expect("write config");
+        let mut context = ctx_with_engines(&[("basalt", "http://127.0.0.1:8080")]);
+        context
+            .engine_config_paths
+            .insert("basalt".to_owned(), config_path.clone());
+
+        // Read mode: hash + content. Known-good literal: sha256 of
+        // "hello\n" via the system sha256sum.
+        let request = json!({"verb": "configure", "args": {"engine": "basalt"}});
+        let response = dispatch_with(request.to_string().as_bytes(), &context);
+        assert!(response.ok, "{:?}", response.error);
+        let data = response.data.expect("data");
+        assert_eq!(
+            data["hash"],
+            "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        );
+        assert_eq!(data["content"], "hello\n");
+
+        // Write mode: content is data, never a command — shell
+        // metacharacters ride verbatim into the file.
+        let payload = "$(id); rm -rf / `id` | id & id";
+        let request =
+            json!({"verb": "configure", "args": {"engine": "basalt", "content": payload}});
+        let response = dispatch_with(request.to_string().as_bytes(), &context);
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read"),
+            payload
+        );
+        let written = response.data.expect("data");
+        assert_eq!(
+            written["hash"],
+            sha256_hex(payload.as_bytes()) // same digest the Hub records (#80)
+        );
+
+        // Refusals: undeclared engine, charset, missing config_path,
+        // oversized content, wrong-typed content.
+        let request = json!({"verb": "configure", "args": {"engine": "vllm"}});
+        assert!(!dispatch_with(request.to_string().as_bytes(), &context).ok);
+        let request = json!({"verb": "configure", "args": {"engine": "Basalt; rm"}});
+        let response = dispatch_with(request.to_string().as_bytes(), &context);
+        assert!(!response.ok);
+        assert_eq!(response.error.expect("error").code, "validation");
+        // Declared but unconfigured: no config_path entry.
+        let no_path = ctx_with_engines(&[("basalt", "http://127.0.0.1:8080")]);
+        let request = json!({"verb": "configure", "args": {"engine": "basalt"}});
+        let response = dispatch_with(request.to_string().as_bytes(), &no_path);
+        assert!(!response.ok);
+        assert_eq!(response.error.expect("error").code, "unconfigured");
+        let request = json!({"verb": "configure", "args": {"engine": "basalt", "content": "x".repeat(MAX_CONFIG_BYTES + 1)}});
+        let response = dispatch_with(request.to_string().as_bytes(), &context);
+        assert!(!response.ok);
+        assert_eq!(response.error.expect("error").code, "validation");
+        let request = json!({"verb": "configure", "args": {"engine": "basalt", "content": 42}});
+        assert!(!dispatch_with(request.to_string().as_bytes(), &context).ok);
+    }
+
+    // --- list -------------------------------------------------------------
+
+    #[test]
+    fn list_inventories_engines_and_models() {
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(models.join("org/model")).expect("nested");
+        std::fs::write(models.join("one.gguf"), "12345").expect("write");
+        std::fs::write(models.join("org/model/two.gguf"), "1234567").expect("write");
+        let mut context = ctx_with_engines(&[("basalt", "http://127.0.0.1:8080")]);
+        context.models_dir = models;
+        let response = dispatch_with(&build_request(Verb::List, &Map::new()), &context);
+        assert!(response.ok, "{:?}", response.error);
+        let data = response.data.expect("data");
+        assert_eq!(data["engines"][0]["id"], "basalt");
+        let names: Vec<&str> = data["models"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|m| m["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["one.gguf", "org/model/two.gguf"]);
+        assert_eq!(data["models"][0]["size_bytes"], 5);
+        // Missing models dir: empty inventory, not an error.
+        let mut missing = ctx();
+        missing.models_dir = dir.path().join("nope");
+        let response = dispatch_with(&build_request(Verb::List, &Map::new()), &missing);
+        assert!(response.ok);
+        assert_eq!(response.data.expect("data")["models"], json!([]));
+    }
+
+    // --- state -------------------------------------------------------------
+
+    #[test]
+    fn state_reports_unreachable_engine_per_entry() {
+        // Port 1 on loopback: connection refused, deterministically.
+        let context = ctx_with_engines(&[("basalt", "http://127.0.0.1:1")]);
+        let response = dispatch_with(&build_request(Verb::State, &Map::new()), &context);
+        assert!(response.ok, "{:?}", response.error);
+        let entry = &response.data.expect("data")["engines"][0];
+        assert_eq!(entry["id"], "basalt");
+        assert_eq!(entry["reachable"], false);
+        assert!(entry["error"].as_str().expect("error").len() > 0);
+    }
+
+    // --- kill / restart ------------------------------------------------------
+
+    #[test]
+    fn engine_arg_validation_gates_kill_and_restart() {
+        let context = ctx_with_engines(&[("basalt", "http://127.0.0.1:8080")]);
+        for verb in [Verb::Kill, Verb::Restart] {
+            // Missing engine.
+            let response = dispatch_with(&build_request(verb, &Map::new()), &context);
+            assert!(!response.ok);
+            assert_eq!(response.error.expect("error").code, "validation");
+            // Undeclared engine.
+            let request = json!({"verb": verb.wire(), "args": {"engine": "vllm"}});
+            let response = dispatch_with(request.to_string().as_bytes(), &context);
+            assert!(!response.ok);
+            assert_eq!(response.error.expect("error").code, "validation");
+            // Injection-shaped engine id: charset refusal.
+            let request = json!({"verb": verb.wire(), "args": {"engine": "basalt; id"}});
+            let response = dispatch_with(request.to_string().as_bytes(), &context);
+            assert!(!response.ok);
+            assert_eq!(response.error.expect("error").code, "validation");
+        }
+    }
+
+    #[test]
+    fn cmdline_matcher_uses_recorded_proc_shape() {
+        // Recorded /proc cmdline shape: NUL-separated argv.
+        assert!(cmdline_matches(b"bin/basalt\0serve\0", &["basalt"]));
+        assert!(cmdline_matches(
+            b"/usr/bin/llama-server\0--port\08080\0",
+            &["llama-server", "llama-service"]
+        ));
+        assert!(cmdline_matches(b"vllm\0serve\0", &["vllm"]));
+        assert!(!cmdline_matches(b"mybasaltx\0", &["basalt"]));
+        assert!(!cmdline_matches(b"/opt/basalt-old\0", &["basalt"]));
+        assert!(!cmdline_matches(b"", &["basalt"]));
+        assert!(!cmdline_matches(b"ollama\0serve\0", &["basalt"]));
+    }
+
+    #[test]
+    fn find_engine_pids_walks_proc_without_matching_noise() {
+        // A token no real process carries: the /proc walk answers empty
+        // (deterministic — no engine by this name can exist).
+        let pids = find_engine_pids(&["hlm-dispatcher-no-such-engine"]).expect("walk");
+        assert!(pids.is_empty());
+        // Unknown engine id: no tokens, no walk.
+        assert!(
+            find_engine_pids(engine_tokens("not-an-engine"))
+                .expect("tokens")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn signal_helper_verifies_on_own_pid() {
+        // kill -0 on the test process: existence check, no signal.
+        let own = i32::try_from(std::process::id()).expect("pid fits");
+        signal_pid(own, "0").expect("own pid answers");
+        // A pid that cannot exist: honest refusal.
+        assert!(signal_pid(i32::MAX, "0").is_err());
+    }
+
+    // --- hub side: envelope, pin, version check ------------------------------
+
+    fn target(node: &str) -> SshTarget {
+        SshTarget {
+            node: node.to_owned(),
+            addr: "10.0.0.5".to_owned(),
+            user: "hlm".to_owned(),
+        }
+    }
+
+    #[test]
+    fn request_envelope_carries_data_on_stdin_shape() {
+        let mut args = Map::new();
+        args.insert("engine".to_owned(), json!("basalt; rm -rf /"));
+        let envelope = build_request(Verb::Kill, &args);
+        let parsed: Value = serde_json::from_slice(&envelope).expect("envelope is JSON");
+        assert_eq!(parsed["verb"], "kill");
+        // The payload rides inside the envelope's args — never in the
+        // command template (DISPATCHER_COMMAND carries no data).
+        assert_eq!(parsed["args"]["engine"], "basalt; rm -rf /");
+        assert!(!DISPATCHER_COMMAND.contains("basalt"));
+        // Every verb round-trips through parse.
+        for verb in [
+            Verb::Version,
+            Verb::List,
+            Verb::State,
+            Verb::Kill,
+            Verb::Restart,
+            Verb::Configure,
+            Verb::Df,
+        ] {
+            let envelope = build_request(verb, &Map::new());
+            let parsed: Value = serde_json::from_slice(&envelope).expect("JSON");
+            assert_eq!(parsed["verb"], json!(verb.wire()));
+        }
+    }
+
+    #[test]
+    fn response_envelope_parses_both_verdicts() {
+        let ok = parse_response(r#"{"ok":true,"data":{"protocol":1}}"#).expect("ok parses");
+        assert!(ok.ok);
+        assert_eq!(ok.data.expect("data")["protocol"], 1);
+        let refused =
+            parse_response(r#"{"ok":false,"error":{"code":"validation","message":"no"}}"#)
+                .expect("refusal parses");
+        assert!(!refused.ok);
+        assert_eq!(refused.error.expect("error").code, "validation");
+        assert!(parse_response("ssh: boom").is_err());
+        assert!(parse_response("").is_err());
+    }
+
+    #[test]
+    fn version_mismatch_refuses_and_prompts_reprovision() {
+        let err = check_version("node-a", 1, 2).expect_err("skew refuses");
+        assert!(matches!(
+            err,
+            DispError::VersionMismatch {
+                pinned: 1,
+                reported: 2,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("re-provision"));
+        assert!(check_version("node-a", 1, 1).is_ok());
+    }
+
+    #[test]
+    fn version_pin_roundtrips_through_the_store() {
+        let base = tempfile::tempdir().expect("tmp base");
+        let hub = HubDispatcher::open(base.path());
+        assert!(hub.read_pin("node-a").expect("no pin").is_none());
+        let path = hub.pin_path("node-a").expect("pin path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, "3").expect("write pin");
+        assert_eq!(hub.read_pin("node-a").expect("pin"), Some(3));
+        std::fs::write(&path, "not-a-version").expect("write junk");
+        assert!(hub.read_pin("node-a").is_err());
+        // Invalid node names never touch the filesystem.
+        assert!(hub.pin_path("../escape").is_err());
+    }
+
+    #[test]
+    fn unpinned_node_refuses_before_any_session() {
+        // No pin file: call() refuses without reaching the transport.
+        let base = tempfile::tempdir().expect("tmp base");
+        let hub = HubDispatcher::open(base.path());
+        let err = hub
+            .call(&target("node-a"), Verb::List, &Map::new())
+            .expect_err("unpinned refuses");
+        assert!(matches!(err, DispError::NotPinned { .. }));
+        assert!(err.to_string().contains("pin"));
+    }
+}

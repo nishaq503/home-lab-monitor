@@ -46,8 +46,23 @@ Install the line in the `hlm` account's `~/.ssh/authorized_keys`
 Either way, confirm with the Hub's `verify_node`: it connects with the
 provisioned key and refuses a root answer.
 
-The forced-command Dispatcher (`command=…` wrapping) lands with #72 —
-until then the line stays `restrict`-only.
+The forced-command Dispatcher (#72, ADR-0008) is the Node's only inbound
+command surface: wrap the key line with `command=` so sshd runs the
+Dispatcher binary no matter what the client sends:
+
+```text
+command="/usr/local/bin/home-lab-monitor dispatcher",restrict ssh-ed25519 AAAA… hlm-hub@<node>
+```
+
+The forced command is fixed template text — an absolute path to the
+binary, no Node data ever interpolated (#38). With the wrap installed
+the Hub's client command is ignored; without it the Hub falls back to
+`home-lab-monitor dispatcher` on the SSH user's PATH. The Dispatcher
+reads one JSON request per SSH session on stdin and writes one JSON
+response on stdout (`src-tauri/src/dispatcher.rs`). After provisioning
+the Hub pins the Node's Dispatcher version (the version handshake,
+`HubDispatcher::pin_version`); a later mismatch refuses verbs and
+prompts re-provisioning.
 
 ## 3. Host-key pinning (out-of-band fingerprint)
 
@@ -72,3 +87,26 @@ with `StrictHostKeyChecking=yes` — a changed key refuses the connection.
   the Nodes; the provisioning report's fingerprint identifies the line.
 - **Rotation:** regenerate and re-provision (both key and pin are
   overwritten); delete the old line on the Node.
+
+## 5. Dispatcher deployment facts (dispatcher.toml)
+
+`<config dir>/dispatcher.toml` (the `hlm` account's config directory)
+carries the Dispatcher's Node facts — kept separate from the monitor's
+`config.toml` so the shell UI's engine save (which rewrites `[[engines]]`)
+never drops them:
+
+```toml
+models_dir = "~/models" # optional; default ~/models — the containment
+                        # root for path-carrying verbs
+
+[[engines]]
+id = "basalt"
+config_path = "~/Projects/basalt/basalt_config.json" # optional; the
+                        # configure verb's target file
+```
+
+Verbs run as the `hlm` user — no sudo, ever (#38 blast radius): kill /
+restart signal only same-uid engine processes (Linux `/proc` discovery),
+and `configure` writes only files this account owns. An engine the
+Dispatcher cannot reach with those bounds answers an honest refusal,
+never a fake success.

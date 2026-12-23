@@ -20,6 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return home_lab_monitor::stub::cmd_stub(&args[1..])
                 .map_err(|e| -> Box<dyn std::error::Error> { e });
         }
+        Some("dispatcher") => {
+            return home_lab_monitor::dispatcher::cmd_dispatcher()
+                .map_err(|e| -> Box<dyn std::error::Error> { e });
+        }
         Some("sample") | Some("measure") => {
             return home_lab_monitor::footprint::cmd_footprint(&args)
                 .map_err(|e| -> Box<dyn std::error::Error> { e });

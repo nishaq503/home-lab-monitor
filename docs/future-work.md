@@ -341,3 +341,27 @@
   `behavior: "smooth"` (#61) — ungated motion. Trigger: the motion policy is
   enforced wave-wide, or `prefers-reduced-motion` support lands → gate or drop
   the smooth scroll.
+- **Dispatcher version check doubles SSH sessions per verb** — #72's
+  `HubDispatcher::call` runs the version-handshake session before the verb
+  session (one request per SSH session is the structural rule, ADR-0008),
+  so every management verb costs two LAN ssh sessions. Trigger: management
+  latency hurts on a real fleet → cache the pin check with a TTL, or let
+  the envelope carry the Hub's protocol version for a node-side check.
+- **kill/restart is Linux-only and same-uid** — #72 discovers engine
+  processes through `/proc` and signals only same-uid processes (no sudo,
+  #38 blast radius); engines under system management (e.g. Ollama's system
+  unit, foreign uids) answer an honest refusal. Trigger: a Node runs
+  engines as system units and the user wants Hub-driven restart → design
+  the exact-unit `Cmnd_Alias` NOPASSWD sudoers entry ADR-0008 allows, or
+  move the engines to user units.
+- **Download host allowlist is the exact pair** — #72 freezes
+  `huggingface.co` + `registry.ollama.ai` (no wildcards, no ports); CDNs
+  (`cdn-lfs…`) are resolved by the native tools, never user input.
+  Trigger: #81's download or a mirror need needs another host → widen the
+  allowlist in `dispatcher.rs` (a protocol-level change per ADR-0008).
+- **Hub-side Dispatcher loop untested against live sshd** — #72's seam
+  tests cover envelope construction, response parsing, the version pin
+  store, and the mismatch refusal; the ssh transport loop (`call` over
+  `HubSsh::run`) has no live-sshd test. Trigger: the first live
+  Node management run → smoke provision → `pin_version` → `call` against
+  a real Node.
