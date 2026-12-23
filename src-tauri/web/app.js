@@ -716,13 +716,19 @@ function turnsHtml(turns) {
 	const head = "<thead><tr>" + TURN_COLS.map(([h, , left]) => `<th${left ? ' class="l"' : ""}>${h}</th>`).join("") + "</tr></thead>";
 	const body =
 		"<tbody>" +
-		turns.map((t) => "<tr>" + TURN_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(t)}</td>`).join("") + "</tr>").join("") +
+		turns
+			.map((t) => `<tr data-id="${t.id}" tabindex="0">` + TURN_COLS.map(([, f, left]) => `<td${left ? ' class="l"' : ""}>${f(t)}</td>`).join("") + "</tr>")
+			.join("") +
 		"</tbody>";
 	return head + body;
 }
 
-/** Heartbeat strip + state filter pills + turns table. */
+/** Heartbeat strip + state filter pills + turns table. Turns are Basalt-only
+ * (glossary); when no Basalt Engine is configured the surface is marked, not
+ * hidden — full engine-scope marking is #101. */
 function turnsBlock(c, filter) {
+	if (c.snap?.ticks && !("basalt" in c.snap.ticks))
+		return `<div class="empty">Basalt-only — no Basalt Engine configured; external Engines record no turns</div>`;
 	const keep = {
 		all: () => true,
 		completed: (t) => t.state === "completed",
@@ -737,6 +743,109 @@ function turnsBlock(c, filter) {
 		)}</div>` +
 		`<div class="tablewrap"><table id="turn-table">${turnsHtml(rows)}</table></div>`
 	);
+}
+
+/** Turn waterfall geometry: prefill + decode as % of the bar total (wall
+ * clock, or their sum when wall is missing). No queue phase — queue wait is
+ * not in the ring records (#32 flagged it unverified). null → no timing. */
+function waterfall(t) {
+	const pre = t.prompt_ms != null ? t.prompt_ms / 1000 : 0;
+	const dec = t.predicted_ms != null ? t.predicted_ms / 1000 : 0;
+	const total = Math.max(t.wallclock_s ?? 0, pre + dec);
+	if (total <= 0) return null;
+	return {
+		total,
+		prefill: (pre / total) * 100,
+		decode: (dec / total) * 100,
+		ttft: t.first_token_s != null ? Math.min(100, (t.first_token_s / total) * 100) : null,
+	};
+}
+
+/** More-info dialog content for one turn (Home Assistant pattern): header,
+ * waterfall, tokens, timing, errors. */
+function turnDialogHtml(t) {
+	const wf = waterfall(t);
+	const grid = (pairs) => `<div class="td-grid">` + pairs.map(([k, v]) => `<div class="td-kv"><span>${k}</span><b>${v}</b></div>`).join("") + `</div>`;
+	const chip = (bg, label, v, line) =>
+		`<span><span class="chip" style="background:${bg}${line ? ";width:2px;border-radius:0" : ""}"></span>${label} <b>${v}</b></span>`;
+	const unit = (v, d, u) => (v != null ? nf(v, d) + " " + u : "–");
+	const ms = (v) => unit(v, 0, "ms");
+	const err = t.error || (t.http_status >= 400 ? `HTTP ${t.http_status}` : "");
+	return (
+		`<div class="td-card">` +
+		`<div class="td-head">` +
+		`<span class="st ${t.state || ""}">${t.state ?? "?"}</span>` +
+		`<b class="td-id">${t.id}</b>` +
+		`<span class="td-sub">${(t.path || "").replace("/v1/", "") || "–"} · ${tstr(t.started_at)}</span>` +
+		`<button class="td-close" aria-label="close"><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg></button>` +
+		`</div>` +
+		`<h3>waterfall</h3>` +
+		(wf
+			? `<div class="wf">` +
+				`<div class="wf-bar">` +
+				(wf.prefill > 0 ? `<i class="wf-prefill" style="width:${wf.prefill}%"></i>` : "") +
+				(wf.decode > 0 ? `<i class="wf-decode" style="width:${wf.decode}%"></i>` : "") +
+				`</div>` +
+				(wf.ttft != null ? `<i class="wf-ttft" style="left:${wf.ttft}%"></i>` : "") +
+				`<div class="wf-scale"><span>0 s</span><span>${t.wallclock_s != null ? `wall ${nf(t.wallclock_s, 1)} s` : nf(wf.total, 1) + " s"}</span></div>` +
+				`<div class="legend">` +
+				chip("var(--accent)", "prefill", ms(t.prompt_ms)) +
+				chip("var(--warn)", "decode", ms(t.predicted_ms)) +
+				(wf.ttft != null ? chip("var(--fg)", "TTFT", nf(t.first_token_s, 2) + " s", true) : "") +
+				`</div>` +
+				`</div>`
+			: `<div class="empty">no timing recorded</div>`) +
+		`<h3>tokens</h3>` +
+		grid([
+			["prompt", int(t.prompt_tokens)],
+			["cached", int(t.cached_tokens ?? t.cache_n)],
+			["completion", int(t.completion_tokens)],
+			["reasoning", int(t.reasoning_tokens)],
+			["generated", int(t.predicted_n)],
+			["draft acc", t.draft_n ? `${int(t.draft_n_accepted)} / ${int(t.draft_n)}` : "–"],
+		]) +
+		`<h3>timing</h3>` +
+		grid([
+			["prefill", ms(t.prompt_ms)],
+			["decode", ms(t.predicted_ms)],
+			["TTFT", unit(t.first_token_s, 2, "s")],
+			["wall", unit(t.wallclock_s, 1, "s")],
+			["prefill rate", unit(t.prompt_per_second, 0, "tok/s")],
+			["decode rate", unit(t.predicted_per_second, 1, "tok/s")],
+		]) +
+		`<h3>errors</h3>` +
+		(err ? `<div class="td-err">${err}</div>` : `<div class="td-none">none</div>`) +
+		`</div>`
+	);
+}
+
+/** One-time dialog wiring: a turn row's click / Enter / Space opens the
+ * more-info dialog; the close button, backdrop click and Esc close it.
+ * Delegated on #rows — rows re-render on every poll. */
+function wireTurnDialog() {
+	const dlg = $("turn-dialog");
+	const open = (id) => {
+		const t = turnsData.find((x) => x.id === id);
+		if (!t) return;
+		dlg.innerHTML = turnDialogHtml(t);
+		dlg.showModal();
+		dlg.querySelector(".td-close").onclick = () => dlg.close();
+	};
+	const rowOf = (e) => e.target.closest("#turn-table tbody tr[data-id]");
+	$("rows").addEventListener("click", (e) => {
+		const tr = rowOf(e);
+		if (tr) open(tr.dataset.id);
+	});
+	$("rows").addEventListener("keydown", (e) => {
+		if (e.key !== "Enter" && e.key !== " ") return;
+		const tr = rowOf(e);
+		if (!tr) return;
+		e.preventDefault();
+		open(tr.dataset.id);
+	});
+	dlg.addEventListener("click", (e) => {
+		if (e.target === dlg) dlg.close();
+	});
 }
 
 /** Queue-time quartet placeholder: Engine ask A1 (per-turn queue wait) has no data yet. */
@@ -1031,6 +1140,7 @@ async function loadDb() {
 
 readUrl();
 renderWindows();
+wireTurnDialog();
 loadSnapshot().then(() => requestAnimationFrame(scrollToSection));
 loadHistory();
 loadTurns();

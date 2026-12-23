@@ -320,3 +320,13 @@
   passes bare numbers to `sparkline()`, which reads `[t, v]` pairs, so
   the svg stays empty (pre-existing, not #68's). Trigger: next
   sparkline work → pass `[started_at, first_token_s]` pairs.
+- **Turn waterfall has no queue phase** — #69's more-info dialog shows
+  prefill + decode only; queue wait is not in the ring records (#32
+  flagged it unverified). Trigger: Engine ask A1 lands → add the queue
+  phase to the dialog waterfall.
+- **Turns-surface marking keys on the `basalt` Engine id** — #69 marks
+  the Turns surface when the snapshot's `ticks` map has no `basalt`
+  key; today the backend cannot boot without a Basalt collector
+  (`gui.rs`/`main.rs` create `engines[0]`), so the marked state is only
+  reachable once other Engines' collectors land. Trigger: #85–88 land →
+  full engine-scope marking per #101.
