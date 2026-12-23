@@ -220,3 +220,19 @@
   view state addresses sections through the existing group keys (`data-k`,
   `row-<key>`, scroll-spy) and needed no tier keys/anchors. Trigger: a
   tier-level deep-link/collapse request.
+- **Secrets store writes are in-place, not atomic** — #63's `put_*`
+  truncate-and-rewrite the 0600 file directly (single-user homelab, one
+  binary instance via tauri-plugin-single-instance), so a concurrent
+  same-machine reader could momentarily see a partial value. Trigger: a
+  multi-process reader or a remote writer touching the store — switch to
+  temp-file + rename then.
+- **0600 has no file-mode semantics off Unix** — on Windows the store's
+  files inherit the parent directory's ACLs; at-rest protection leans on
+  FDE + home-dir permissions (ADR-0007's baseline). Trigger: the first
+  Windows deployment of a fleet machine.
+- **The store holds key material; it never generates it** — no crypto
+  dependency landed with #63: ed25519 pairs are produced externally
+  (ssh-keygen) or by the provisioning tickets (#64/#93/#102) and handed
+  to `put_node_key`/`put_box_key`/`put_authorized` as values. Trigger:
+  Hub-side pair generation at box designation or Node pairing — add an
+  ed25519/ssh-key crate or shell out to ssh-keygen in that ticket.

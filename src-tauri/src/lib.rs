@@ -11,6 +11,7 @@
 pub mod collector;
 pub mod config;
 pub mod footprint;
+pub mod secrets;
 pub mod server;
 pub mod shell;
 pub mod store;

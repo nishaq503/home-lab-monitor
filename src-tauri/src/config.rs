@@ -494,6 +494,12 @@ pub fn config_file_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(CONFIG_FILE_NAME))
 }
 
+/// Per-platform secrets dir: root of the 0600 store (ADR-0007); role
+/// subdirs (`hub/`, `node/`, `box/`) live under it.
+pub fn secrets_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("secrets"))
+}
+
 /// Per-platform data dir: where default `db_path` lives.
 pub fn data_dir() -> Option<PathBuf> {
     data_base().map(|base| base.join(APP_DIR_NAME))
@@ -1247,6 +1253,16 @@ mod tests {
             assert_eq!(
                 config_file_path().as_deref(),
                 Some(dir.join(CONFIG_FILE_NAME).as_path())
+            );
+        }
+    }
+
+    #[test]
+    fn secrets_dir_joins_config_dir() {
+        if let Some(dir) = config_dir() {
+            assert_eq!(
+                secrets_dir().as_deref(),
+                Some(dir.join("secrets").as_path())
             );
         }
     }
