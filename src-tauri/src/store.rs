@@ -500,22 +500,29 @@ pub struct Turn {
 /// **Management event** — one recorded verb execution. Metadata only
 /// (spec #57): `target` is the verb's most specific argument, never
 /// token material; `surface` distinguishes the invocation path
-/// (`hub-ui` / `chat` / `auto`; #103 adds `agent`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// (`hub-ui` / `chat` / `auto` / `agent`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditRow {
     /// Unix seconds the row was recorded.
     pub ts: f64,
     /// Invocation surface wire name.
     pub surface: String,
     /// Verb wire name; `None` for row kinds that are not verb
-    /// executions (#103 lifecycle rows).
+    /// executions. On `surface=agent` rows (#103) it is the event
+    /// kind: an inbound reject (`message` / `reaction`) or a Bridge
+    /// lifecycle event (`spawn` / `resume` / `spin-down` /
+    /// `crash-recovery` / `question-re-issue`).
     pub verb: Option<String>,
-    /// The Node the verb targeted.
+    /// The Node the verb targeted; on agent rows, the Node that
+    /// recorded the event.
     pub node: String,
     /// Most specific verb argument (model, else engine); `None` when
-    /// the verb targets the Node as a whole.
+    /// the verb targets the Node as a whole. On agent rows: the
+    /// channel (reject) or repo (lifecycle) name — never message or
+    /// command text.
     pub target: Option<String>,
-    /// Outcome: `ok`, `refused`, or `error`.
+    /// Outcome: `ok`, `refused`, `error`, or `rejected` (an inbound
+    /// that failed the reply-auth pin, #103).
     pub result: String,
 }
 
@@ -678,6 +685,7 @@ pub struct PruneResult {
 /// from `meta` table at open, stamped on every row. The configured Engine
 /// ids ride the store so tick reads and writes key `(node, engine, ts)`
 /// (spec #66): every write names its Engine, every read filters by one.
+#[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -1001,6 +1009,117 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(rusqlite::params![limit], |row| {
+                Ok(AuditRow {
+                    ts: row.get(0)?,
+                    surface: row.get(1)?,
+                    verb: row.get(2)?,
+                    node: row.get(3)?,
+                    target: row.get(4)?,
+                    result: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The `surface=agent` audit rows with a row id past `since`, in
+    /// row-id order — the Node pusher's replay backlog (#103): the
+    /// watermark is the row id, so rows sharing a `ts` never strand
+    /// behind the boundary.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn agent_audit_after(&self, since: i64) -> Result<Vec<(i64, AuditRow)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT rowid, ts, surface, verb, node, target, result FROM audit \
+             WHERE surface = 'agent' AND rowid > ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![since], |row| {
+                Ok((
+                    row.get(0)?,
+                    AuditRow {
+                        ts: row.get(1)?,
+                        surface: row.get(2)?,
+                        verb: row.get(3)?,
+                        node: row.get(4)?,
+                        target: row.get(5)?,
+                        result: row.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The largest row id of a `surface=agent` row, 0 when none — the
+    /// Pusher's watermark seed (#103): a joining Node does not push its
+    /// history.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn max_agent_audit_rowid(&self) -> Result<i64, StoreError> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM audit WHERE surface = 'agent'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Merge ingested agent audit rows (#103, the Hub side of the
+    /// ingest seam): insert each row that is not already present —
+    /// the six columns are the dedup key, so a replayed batch (a
+    /// lost-success flush re-pushing its backlog) never duplicates.
+    /// Append-only like [`Self::record_audit`]: never updates or
+    /// deletes.
+    ///
+    /// Returns the number of rows actually inserted.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn ingest_audit(&self, rows: &[AuditRow]) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let mut inserted = 0;
+        for row in rows {
+            inserted += conn.execute(
+                "INSERT INTO audit (ts, surface, verb, node, target, result) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
+                 WHERE NOT EXISTS ( \
+                     SELECT 1 FROM audit \
+                     WHERE ts = ?1 AND surface = ?2 \
+                       AND IFNULL(verb, '') = IFNULL(?3, '') AND node = ?4 \
+                       AND IFNULL(target, '') = IFNULL(?5, '') AND result = ?6 \
+                 )",
+                rusqlite::params![
+                    row.ts,
+                    row.surface,
+                    row.verb,
+                    row.node,
+                    row.target,
+                    row.result
+                ],
+            )?;
+        }
+        Ok(inserted)
+    }
+
+    /// Every foreign-Node `surface=agent` audit row in row-id order —
+    /// the Storage box's gap-pull export of agent rows (#103): the
+    /// rows failover pushes merged in during a Hub outage, never this
+    /// store's own Node.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn export_audit(&self) -> Result<Vec<AuditRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT ts, surface, verb, node, target, result FROM audit \
+             WHERE surface = 'agent' AND node != ? ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.node.as_str()], |row| {
                 Ok(AuditRow {
                     ts: row.get(0)?,
                     surface: row.get(1)?,
@@ -3149,6 +3268,67 @@ mod tests {
         let rows = store.audit_events(10).expect("events");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].surface, "chat");
+    }
+
+    #[test]
+    fn agent_audit_rows_spool_query_dedup_and_export() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store =
+            Store::open(&dir.path().join("monitor.db"), "hub-node", &["basalt"]).expect("open");
+        let agent_row = |verb: &str, node: &str| AuditRow {
+            ts: 1000.0,
+            surface: "agent".to_owned(),
+            verb: Some(verb.to_owned()),
+            node: node.to_owned(),
+            target: Some("webapp".to_owned()),
+            result: "rejected".to_owned(),
+        };
+        // Local spool: a foreign-Node reject, the store's own Node, and
+        // a hub-ui row (not an agent row).
+        store
+            .record_audit(&agent_row("message", "node-a"))
+            .expect("audit");
+        store
+            .record_audit(&agent_row("message", "hub-node"))
+            .expect("audit");
+        store
+            .record_audit(&AuditRow {
+                surface: "hub-ui".to_owned(),
+                ..agent_row("load", "hub-node")
+            })
+            .expect("audit");
+        // The replay backlog: agent rows past the watermark, row-id
+        // order; the watermark seed is the newest agent row id.
+        let backlog = store.agent_audit_after(0).expect("backlog");
+        assert_eq!(backlog.len(), 2, "only agent rows ride the backlog");
+        assert!(backlog[0].0 < backlog[1].0, "row-id order");
+        let newest = backlog[1].0;
+        assert!(store.agent_audit_after(newest).expect("backlog").is_empty());
+        assert_eq!(store.max_agent_audit_rowid().expect("max"), newest);
+        // The Hub-side merge: the six columns dedup a replayed batch.
+        let row = agent_row("spawn", "node-b");
+        assert_eq!(
+            store
+                .ingest_audit(&[row.clone(), row.clone()])
+                .expect("ingest"),
+            1,
+            "a replayed row inserts once"
+        );
+        assert_eq!(
+            store
+                .ingest_audit(&[agent_row("resume", "node-b")])
+                .expect("ingest"),
+            1
+        );
+        // The box's gap-pull export: foreign-Node agent rows only.
+        let exported = store.export_audit().expect("export");
+        assert_eq!(exported.len(), 3, "node-a + node-b ×2");
+        assert!(
+            exported
+                .iter()
+                .all(|r| r.node != "hub-node" && r.surface == "agent"),
+            "export never carries the store's own Node or a verb row"
+        );
     }
 
     #[test]

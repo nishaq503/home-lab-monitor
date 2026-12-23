@@ -878,3 +878,30 @@
   and the box-full prompt's row deletion awaits the `box-cleanup-delete`
   verb's UI seam. Trigger: #106 lands → wire the designation flow to the
   provisioning seam + the box-full prompt to `box-cleanup-delete`.
+- **Command audit rows await the #105/#107 parsers (#103)** — reply auth
+  audits inbound rejects and Bridge lifecycle events; the `command` verb
+  (who asked the agent to do what, with what outcome) needs the routing
+  and proposal machinery to exist first. Trigger: #105/#107 land → record
+  command rows at the dispatch points (`Surface::Agent`, metadata only).
+- **#104 reaction UX must route reactors through the pin (#103)** — the
+  transport's reject-audit checks every reactor with `ReplyPin::allows`;
+  the reaction UX (accept/decline rendering) consumes the same inbound
+  stream and must not widen trust on its own. Trigger: #104 lands → keep
+  the pin check upstream of any reaction-driven action.
+- **Proposal-outcome rows await the #107 mechanism (#103)** — lifecycle
+  verbs cover spawn/resume/spin-down/crash-recovery/question-re-issue;
+  proposal sent/approved/declined needs the proposal state machine.
+  Trigger: #107 lands → audit outcomes at its decision points.
+- **Idle-timeout spin-down rides `stop()`'s verb (#103)** — the Bridge
+  audits its shutdown as `spin-down`; an idle-timeout spin-down (#107)
+  would either reuse the verb or need a distinct one. Trigger: #107
+  lands → decide whether idle shutdowns get their own verb.
+- **Audit dedup collapses on six columns (#103)** — the Hub-side merge
+  keys on (ts, surface, verb, node, target, result); two distinct events
+  in the same millisecond with identical metadata collapse to one row.
+  Trigger: a user reports a missing reject/lifecycle row → add a
+  per-row id or widen the key.
+- **Half-pin leaves the team dimension open (#103)** — a `slack_user_id`
+  pin without `slack_team_id` accepts the user from any team (config
+  warns). Trigger: multi-team deployments appear → require both halves
+  or document the open-team semantics in the UI.

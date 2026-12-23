@@ -51,7 +51,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::audit::record_agent;
 use crate::config::RepoDecl;
+use crate::store::Store;
 
 /// Bridge failure: filesystem, session lookup, pipe write, or frame
 /// serialization.
@@ -227,8 +229,19 @@ impl RecoverySink for LogSink {
     }
 }
 
+/// One lifecycle audit row (#103, spec #57 Family 7 §Safety & auth):
+/// metadata only — the event kind and the repo, never question or
+/// command text. `None` audit: the event flows, no row (the production
+/// wiring always provides a store).
+fn audit_lifecycle(audit: &Option<Arc<Store>>, verb: &str, repo: &str, result: &str) {
+    if let Some(store) = audit {
+        record_agent(store, verb, Some(repo), result);
+    }
+}
+
 /// What the Bridge needs to run: harness binary, declared repos, state
-/// file location, session directory, and supervision timings.
+/// file location, session directory, supervision timings, and the
+/// management store for lifecycle audit rows (#103).
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     /// Harness binary to spawn — pinned per Node (#52 §6); `"omp"` on
@@ -248,6 +261,10 @@ pub struct BridgeConfig {
     pub backoff_cap: Duration,
     /// A child surviving this long resets the backoff to immediate.
     pub healthy_after: Duration,
+    /// The management store for lifecycle audit rows (#103):
+    /// `surface=agent` rows for spawn/resume/spin-down, crash recovery,
+    /// and question re-issue — metadata only. `None`: no rows.
+    pub audit: Option<Arc<Store>>,
 }
 
 impl BridgeConfig {
@@ -438,8 +455,12 @@ impl Bridge {
         self.stopping.store(true, Ordering::SeqCst);
         {
             let registry = lock(&self.sessions);
-            for entry in registry.values() {
+            for (repo, entry) in registry.iter() {
+                let live = lock(entry).is_some();
                 *lock(entry) = None;
+                if live {
+                    audit_lifecycle(&self.cfg.audit, "spin-down", repo, "ok");
+                }
             }
         }
         for thread in std::mem::take(&mut *lock(&self.threads)) {
@@ -587,6 +608,12 @@ impl Supervisor {
                 }
             };
             tracing::info!(repo = %self.repo, attempt, resume = ?resume, "bridge: session up");
+            audit_lifecycle(
+                &self.cfg.audit,
+                if resume.is_some() { "resume" } else { "spawn" },
+                &self.repo,
+                "ok",
+            );
             if crashed {
                 let detail = match &resume {
                     Some(_) => format!(
@@ -600,6 +627,7 @@ impl Supervisor {
                 };
                 self.sink
                     .note_recovered(&self.repo, resume.as_deref(), &detail);
+                audit_lifecycle(&self.cfg.audit, "crash-recovery", &self.repo, "error");
             }
             match self.run(&mut child, &mut resume, spawned_at) {
                 SessionEnd::Stopped => break,
@@ -672,6 +700,7 @@ impl Supervisor {
                     question: q.question.clone(),
                     frame: q.frame.clone(),
                 });
+                audit_lifecycle(&self.cfg.audit, "question-re-issue", &self.repo, "ok");
             }
         }
         SessionEnd::Crashed { healthy }
@@ -900,6 +929,7 @@ exit 0
             backoff_base: Duration::from_millis(20),
             backoff_cap: Duration::from_millis(100),
             healthy_after: Duration::from_secs(1),
+            audit: None,
         }
     }
 
@@ -1001,6 +1031,7 @@ exit 0
             backoff_base: Duration::from_millis(10),
             backoff_cap: Duration::from_millis(50),
             healthy_after: Duration::from_secs(10),
+            audit: None,
         };
         Bridge::new(cfg, Arc::new(LogSink)).start();
         // Park up to 60 s; the parent kills us long before.
@@ -1475,5 +1506,159 @@ exit 0
             "malformed state must not resume; got: {first}"
         );
         bridge.stop();
+    }
+
+    /// A temp-dir management store for the lifecycle-audit assertions.
+    fn audit_store() -> (tempfile::TempDir, Arc<Store>) {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"])
+                .expect("open store"),
+        );
+        (dir, store)
+    }
+
+    /// The lifecycle rows of one store, as (verb, result) pairs.
+    fn lifecycle_rows(store: &Store) -> Vec<(String, String)> {
+        store
+            .audit_events(20)
+            .expect("events")
+            .into_iter()
+            .map(|r| (r.verb.expect("verb"), r.result))
+            .collect()
+    }
+
+    #[test]
+    fn spawn_and_spin_down_audit_as_metadata_only_rows() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let script = fake_child(dir.path(), "fake-omp.sh", &[]);
+        let (_sdir, store) = audit_store();
+        let mut cfg = test_cfg(dir.path(), &script);
+        cfg.audit = Some(Arc::clone(&store));
+        let bridge = Bridge::new(cfg, Arc::new(LogSink));
+        bridge.start();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !lifecycle_rows(&store).is_empty()
+            }),
+            "the spawn row never arrived"
+        );
+        bridge.stop();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                lifecycle_rows(&store)
+                    .iter()
+                    .any(|(verb, _)| verb == "spin-down")
+            }),
+            "the spin-down row never arrived"
+        );
+        let rows = store.audit_events(20).expect("events");
+        let mut verbs: Vec<String> = lifecycle_rows(&store)
+            .into_iter()
+            .map(|(verb, _)| verb)
+            .collect();
+        verbs.sort();
+        assert_eq!(verbs, ["spawn", "spin-down"], "exactly the two events");
+        for row in &rows {
+            assert_eq!(row.surface, "agent");
+            assert_eq!(row.node, "test-node");
+            assert_eq!(row.target.as_deref(), Some("home"));
+            assert_eq!(row.result, "ok");
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_audits_resume() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let script = fake_child(
+            dir.path(),
+            "fake-omp.sh",
+            &[
+                ("HLM_FAKE_MODE", "rpc"),
+                ("HLM_FAKE_STATE", "1"),
+                ("HLM_FAKE_SESSION_ID", "sess-r"),
+            ],
+        );
+        let (_sdir, store) = audit_store();
+        let mut cfg = test_cfg(dir.path(), &script);
+        cfg.audit = Some(Arc::clone(&store));
+        // First run: fresh spawn, the session id persists.
+        let bridge = Bridge::new(cfg.clone(), Arc::new(LogSink));
+        bridge.start();
+        // The spawn row fires before the get_state response lands:
+        // sync on the persisted state file, not the row, before stop().
+        let state_path = dir.path().join("state.json");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                fs::read_to_string(&state_path)
+                    .map(|t| t.contains("sess-r"))
+                    .unwrap_or(false)
+            }),
+            "the session never persisted"
+        );
+        bridge.stop();
+        // Second run: the persisted session resumes.
+        let bridge = Bridge::new(cfg, Arc::new(LogSink));
+        bridge.start();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                lifecycle_rows(&store).iter().any(|(v, _)| v == "resume")
+            }),
+            "the resume row never arrived"
+        );
+        bridge.stop();
+    }
+
+    #[test]
+    fn crash_recovery_and_question_reissue_are_audited() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let script = fake_child(
+            dir.path(),
+            "fake-omp.sh",
+            &[
+                ("HLM_FAKE_MODE", "rpc"),
+                ("HLM_FAKE_STATE", "1"),
+                ("HLM_FAKE_SESSION_ID", "sess-q"),
+                ("HLM_FAKE_QUESTION", "Allow tool: bash?"),
+                ("HLM_FAKE_DIE", "1"),
+                ("HLM_FAKE_DIE_UNTIL", "1"),
+            ],
+        );
+        let (_sdir, store) = audit_store();
+        let mut cfg = test_cfg(dir.path(), &script);
+        cfg.audit = Some(Arc::clone(&store));
+        let bridge = Bridge::new(cfg, Arc::new(LogSink));
+        bridge.start();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let rows = lifecycle_rows(&store);
+                rows.iter().any(|(v, _)| v == "question-re-issue")
+                    && rows.iter().any(|(v, _)| v == "crash-recovery")
+            }),
+            "the recovery rows never arrived"
+        );
+        bridge.stop();
+        let rows = store.audit_events(20).expect("events");
+        for row in &rows {
+            assert_eq!(row.surface, "agent");
+            assert_eq!(row.target.as_deref(), Some("home"));
+            // Metadata only: the question text never rides a row.
+            let serialized = serde_json::to_string(row).expect("serialize");
+            assert!(
+                !serialized.contains("Allow tool"),
+                "row carries question text: {serialized}"
+            );
+        }
+        let rows = lifecycle_rows(&store);
+        assert!(
+            rows.iter()
+                .any(|(v, r)| v == "question-re-issue" && r == "ok"),
+            "the re-issue row: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(v, r)| v == "crash-recovery" && r == "error"),
+            "the crash-recovery row: {rows:?}"
+        );
     }
 }

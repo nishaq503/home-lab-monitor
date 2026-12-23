@@ -207,7 +207,7 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // Its children ride the process — exit closes the pipes and each omp
     // takes the EOF shutdown (<0.5 s, session flushed; #52).
     let bridge = if cfg.agent.enabled {
-        match headless_bridge(cfg) {
+        match headless_bridge(cfg, &store) {
             Ok((bridge, transport)) => {
                 bridge.start();
                 Some((bridge, transport))
@@ -239,12 +239,13 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
 /// [`bridge::LogSink`] — sessions must not be hostage to the chat cloud.
 fn headless_bridge(
     cfg: &config::Config,
+    store: &Arc<store::Store>,
 ) -> Result<(bridge::Bridge, Option<Arc<slack::SlackTransport>>), Box<dyn std::error::Error>> {
     let config_dir =
         config::config_dir().ok_or("no platform config dir for the bridge state file")?;
     let data_dir = config::data_dir().ok_or("no platform data dir for bridge sessions")?;
     let mut transport = None;
-    let sink: Arc<dyn bridge::RecoverySink> = match slack_transport(cfg)? {
+    let sink: Arc<dyn bridge::RecoverySink> = match slack_transport(cfg, store)? {
         Some(t) => {
             let sink: Arc<dyn bridge::RecoverySink> = t.clone();
             transport = Some(t);
@@ -262,6 +263,7 @@ fn headless_bridge(
                 backoff_base: bridge::BridgeConfig::DEFAULT_BACKOFF_BASE,
                 backoff_cap: bridge::BridgeConfig::DEFAULT_BACKOFF_CAP,
                 healthy_after: bridge::BridgeConfig::DEFAULT_HEALTHY_AFTER,
+                audit: Some(Arc::clone(store)),
             },
             sink,
         ),
@@ -274,6 +276,7 @@ fn headless_bridge(
 /// logs, or config.toml). `None` → chat stays dark and the Bridge logs.
 fn slack_transport(
     cfg: &config::Config,
+    store: &Arc<store::Store>,
 ) -> Result<Option<Arc<slack::SlackTransport>>, Box<dyn std::error::Error>> {
     let Some(token) = secrets::NodeSecrets::open_default()?.slack_token()? else {
         tracing::warn!(
@@ -282,7 +285,17 @@ fn slack_transport(
         return Ok(None);
     };
     let repos: Vec<String> = cfg.repos.iter().map(|r| r.name.clone()).collect();
-    match slack::SlackTransport::start(slack::SlackConfig::production(repos), token) {
+    // The reply-auth pin (#103): host-side config, not a secret — the
+    // bot token stays in the 0600 store.
+    let pin = slack::ReplyPin {
+        user_id: cfg.agent.slack_user_id.clone(),
+        team_id: cfg.agent.slack_team_id.clone(),
+    };
+    match slack::SlackTransport::start(
+        slack::SlackConfig::production(repos, pin),
+        token,
+        Some(Arc::clone(store)),
+    ) {
         Ok(transport) => Ok(Some(transport)),
         Err(e) => {
             tracing::warn!(error = %e, "slack transport failed to start; the bridge rides the log sink");

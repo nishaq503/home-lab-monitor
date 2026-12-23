@@ -22,8 +22,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::audit::record_agent;
 use crate::bridge::{RecoverySink, RepostedQuestion, lock, sleep_chunked};
 use crate::secrets::Secret;
+use crate::store::Store;
 
 /// The `#alerts` sink channel (push — user-side channel setting).
 pub const CHANNEL_ALERTS: &str = "alerts";
@@ -108,15 +110,50 @@ pub enum SlackError {
     Io(#[from] std::io::Error),
 }
 
+/// The reply-auth pin (#103, spec #57 Family 7 §Safety & auth): the one
+/// Slack user id + team_id whose inbound messages and reactions the
+/// Bridge accepts. Host-side config (Node `config.toml`), not a secret —
+/// the bot token stays in the 0600 store (ADR-0007).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplyPin {
+    /// `agent.slack_user_id` — the pinned user; unset rejects every
+    /// inbound (fail-closed).
+    pub user_id: Option<String>,
+    /// `agent.slack_team_id` — the pinned team; unset leaves the team
+    /// dimension unconstrained.
+    pub team_id: Option<String>,
+}
+
+impl ReplyPin {
+    /// Whether an inbound sender passes the pin. Fail-closed: an unset
+    /// user pin accepts nothing. The team dimension constrains only
+    /// when both the pin and the inbound name a team — history payloads
+    /// do not always carry one, and a reaction carries none.
+    pub fn allows(&self, user: Option<&str>, team: Option<&str>) -> bool {
+        match self.user_id.as_deref() {
+            Some(pin) if user == Some(pin) => {}
+            _ => return false,
+        }
+        match (self.team_id.as_deref(), team) {
+            (Some(pin), Some(team)) => team == pin,
+            _ => true,
+        }
+    }
+}
+
 /// What the transport needs: the declared repo names (each gets a
 /// `#repo-<name>` channel), the Web API base URL (tests point it at a
-/// loopback fake), and the polling/throttle timings.
+/// loopback fake), the reply-auth pin (#103), and the polling/throttle
+/// timings.
 #[derive(Debug, Clone)]
 pub struct SlackConfig {
     /// Web API base URL, no trailing slash.
     pub base_url: String,
     /// Declared repo names; each is provisioned as `#repo-<name>`.
     pub repos: Vec<String>,
+    /// The reply-auth pin every inbound message and reaction is
+    /// checked against (#103).
+    pub pin: ReplyPin,
     /// Cadence after a round that saw new messages (the ~2 s end).
     pub poll_min: Duration,
     /// Cadence after a quiet round (the ~3 s end).
@@ -139,12 +176,14 @@ impl SlackConfig {
     /// Production throttle-wait ceiling.
     pub const DEFAULT_THROTTLE_CAP: Duration = Duration::from_secs(60);
 
-    /// Production config for the declared repos: the real API base, the
-    /// ~2–3 s adaptive band, 5 s/60 s throttle bounds.
-    pub fn production(repos: Vec<String>) -> Self {
+    /// Production config for the declared repos and the reply-auth
+    /// pin: the real API base, the ~2–3 s adaptive band, 5 s/60 s
+    /// throttle bounds.
+    pub fn production(repos: Vec<String>, pin: ReplyPin) -> Self {
         Self {
             base_url: Self::DEFAULT_BASE_URL.to_owned(),
             repos,
+            pin,
             poll_min: Self::DEFAULT_POLL_MIN,
             poll_max: Self::DEFAULT_POLL_MAX,
             throttle_default: Self::DEFAULT_THROTTLE_DEFAULT,
@@ -319,14 +358,22 @@ pub struct SlackTransport {
     threads: Arc<Mutex<BTreeMap<String, String>>>,
     /// Repo → latest ts seen in that thread (poll cursor).
     thread_cursors: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The management store: reply-auth rejects audit as
+    /// `surface=agent` rows (#103); `None` logs the gap instead.
+    store: Option<Arc<Store>>,
     stopping: Arc<AtomicBool>,
     poll_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SlackTransport {
     /// Build against the live API: provision channels, then spawn the
-    /// polling thread.
-    pub fn start(cfg: SlackConfig, token: Secret) -> Result<Arc<Self>, SlackError> {
+    /// polling thread. `store` receives the reject audit rows (#103);
+    /// `None` logs the gap instead of auditing.
+    pub fn start(
+        cfg: SlackConfig,
+        token: Secret,
+        store: Option<Arc<Store>>,
+    ) -> Result<Arc<Self>, SlackError> {
         let client = Arc::new(SlackClient::new(&cfg.base_url, token));
         let channels = Arc::new(Mutex::new(provision(&client, &cfg.repos)?));
         let transport = Arc::new(Self {
@@ -336,6 +383,7 @@ impl SlackTransport {
             cursors: Arc::new(Mutex::new(BTreeMap::new())),
             threads: Arc::new(Mutex::new(BTreeMap::new())),
             thread_cursors: Arc::new(Mutex::new(BTreeMap::new())),
+            store,
             stopping: Arc::new(AtomicBool::new(false)),
             poll_thread: Mutex::new(None),
         });
@@ -483,14 +531,15 @@ impl SlackTransport {
             params["inclusive"] = json!(false);
         }
         let body = self.client.call("conversations.history", &params)?;
-        let messages = body
+        let messages: &[Value] = body
             .get("messages")
             .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+            .map_or(&[], Vec::as_slice);
+        let accepted = self.check_inbound(name, messages);
         if let Some(newest) = newest_ts(&body) {
             *lock(&self.cursors).entry(name.to_owned()).or_default() = newest;
         }
-        Ok(usize::from(cursor.is_some()) * messages)
+        Ok(usize::from(cursor.is_some()) * accepted)
     }
 
     /// One `conversations.replies` pass for a recorded question thread:
@@ -500,7 +549,8 @@ impl SlackTransport {
         let Some(thread_ts) = lock(&self.threads).get(repo).cloned() else {
             return Ok(0);
         };
-        let channel_id = self.channel_id(&repo_channel(repo))?;
+        let channel = repo_channel(repo);
+        let channel_id = self.channel_id(&channel)?;
         let cursor = lock(&self.thread_cursors).get(repo).cloned();
         let mut params = json!({ "channel": channel_id, "ts": thread_ts, "limit": 100 });
         if let Some(ts) = &cursor {
@@ -508,16 +558,67 @@ impl SlackTransport {
             params["inclusive"] = json!(false);
         }
         let body = self.client.call("conversations.replies", &params)?;
-        let messages = body
+        let messages: &[Value] = body
             .get("messages")
             .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+            .map_or(&[], Vec::as_slice);
+        let accepted = self.check_inbound(&channel, messages);
         if let Some(newest) = newest_ts(&body) {
             *lock(&self.thread_cursors)
                 .entry(repo.to_owned())
                 .or_default() = newest;
         }
-        Ok(usize::from(cursor.is_some()) * messages)
+        Ok(usize::from(cursor.is_some()) * accepted)
+    }
+
+    /// Reply auth on one polled batch (#103): every message and every
+    /// reaction is checked against the pin; a mismatch is silently
+    /// ignored — no channel signal that leaks membership — plus one
+    /// `result=rejected` audit row. Returns the accepted-message count
+    /// (rejected and bot/system messages never drive the cadence).
+    ///
+    /// The message and its reactions are checked independently: a
+    /// pinned user's ✅ on a rejected post is still a pinned-user
+    /// reaction. Messages without a `user` field (bot posts — the
+    /// Bridge's own included) are not user inbound: skipped with no row.
+    fn check_inbound(&self, channel: &str, messages: &[Value]) -> usize {
+        let mut accepted = 0;
+        for message in messages {
+            let Some(user) = message.get("user").and_then(Value::as_str) else {
+                continue;
+            };
+            let team = message.get("team").and_then(Value::as_str);
+            if self.cfg.pin.allows(Some(user), team) {
+                accepted += 1;
+            } else {
+                self.reject(channel, "message");
+            }
+            if let Some(reactions) = message.get("reactions").and_then(Value::as_array) {
+                for reaction in reactions {
+                    let Some(reactor) = reaction.get("user").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    // Reactions carry no team — the user half is the pin.
+                    if !self.cfg.pin.allows(Some(reactor), None) {
+                        self.reject(channel, "reaction");
+                    }
+                }
+            }
+        }
+        accepted
+    }
+
+    /// One reject audit row (#103): metadata only — the channel name
+    /// and the inbound kind, never message or command text.
+    fn reject(&self, channel: &str, kind: &str) {
+        match &self.store {
+            Some(store) => record_agent(store, kind, Some(channel), "rejected"),
+            None => tracing::warn!(
+                channel,
+                kind,
+                "slack: inbound rejected; no audit store wired"
+            ),
+        }
     }
 }
 
@@ -782,6 +883,7 @@ pub(crate) mod fake {
         SlackConfig {
             base_url: fake.base_url.clone(),
             repos,
+            pin: ReplyPin::default(),
             poll_min: Duration::from_millis(10),
             poll_max: Duration::from_millis(20),
             throttle_default: Duration::from_millis(20),
@@ -836,8 +938,9 @@ mod tests {
             ("alerts".to_owned(), "A1".to_owned()),
             ("fleet".to_owned(), "F1".to_owned()),
         ]);
-        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
-            .expect("start");
+        let transport =
+            SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token(), None)
+                .expect("start");
         assert_eq!(
             &*fake.state.created.lock().expect("created"),
             &["repo-webapp".to_owned(), "logs".to_owned()],
@@ -860,8 +963,9 @@ mod tests {
             "Crepo-webapp".to_owned(),
             vec![msg("100.002"), msg("100.001")],
         );
-        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
-            .expect("start");
+        let transport =
+            SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token(), None)
+                .expect("start");
         assert!(
             wait_until(Duration::from_secs(5), || {
                 channel_calls(&fake.state, "conversations.history", "Crepo-webapp").len() >= 2
@@ -889,8 +993,9 @@ mod tests {
         *fake.state.throttle.lock().expect("throttle") =
             Some(("conversations.history".to_owned(), 1));
         *fake.state.retry_after.lock().expect("ra") = "0".to_owned();
-        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
-            .expect("start");
+        let transport =
+            SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token(), None)
+                .expect("start");
         assert!(
             wait_until(Duration::from_secs(5), || {
                 let calls = channel_calls(&fake.state, "conversations.history", "Crepo-webapp");
@@ -911,8 +1016,9 @@ mod tests {
             .lock()
             .expect("replies")
             .insert("111.222".to_owned(), vec![msg("111.300"), msg("111.222")]);
-        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
-            .expect("start");
+        let transport =
+            SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token(), None)
+                .expect("start");
         transport.record_question_thread("webapp", "111.222");
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -930,8 +1036,9 @@ mod tests {
     #[test]
     fn recovery_reposts_to_the_repo_thread_and_notes_alerts() {
         let fake = FakeSlack::start();
-        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
-            .expect("start");
+        let transport =
+            SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token(), None)
+                .expect("start");
         transport.record_question_thread("webapp", "111.222");
         let question = RepostedQuestion {
             repo: "webapp".to_owned(),
@@ -959,8 +1066,9 @@ mod tests {
     #[test]
     fn post_reaches_postmessage_and_unknown_channels_are_refused() {
         let fake = FakeSlack::start();
-        let transport = SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token())
-            .expect("start");
+        let transport =
+            SlackTransport::start(test_cfg(&fake, vec!["webapp".to_owned()]), token(), None)
+                .expect("start");
         transport.post("repo-webapp", "hello", None).expect("post");
         transport
             .post("repo-webapp", "threaded", Some("9.9"))
@@ -994,7 +1102,7 @@ mod tests {
 
     #[test]
     fn cadence_and_backoff_policies_hold_the_spec_band() {
-        let cfg = SlackConfig::production(vec![]);
+        let cfg = SlackConfig::production(vec![], ReplyPin::default());
         assert_eq!(poll_interval(true, &cfg), Duration::from_secs(2));
         assert_eq!(poll_interval(false, &cfg), Duration::from_secs(3));
         assert_eq!(
@@ -1009,5 +1117,171 @@ mod tests {
             throttle_wait(Some(Duration::from_secs(999)), &cfg),
             SlackConfig::DEFAULT_THROTTLE_CAP
         );
+    }
+
+    /// One message as a polled inbound sender carries it: user + team
+    /// + text (+ optional reactions).
+    fn user_msg(ts: &str, user: &str, team: &str, text: &str) -> Value {
+        json!({ "ts": ts, "user": user, "team": team, "text": text })
+    }
+
+    /// A temp-dir management store for the reject-audit assertions.
+    fn audit_store() -> (tempfile::TempDir, Arc<Store>) {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"])
+                .expect("open store"),
+        );
+        (dir, store)
+    }
+
+    #[test]
+    fn the_pin_matrix_holds_fail_closed() {
+        let full = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: Some("T1".to_owned()),
+        };
+        assert!(full.allows(Some("U1"), Some("T1")), "the pinned sender");
+        assert!(!full.allows(Some("U2"), Some("T1")), "impersonated user");
+        assert!(!full.allows(Some("U1"), Some("T2")), "foreign team");
+        assert!(!full.allows(None, Some("T1")), "no sender: not trusted");
+        // The team dimension constrains only when both sides name one.
+        assert!(
+            full.allows(Some("U1"), None),
+            "payload silent on team: unconstrained"
+        );
+        let user_only = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: None,
+        };
+        assert!(user_only.allows(Some("U1"), Some("T9")));
+        // Fail-closed: an empty pin trusts nobody.
+        assert!(!ReplyPin::default().allows(Some("U1"), Some("T1")));
+        assert!(!ReplyPin::default().allows(None, None));
+    }
+
+    #[test]
+    fn an_impersonated_message_is_silently_ignored_and_audited() {
+        let fake = FakeSlack::start();
+        fake.state.histories.lock().expect("hist").insert(
+            "Crepo-webapp".to_owned(),
+            vec![
+                user_msg("100.001", "U2", "T1", "rm -rf /"),
+                user_msg("100.002", "U1", "T1", "hello"),
+                // A bot post (the Bridge's own included): not user
+                // inbound — skipped with no row.
+                json!({ "ts": "100.003", "bot_id": "B1", "text": "◆ post" }),
+            ],
+        );
+        let mut cfg = test_cfg(&fake, vec!["webapp".to_owned()]);
+        cfg.pin = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: Some("T1".to_owned()),
+        };
+        let (_dir, store) = audit_store();
+        let transport =
+            SlackTransport::start(cfg, token(), Some(Arc::clone(&store))).expect("start");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                store.audit_events(10).expect("events").len() >= 1
+            }),
+            "the reject row never arrived"
+        );
+        transport.stop();
+        // Exactly one row: the impersonated message. The pinned message
+        // and the bot post draw nothing.
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1, "only the impersonated message audits");
+        let row = &rows[0];
+        assert_eq!(row.surface, "agent");
+        assert_eq!(row.verb.as_deref(), Some("message"));
+        assert_eq!(row.target.as_deref(), Some("repo-webapp"));
+        assert_eq!(row.result, "rejected");
+        assert_eq!(row.node, "test-node");
+        // Metadata only: no message text in the row.
+        let serialized = serde_json::to_string(row).expect("serialize");
+        assert!(
+            !serialized.contains("rm -rf"),
+            "row carries text: {serialized}"
+        );
+        // Silent: nothing posted back — no channel signal leaks membership.
+        assert!(
+            calls_of(&fake.state, "chat.postMessage").is_empty(),
+            "a reject must not post to the channel"
+        );
+    }
+
+    #[test]
+    fn an_impersonated_reaction_is_silently_ignored_and_audited() {
+        let fake = FakeSlack::start();
+        fake.state.histories.lock().expect("hist").insert(
+            "Cfleet".to_owned(),
+            vec![json!({
+                "ts": "100.001",
+                "user": "U1",
+                "team": "T1",
+                "text": "◆ proposal",
+                "reactions": [
+                    { "name": "white_check_mark", "user": "U2" },
+                    { "name": "eyes", "user": "U1" },
+                ],
+            })],
+        );
+        let mut cfg = test_cfg(&fake, vec!["webapp".to_owned()]);
+        cfg.pin = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: Some("T1".to_owned()),
+        };
+        let (_dir, store) = audit_store();
+        let transport =
+            SlackTransport::start(cfg, token(), Some(Arc::clone(&store))).expect("start");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                store.audit_events(10).expect("events").len() >= 1
+            }),
+            "the reaction reject row never arrived"
+        );
+        transport.stop();
+        // The impersonated ✅ draws a row; the pinned user's reaction
+        // and the pinned message itself draw none.
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1, "only the impersonated reaction audits");
+        let row = &rows[0];
+        assert_eq!(row.surface, "agent");
+        assert_eq!(row.verb.as_deref(), Some("reaction"));
+        assert_eq!(row.target.as_deref(), Some("fleet"));
+        assert_eq!(row.result, "rejected");
+        assert!(
+            calls_of(&fake.state, "chat.postMessage").is_empty(),
+            "a reject must not post to the channel"
+        );
+    }
+
+    #[test]
+    fn an_unpinned_node_rejects_every_inbound() {
+        let fake = FakeSlack::start();
+        fake.state.histories.lock().expect("hist").insert(
+            "Crepo-webapp".to_owned(),
+            vec![user_msg("100.001", "U1", "T1", "hello")],
+        );
+        // Default (empty) pin: fail-closed — nobody is trusted.
+        let (_dir, store) = audit_store();
+        let transport = SlackTransport::start(
+            test_cfg(&fake, vec!["webapp".to_owned()]),
+            token(),
+            Some(Arc::clone(&store)),
+        )
+        .expect("start");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                store.audit_events(10).expect("events").len() >= 1
+            }),
+            "the fail-closed reject row never arrived"
+        );
+        transport.stop();
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result, "rejected");
+        assert_eq!(rows[0].verb.as_deref(), Some("message"));
     }
 }

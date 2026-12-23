@@ -133,6 +133,16 @@ pub struct AgentConfig {
     pub enabled: bool,
     /// `agent.omp_bin` — harness binary, pinned per Node (#52 §6).
     pub omp_bin: String,
+    /// `agent.slack_user_id` — the reply-auth pin: the one Slack user
+    /// id whose inbound messages and reactions the Bridge accepts
+    /// (#103, spec #57 Family 7 §Safety & auth). Not a secret — the
+    /// bot token stays in the 0600 store. Unset: every inbound is
+    /// rejected (fail-closed).
+    pub slack_user_id: Option<String>,
+    /// `agent.slack_team_id` — the pin's team half: an inbound naming
+    /// a different team is rejected. Unset: the team dimension is
+    /// unconstrained (a warned misconfiguration).
+    pub slack_team_id: Option<String>,
 }
 
 /// One declared Repo (`[[repos]]`): the Bridge spawns or resumes its
@@ -473,12 +483,39 @@ pub fn resolve(
                 "omp_bin",
                 &mut warnings,
             ),
+            slack_user_id: non_empty_opt(
+                section.slack_user_id.as_deref(),
+                "slack_user_id",
+                "unset",
+                &mut warnings,
+            ),
+            slack_team_id: non_empty_opt(
+                section.slack_team_id.as_deref(),
+                "slack_team_id",
+                "unset",
+                &mut warnings,
+            ),
         },
         None => AgentConfig {
             enabled: false,
             omp_bin: DEFAULT_OMP_BIN.to_owned(),
+            slack_user_id: None,
+            slack_team_id: None,
         },
     };
+    if agent.enabled {
+        // Reply auth is fail-closed (#103): an unset user pin rejects
+        // every inbound; an unset team pin leaves that dimension open.
+        if agent.slack_user_id.is_none() {
+            warnings.push(
+                "agent enabled without agent.slack_user_id; every inbound message and reaction is rejected until the pin is set (#103)".to_owned(),
+            );
+        } else if agent.slack_team_id.is_none() {
+            warnings.push(
+                "agent reply-auth pin lacks agent.slack_team_id; any team's sender id is accepted (#103)".to_owned(),
+            );
+        }
+    }
     let repos = match file.repos.as_deref() {
         Some(entries) => validate_repo_entries(entries)?,
         None => Vec::new(),
@@ -1405,6 +1442,8 @@ struct EngineFileEntry {
 struct AgentFileSection {
     enabled: Option<bool>,
     omp_bin: Option<String>,
+    slack_user_id: Option<String>,
+    slack_team_id: Option<String>,
 }
 
 /// One `[[repos]]` table: `name`/`path` required (validated with a
@@ -1710,6 +1749,8 @@ mod tests {
                 agent: AgentConfig {
                     enabled: false,
                     omp_bin: "omp".into(),
+                    slack_user_id: None,
+                    slack_team_id: None,
                 },
                 repos: vec![],
                 alerts: AlertsConfig::with_defaults(),
@@ -2791,5 +2832,71 @@ url = \"http://100.1.2.40:8090\"
         .expect("resolve");
         assert!(r.config.storage_box.url.is_none());
         assert!(r.warnings.iter().any(|w| w.contains("storage_box.url")));
+    }
+
+    #[test]
+    fn agent_reply_auth_pin_parses_and_warns_when_incomplete() {
+        // The full pin: both keys resolve, no reply-auth warning.
+        let toml = r#"
+            [agent]
+            enabled = true
+            slack_user_id = "U123"
+            slack_team_id = "T456"
+        "#;
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(r.config.agent.slack_user_id.as_deref(), Some("U123"));
+        assert_eq!(r.config.agent.slack_team_id.as_deref(), Some("T456"));
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("slack_")),
+            "a complete pin draws no warning: {:?}",
+            r.warnings
+        );
+        // No user pin: fail-closed — every inbound is rejected until set.
+        let r = resolve(
+            Some("[agent]\nenabled = true\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(r.config.agent.slack_user_id.is_none());
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("slack_user_id") && w.contains("rejected")),
+            "the fail-closed warning: {:?}",
+            r.warnings
+        );
+        // A user pin without the team half: the team dimension is open.
+        let r = resolve(
+            Some("[agent]\nenabled = true\nslack_user_id = \"U1\"\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("slack_team_id")),
+            "the incomplete-pin warning: {:?}",
+            r.warnings
+        );
+        // An empty value degrades to unset (the warning fires on it).
+        let r = resolve(
+            Some("[agent]\nenabled = true\nslack_user_id = \"  \"\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(r.config.agent.slack_user_id.is_none());
+        assert!(r.warnings.iter().any(|w| w.contains("slack_user_id")));
+        // Disabled: the pin keys stay inert, no warnings.
+        let r = resolve(
+            Some("[agent]\nenabled = false\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("slack_")),
+            "a disabled agent draws no pin warning"
+        );
     }
 }

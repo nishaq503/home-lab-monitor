@@ -27,7 +27,7 @@ use crate::ssh::SshTarget;
 use crate::store::{AuditRow, Store, now_secs};
 
 /// The surface a management verb was invoked from (spec #57 vocabulary,
-/// frozen-and-additive: #103 adds `agent` for Bridge/Slack rows).
+/// frozen-and-additive: `agent` carries the Bridge/Slack rows — #103).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
     /// The Hub management UI.
@@ -37,6 +37,9 @@ pub enum Surface {
     Chat,
     /// An automatic flow (auto-archive, pull-back — #102).
     Auto,
+    /// The agent plane: Bridge lifecycle and Slack inbound events
+    /// (#103, spec #57 Family 7 §Safety & auth).
+    Agent,
 }
 
 impl Surface {
@@ -46,7 +49,32 @@ impl Surface {
             Surface::HubUi => "hub-ui",
             Surface::Chat => "chat",
             Surface::Auto => "auto",
+            Surface::Agent => "agent",
         }
+    }
+}
+
+/// Record one `surface=agent` row (#103): a Bridge lifecycle event or
+/// a Slack inbound verdict. Metadata only (spec #57): `verb` is the
+/// event kind (`spawn` / `resume` / `spin-down` / `crash-recovery` /
+/// `question-re-issue` for lifecycle; `message` / `reaction` for a
+/// reply-auth reject), `target` the repo or channel name, `result`
+/// `ok` / `error` / `rejected` — never message or command text.
+///
+/// An audit gap never takes the agent plane down: the event still
+/// flows, and the gap is logged (ADR-0004, the [`AuditedVerbs`]
+/// precedent).
+pub fn record_agent(store: &Store, verb: &str, target: Option<&str>, result: &str) {
+    let row = AuditRow {
+        ts: now_secs(),
+        surface: Surface::Agent.wire().to_owned(),
+        verb: Some(verb.to_owned()),
+        node: store.node_name().to_owned(),
+        target: target.map(str::to_owned),
+        result: result.to_owned(),
+    };
+    if let Err(e) = store.record_audit(&row) {
+        tracing::error!(error = %e, verb, "agent audit row not written");
     }
 }
 

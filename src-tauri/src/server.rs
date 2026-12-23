@@ -36,6 +36,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpServer, StatusCode};
 
+use crate::audit::Surface;
 use crate::collector::Poller;
 use crate::config::is_loopback;
 use crate::hub::{AuthDecision, HubContext, IngestBatch, IngestTick};
@@ -704,7 +705,8 @@ fn route_ingest(body: &[u8], store: &Store, hub: &HubContext, auth: Option<&str>
         Err(e) => return error_response(&format!("ingest batch: {e}"), 400),
     };
     // Trust-boundary validation: the batch names a Node, every tick
-    // names an Engine, and every harvest time is positive and finite.
+    // names an Engine, every harvest time is positive and finite, and
+    // every audit row (#103) is an `agent` row of the pushing Node.
     if batch.node.trim().is_empty() {
         return error_response("ingest batch: node is empty", 400);
     }
@@ -714,6 +716,17 @@ fn route_ingest(body: &[u8], store: &Store, hub: &HubContext, auth: Option<&str>
         }
         if !ingest.tick.ts.is_finite() || ingest.tick.ts <= 0.0 {
             return error_response("ingest batch: tick ts must be positive and finite", 400);
+        }
+    }
+    for row in &batch.audit {
+        if row.surface != Surface::Agent.wire() {
+            return error_response("ingest batch: audit row surface must be agent", 400);
+        }
+        if row.node != batch.node {
+            return error_response("ingest batch: audit row node must be the pushing Node", 400);
+        }
+        if !row.ts.is_finite() || row.ts <= 0.0 {
+            return error_response("ingest batch: audit ts must be positive and finite", 400);
         }
     }
     // Pairing decision: unknown token and mismatch refused; the first
@@ -740,6 +753,11 @@ fn route_ingest(body: &[u8], store: &Store, hub: &HubContext, auth: Option<&str>
         if let Err(e) = store.ingest_ticks(&batch.node, engine, ticks) {
             return error_response(&format!("ingest merge: {e}"), 400);
         }
+    }
+    // Agent audit rows (#103): the six-column dedup makes a replayed
+    // batch idempotent like the tick upsert.
+    if let Err(e) = store.ingest_audit(&batch.audit) {
+        return error_response(&format!("ingest merge: {e}"), 400);
     }
     json_response(&json!({ "flush_interval_s": hub.directive_s() }), 200)
 }
@@ -770,10 +788,12 @@ fn route_mint(hub: &HubContext) -> ResponseBox {
 
 /// GET /api/export (#100): the Storage box's gap-pull source — every
 /// foreign-Node tick (the failover pushes merged in during a Hub
-/// outage), grouped into the ingest batch shape the Hub merges with.
-/// Token-gated like ingest (#91's Bearer contract): the registry
-/// decides — membership, not a pin (export is not Node-bound); 401
-/// without a known token. Additive: the frozen routes are untouched.
+/// outage), grouped into the ingest batch shape the Hub merges with,
+/// plus the box's foreign-Node `surface=agent` audit rows (#103) at the
+/// payload top level. Token-gated like ingest (#91's Bearer contract):
+/// the registry decides — membership, not a pin (export is not
+/// Node-bound); 401 without a known token. Additive: the frozen routes
+/// are untouched.
 fn route_export(store: &Store, hub: &HubContext, auth: Option<&str>) -> ResponseBox {
     let token = match auth.and_then(bearer_token) {
         Some(token) => token,
@@ -792,6 +812,10 @@ fn route_export(store: &Store, hub: &HubContext, auth: Option<&str>) -> Response
     for (node, engine, tick) in rows {
         grouped.entry((node, engine)).or_default().push(tick);
     }
+    let audit = match store.export_audit() {
+        Ok(rows) => rows,
+        Err(e) => return error_response(&format!("export: {e}"), 500),
+    };
     let batches: Vec<IngestBatch> = grouped
         .into_iter()
         .map(|((node, engine), ticks)| IngestBatch {
@@ -803,9 +827,10 @@ fn route_export(store: &Store, hub: &HubContext, auth: Option<&str>) -> Response
                     tick,
                 })
                 .collect(),
+            audit: Vec::new(),
         })
         .collect();
-    json_response(&json!({ "batches": batches }), 200)
+    json_response(&json!({ "batches": batches, "audit": audit }), 200)
 }
 
 /// Python-era suffix → content-type table; unmapped suffixes are
@@ -1157,6 +1182,17 @@ mod tests {
                 },
             )
             .expect("record");
+        // A foreign-Node agent row rides the export too (#103).
+        f.store
+            .record_audit(&crate::store::AuditRow {
+                ts: 300.0,
+                surface: "agent".to_owned(),
+                verb: Some("message".to_owned()),
+                node: "gpu-box".to_owned(),
+                target: Some("webapp".to_owned()),
+                result: "rejected".to_owned(),
+            })
+            .expect("record");
         // No token, and an unknown one: 401 — the gate answers first.
         assert_eq!(get_export(f.port, None).0, 401);
         assert_eq!(get_export(f.port, Some("nope")).0, 401);
@@ -1167,6 +1203,8 @@ mod tests {
         assert_eq!(payload.batches.len(), 1);
         assert_eq!(payload.batches[0].node, "gpu-box");
         assert_eq!(payload.batches[0].ticks[0].tick.ts, 100.0);
+        assert_eq!(payload.audit.len(), 1);
+        assert_eq!(payload.audit[0].verb.as_deref(), Some("message"));
         // The exposed bind's Basic gate leaves the export route to its
         // Bearer contract (#92/#100): a token answers 200 without Basic.
         let exposed = fixture_exposed();
@@ -1753,6 +1791,64 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(directive_of(&resp), Some(30.0));
         assert_eq!(f.store.db_info().expect("db info").ticks, 2);
+    }
+
+    #[test]
+    fn ingest_merges_agent_audit_rows_and_refuses_bad_shapes() {
+        let f = fixture();
+        let row = |surface: &str, node: &str, ts: f64| {
+            json!({
+                "ts": ts,
+                "surface": surface,
+                "verb": "message",
+                "node": node,
+                "target": "webapp",
+                "result": "rejected",
+            })
+        };
+        let body = |rows: Vec<Value>| {
+            json!({ "node": "test-node", "ticks": [], "audit": rows }).to_string()
+        };
+        // A valid agent row merges; replaying the batch dedups it.
+        let good = body(vec![row("agent", "test-node", 1000.0)]);
+        assert_eq!(post_ingest(f.port, &good, Some(&f.token)).0, 200);
+        assert_eq!(post_ingest(f.port, &good, Some(&f.token)).0, 200);
+        let rows = f.store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1, "a replayed row merges to one");
+        assert_eq!(rows[0].surface, "agent");
+        assert_eq!(rows[0].verb.as_deref(), Some("message"));
+        assert_eq!(rows[0].result, "rejected");
+        // A verb-surface row, a row naming another Node, and a
+        // non-positive ts are refused with the whole batch (#103).
+        assert_eq!(
+            post_ingest(
+                f.port,
+                &body(vec![row("hub-ui", "test-node", 1000.0)]),
+                Some(&f.token)
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            post_ingest(
+                f.port,
+                &body(vec![row("agent", "gpu-box", 1000.0)]),
+                Some(&f.token)
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            post_ingest(
+                f.port,
+                &body(vec![row("agent", "test-node", 0.0)]),
+                Some(&f.token)
+            )
+            .0,
+            400
+        );
+        // The refusals merged nothing.
+        assert_eq!(f.store.audit_events(10).expect("events").len(), 1);
     }
 
     #[test]

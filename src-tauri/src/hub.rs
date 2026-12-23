@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config;
 use crate::secrets::{self, Secret, SecretError};
-use crate::store::{Store, Tick};
+use crate::store::{AuditRow, Store, Tick};
 use serde::{Deserialize, Serialize};
 
 /// Presence window: a loopback UI fetch counts as presence for this long
@@ -54,13 +54,20 @@ pub struct IngestTick {
 }
 
 /// A Node's pushed batch: every tick names its Engine; the merge key is
-/// `(node, engine, ts)`.
+/// `(node, engine, ts)`. The `audit` field is additive (#103): agent
+/// audit rows ride the same batch — older peers ignore the unknown
+/// field, newer ones default it empty.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestBatch {
     /// Pushing Node's name.
     pub node: String,
     /// The batch's ticks.
     pub ticks: Vec<IngestTick>,
+    /// Unpushed `surface=agent` audit rows (#103): the Node spools them
+    /// locally and the flush carries them; the Hub merges with the
+    /// six-column dedup, so a replayed batch never duplicates.
+    #[serde(default)]
+    pub audit: Vec<AuditRow>,
 }
 
 /// Hub physical-presence signals (ADR-0005): the Tauri window focused
@@ -439,6 +446,21 @@ impl Default for Failover {
     }
 }
 
+/// One flush's unpushed backlog (#103 adds the agent audit rows): the
+/// ticks with their per-Engine watermark targets, and the
+/// `surface=agent` rows with theirs.
+struct Backlog<'a> {
+    /// Unpushed ticks, in store order.
+    ticks: Vec<IngestTick>,
+    /// Newest tick ts per Engine — the watermark target on success.
+    sent_max: HashMap<&'a str, f64>,
+    /// Unpushed agent audit rows, in row-id order.
+    audit: Vec<AuditRow>,
+    /// Newest agent audit row id collected — the watermark target on
+    /// success (the current watermark when no rows rode).
+    audit_max: i64,
+}
+
 /// Node-side push client: POSTs the Node's tick batches to the Hub's
 /// ingest listener — outbound-only, it opens no listener (a Node never
 /// grows an inbound port for the data path). Inert unless the Node
@@ -448,7 +470,9 @@ impl Default for Failover {
 /// ingest response carried; a failed flush (Hub unreachable) falls back
 /// to the configured default. Watermarks advance only on success, so an
 /// outage's backlog rides the next successful flush — replay for free
-/// from the local store.
+/// from the local store. Agent audit rows (#103) ride the same
+/// machinery: a row-id watermark per Node spools them locally until a
+/// flush lands.
 ///
 /// Failover (#100, ADR-0005): short blips stay absorbed by the bounded
 /// replay buffer — only the newest `buffer_ticks` per Engine ride a
@@ -465,6 +489,10 @@ pub struct Pusher {
     /// Per-Engine watermark: the newest ts pushed successfully. Ticks at
     /// or below it are pushed already.
     watermarks: Mutex<HashMap<String, f64>>,
+    /// Agent audit watermark (#103): the largest `surface=agent` row id
+    /// pushed successfully. Seeded at the store's newest agent row at
+    /// construction — a joining Node does not push its history.
+    audit_watermark: Mutex<i64>,
     /// Failover knobs (#100): the box target, the outage threshold, and
     /// the replay buffer bound.
     failover: Failover,
@@ -512,6 +540,17 @@ impl Pusher {
                 (engine.clone(), ts)
             })
             .collect();
+        // The audit watermark seeds at the store's newest agent row
+        // (#103): only rows recorded after construction push. A failed
+        // seed read falls back to 0 — the Hub's dedup makes a re-push of
+        // existing rows harmless.
+        let audit_watermark = match store.max_agent_audit_rowid() {
+            Ok(rowid) => rowid,
+            Err(e) => {
+                tracing::warn!(error = %e, "agent audit watermark seed failed; existing rows will push");
+                0
+            }
+        };
         Self {
             store,
             agent,
@@ -520,6 +559,7 @@ impl Pusher {
             default_interval_s,
             interval_s: Mutex::new(default_interval_s),
             watermarks: Mutex::new(watermarks),
+            audit_watermark: Mutex::new(audit_watermark),
             failover,
             outage_since_ms: Mutex::new(None),
             now: Box::new(now_ms),
@@ -544,26 +584,31 @@ impl Pusher {
     /// full backlog also rides the box's ingest route: a success there
     /// advances the watermarks too — the data is durable on the box and
     /// the Hub gap-pulls the window on revival.
+    ///
+    /// Agent audit rows (#103) ride the same batch: unbounded on the Hub
+    /// replay (rows are low-volume and the durable record) and whole on
+    /// a failover push.
     pub fn flush_once(&self) -> Result<(), PushError> {
-        let (backlog, sent_max) = self.collect_backlog()?;
-        if backlog.is_empty() {
+        let backlog = self.collect_backlog()?;
+        if backlog.ticks.is_empty() && backlog.audit.is_empty() {
             return Ok(());
         }
         let node = self.store.node_name().to_owned();
         let replay = IngestBatch {
             node: node.clone(),
-            ticks: bound_replay(&backlog, self.failover.buffer_ticks),
+            ticks: bound_replay(&backlog.ticks, self.failover.buffer_ticks),
+            audit: backlog.audit.clone(),
         };
         let text = match self.post_ingest(&self.url, &replay) {
             Ok(text) => text,
-            Err(e) => return self.on_outage(e, &node, backlog, sent_max),
+            Err(e) => return self.on_outage(e, &node, backlog),
         };
         // An unusable 2xx body is a failed flush: the watermarks stay
         // put, the batch replays (the merge is idempotent), and the
         // cadence falls back to the default.
         let directive: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
-            Err(e) => return self.on_outage(e, &node, backlog, sent_max),
+            Err(e) => return self.on_outage(e, &node, backlog),
         };
         if let Some(interval) = directive
             .get("flush_interval_s")
@@ -573,30 +618,44 @@ impl Pusher {
             *Self::lock(&self.interval_s) = interval;
         }
         // Success: watermarks advance to the newest tick pushed per
-        // Engine — a prior failure's backlog rode this batch — and the
-        // outage ends.
-        self.advance_watermarks(sent_max);
+        // Engine and the newest agent audit row id — a prior failure's
+        // backlog rode this batch — and the outage ends.
+        self.advance_watermarks(backlog.sent_max);
+        self.advance_audit_watermark(backlog.audit_max);
         *Self::lock(&self.outage_since_ms) = None;
         Ok(())
     }
 
-    /// The unpushed backlog per Engine plus the newest tick ts per
-    /// Engine (the watermark target on success).
-    fn collect_backlog(&self) -> Result<(Vec<IngestTick>, HashMap<&str, f64>), PushError> {
-        let mut backlog = Vec::new();
+    /// The unpushed backlog: ticks per Engine plus the newest tick ts
+    /// per Engine (the watermark target on success), and the unpushed
+    /// `surface=agent` audit rows (#103) plus their watermark target.
+    fn collect_backlog(&self) -> Result<Backlog<'_>, PushError> {
+        let mut ticks = Vec::new();
         let mut sent_max: HashMap<&str, f64> = HashMap::new();
         let watermarks = Self::lock(&self.watermarks);
         for engine in self.store.engines() {
             let since = watermarks.get(engine).copied().unwrap_or(0.0);
             for tick in self.store.ticks_after(engine, since)? {
                 sent_max.insert(engine.as_str(), tick.ts);
-                backlog.push(IngestTick {
+                ticks.push(IngestTick {
                     engine: engine.clone(),
                     tick,
                 });
             }
         }
-        Ok((backlog, sent_max))
+        let audit_since = *Self::lock(&self.audit_watermark);
+        let rows = self.store.agent_audit_after(audit_since)?;
+        let audit_max = rows
+            .iter()
+            .map(|(rowid, _)| *rowid)
+            .max()
+            .unwrap_or(audit_since);
+        Ok(Backlog {
+            ticks,
+            sent_max,
+            audit: rows.into_iter().map(|(_, row)| row).collect(),
+            audit_max,
+        })
     }
 
     /// POST one batch to an ingest route; `Ok` carries the response
@@ -636,13 +695,13 @@ impl Pusher {
     /// backlog rides the Storage box. The Hub's error is the returned
     /// verdict either way; a successful failover push advances the
     /// watermarks (the box is the durable sink) and reads as success —
-    /// the Hub gap-pulls the window on revival (#100).
+    /// the Hub gap-pulls the window on revival (#100). Agent audit rows
+    /// (#103) ride the failover batch whole.
     fn on_outage(
         &self,
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
         node: &str,
-        backlog: Vec<IngestTick>,
-        sent_max: HashMap<&str, f64>,
+        backlog: Backlog<'_>,
     ) -> Result<(), PushError> {
         *Self::lock(&self.interval_s) = self.default_interval_s;
         {
@@ -656,11 +715,13 @@ impl Pusher {
         {
             let full = IngestBatch {
                 node: node.to_owned(),
-                ticks: backlog,
+                ticks: backlog.ticks,
+                audit: backlog.audit,
             };
             match self.post_ingest(url, &full) {
                 Ok(_) => {
-                    self.advance_watermarks(sent_max);
+                    self.advance_watermarks(backlog.sent_max);
+                    self.advance_audit_watermark(backlog.audit_max);
                     return Ok(());
                 }
                 Err(e) => tracing::warn!(error = %e, "failover push to the storage box failed"),
@@ -690,6 +751,15 @@ impl Pusher {
             if let Some(slot) = watermarks.get_mut(engine) {
                 *slot = ts;
             }
+        }
+    }
+
+    /// Success: the agent audit watermark advances to the newest row id
+    /// pushed (#103) — a prior failure's rows rode this batch.
+    fn advance_audit_watermark(&self, rowid: i64) {
+        let mut watermark = Self::lock(&self.audit_watermark);
+        if rowid > *watermark {
+            *watermark = rowid;
         }
     }
 
@@ -768,11 +838,16 @@ pub enum GapPullError {
 
 /// The box's export payload (#100): the outage window as ingest
 /// batches — the shape ingest accepts, so the merge path (and its
-/// idempotence by `(node, engine, ts)`) is shared.
+/// idempotence by `(node, engine, ts)`) is shared. Agent audit rows
+/// (#103) ride top-level: they carry no Engine, and the merge dedups
+/// by the row's six columns.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExportPayload {
     /// The exported batches, one per (Node, Engine).
     pub batches: Vec<IngestBatch>,
+    /// The box's foreign-Node `surface=agent` audit rows (#103).
+    #[serde(default)]
+    pub audit: Vec<AuditRow>,
 }
 
 /// Hub-side gap-pull (#100, ADR-0005): after a Hub revival or
@@ -822,6 +897,11 @@ pub fn gap_pull(
             merged += ticks.len();
         }
     }
+    // Agent audit rows (#103): the six-column dedup makes a re-pull
+    // idempotent like the tick upsert; the count reports what rode,
+    // matching the tick path.
+    store.ingest_audit(&payload.audit)?;
+    merged += payload.audit.len();
     Ok(merged)
 }
 
@@ -1569,6 +1649,15 @@ mod tests {
                         },
                     },
                 ],
+                audit: Vec::new(),
+            }],
+            audit: vec![AuditRow {
+                ts: 1000.0,
+                surface: "agent".to_owned(),
+                verb: Some("message".to_owned()),
+                node: "gpu-box".to_owned(),
+                target: Some("webapp".to_owned()),
+                result: "rejected".to_owned(),
             }],
         })
         .expect("payload");
@@ -1583,10 +1672,10 @@ mod tests {
         });
         let url = format!("http://127.0.0.1:{port}");
         // First pull merges the window.
-        assert_eq!(gap_pull(&store, &url, "tok", 3.0).expect("pull"), 2);
+        assert_eq!(gap_pull(&store, &url, "tok", 3.0).expect("pull"), 3);
         // Replay of the same window: rows replace in place, never
         // duplicate — the composite PK's idempotent merge (#100).
-        assert_eq!(gap_pull(&store, &url, "tok", 3.0).expect("re-pull"), 2);
+        assert_eq!(gap_pull(&store, &url, "tok", 3.0).expect("re-pull"), 3);
         assert_eq!(received.load(Ordering::Relaxed), 2);
         let exported = store.export_ticks().expect("export");
         assert_eq!(exported.len(), 2);
@@ -1594,5 +1683,68 @@ mod tests {
         assert_eq!(exported[0].2.ts, 100.0);
         assert_eq!(exported[0].2.gpu_util, Some(0.5));
         assert_eq!(exported[1].2.ts, 101.0);
+        // The audit row rode too — and deduped on the re-pull.
+        let audit = store.audit_events(10).expect("events");
+        assert_eq!(audit.len(), 1, "a replayed row merges to one");
+        assert_eq!(audit[0].verb.as_deref(), Some("message"));
+        assert_eq!(audit[0].result, "rejected");
+    }
+
+    #[test]
+    fn agent_audit_rows_ride_the_flush_and_replay_after_an_outage() {
+        let (_dir, store) = test_store("test-node");
+        let hub = FakeHub::start(30.0);
+        let pusher = Pusher::new(
+            Arc::clone(&store),
+            &hub.url(),
+            None,
+            30.0,
+            3.0,
+            Failover::default(),
+        );
+        let row = |verb: &str| AuditRow {
+            ts: 500.0,
+            surface: "agent".to_owned(),
+            verb: Some(verb.to_owned()),
+            node: "test-node".to_owned(),
+            target: Some("fleet".to_owned()),
+            result: "rejected".to_owned(),
+        };
+        // An audit-only batch rides the flush (#103): ticks empty,
+        // rows carried, watermark advanced.
+        store.record_audit(&row("message")).expect("record");
+        pusher.flush_once().expect("flush");
+        let bodies = hub.bodies();
+        assert_eq!(bodies.len(), 1);
+        let batch: IngestBatch = serde_json::from_str(&bodies[0]).expect("batch");
+        assert!(batch.ticks.is_empty());
+        assert_eq!(batch.audit.len(), 1);
+        assert_eq!(batch.audit[0].verb.as_deref(), Some("message"));
+        // Nothing new since: nothing re-sent (the watermark holds).
+        pusher.flush_once().expect("flush");
+        assert_eq!(hub.bodies().len(), 1, "an empty backlog sends nothing");
+        // Outage: the row spools — the watermark does not advance.
+        hub.set_alive(false);
+        store.record_audit(&row("spawn")).expect("record");
+        assert!(pusher.flush_once().is_err());
+        hub.set_alive(true);
+        // Recovery: the spooled row replays; the pushed one does not.
+        pusher.flush_once().expect("flush");
+        let bodies = hub.bodies();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "the pushed row, the failed attempt, and the replay"
+        );
+        let batch: IngestBatch = serde_json::from_str(&bodies[2]).expect("batch");
+        assert_eq!(
+            batch
+                .audit
+                .iter()
+                .map(|r| r.verb.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("spawn")],
+            "only the outage row replayed"
+        );
     }
 }
