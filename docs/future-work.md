@@ -425,22 +425,25 @@
   `HubSsh::run`) has no live-sshd test. Trigger: the first live
   Node management run → smoke provision → `pin_version` → `call` against
   a real Node.
-- **Question-thread registry is recorded, not discovered** — #73's
-  `SlackTransport::record_question_thread` is the seam crash recovery
-  re-posts through, but nothing populates it yet: goal→thread mapping
-  (#107) and the interaction UX (#104) own opening threads. Until they
-  land, a re-posted question goes top-level in its repo channel.
-  Trigger: #104/#107 land → record each question's thread as it opens.
+- **Question-thread registry is recorded at open, not discovered** —
+  #73's `SlackTransport::record_question_thread` is the seam crash
+  recovery re-posts through; #104 records each interaction question's
+  thread as it opens. Goal→thread mapping (#107) still owns opening
+  goal threads. Trigger: #107 lands → record goal threads through the
+  same seam.
 - **Repo→channel sanitization can collide** — `repo_channel` lowercases
   and maps anything outside `[a-z0-9-_]` to `-` (Slack's channel
   alphabet), so "My Repo" and "my-repo" both provision `repo-my-repo`.
   Trigger: two declared repos sanitize to the same name → the second
   create collides → suffix it or reject the duplicate at config
   validation.
-- **Form questions re-post as raw HTML** — #65's `render_request` passes
-  a form's HTML through as-is and #73 posts it verbatim; Slack mrkdwn
-  does not render HTML. Trigger: #104's interaction UX lands → render
-  frames to mrkdwn at the transport seam.
+- **Form HTML still leaks on the crash-recovery re-post (#104)** —
+  #104 renders live interaction questions to mrkdwn (legend, numbered
+  chips, "other…"); the recovery path still rides #65's
+  `render_request`, which passes a form's HTML through as-is and Slack
+  mrkdwn does not render it. Trigger: a crashed session's form question
+  gets re-posted → render recovery re-posts through the same mrkdwn
+  renderer.
 - **Phase-mean queue segment is derived, not verified** — #76 computes
   queue = ttft − prefill from stored turn fields; the means can go
   negative on inconsistent records and are unverified against the
@@ -566,9 +569,14 @@
   (ingest/fleet HTTP round-trips against `now_secs()` drift when the
   machine is loaded; surfaced during #101's gate runs). All pass in
   isolation; the verb_adapters pair surfaced during #82's gate runs and
-  is untouched by #82. Trigger: any of them flakes in CI →
-  serialize them or derive the verdicts from recorded call sequences
-  instead of wall-clock timing.
+  is untouched by #82.
+  `bridge::tests::an_unanswered_question_is_reposted_with_a_recovered_note`
+  surfaced during #104's gate runs: a loaded machine can fail the first
+  spawn (ETXTBSY on the just-written script), putting a fresh-start
+  note ahead of the re-post; #104 settled it by deriving the verdict
+  from recorded call sequences instead of call order. Trigger: any of
+  them flakes in CI → serialize them or derive the verdicts from
+  recorded call sequences instead of wall-clock timing.
 - **Hub ingest accepts unauthenticated batches until #91** — #83 ships
   the data path with the auth seam reserved: the Node pusher presents
   `Authorization: Bearer <token>` when `hub_token` is configured, and
@@ -883,11 +891,13 @@
   (who asked the agent to do what, with what outcome) needs the routing
   and proposal machinery to exist first. Trigger: #105/#107 land → record
   command rows at the dispatch points (`Surface::Agent`, metadata only).
-- **#104 reaction UX must route reactors through the pin (#103)** — the
-  transport's reject-audit checks every reactor with `ReplyPin::allows`;
-  the reaction UX (accept/decline rendering) consumes the same inbound
-  stream and must not widen trust on its own. Trigger: #104 lands → keep
-  the pin check upstream of any reaction-driven action.
+- **Late unpinned reactors are pin-checked but not reject-audited
+  (#104)** — the inbound batch audits every unpinned reactor on first
+  sighting; the `reactions.get` tick path pin-filters silently because
+  it re-reports current state every round (an audit row would duplicate
+  the batch path's). #104 routes reactors through the pin on both paths
+  (#103's rule stays upstream). Trigger: reaction-driven actions gain
+  per-reactor side effects → dedupe first sightings and audit them.
 - **Proposal-outcome rows await the #107 mechanism (#103)** — lifecycle
   verbs cover spawn/resume/spin-down/crash-recovery/question-re-issue;
   proposal sent/approved/declined needs the proposal state machine.
@@ -905,3 +915,29 @@
   pin without `slack_team_id` accepts the user from any team (config
   warns). Trigger: multi-team deployments appear → require both halves
   or document the open-team semantics in the UI.
+- **Digest handoff awaits #105's composer (#104)** — the interaction
+  layer queues exhausted deferrals as `DigestItem { repo, text }` and
+  exposes `drain_digest`; nothing composes digests yet (#105 owns it).
+  Trigger: #105 lands → feed the queue into digest composition.
+- **Stale-blocked marks await the fleet data path (#108)** —
+  `Interaction::stale_blocked` exposes the marks and the audit row
+  rides the ingest seam; displaying them in the fleet table needs
+  #108's data path. Trigger: #108 lands → surface the marks.
+- **Crash-re-posted questions are not re-registered (#104)** — the
+  Bridge clears the interaction layer on crash recovery: omp drops
+  pending questions on resume, so the re-post is informational and
+  nothing may answer it. Trigger: evidence omp resumes a live pending
+  question → re-register it at re-post time.
+- **Form parsing is minimal (#104)** — `parse_form` regex-reads the
+  legend, radio values, and the first input's name; checkboxes,
+  selects, nested or multi-question forms parse to no options (free
+  text still answers the first input name). Trigger: omp emits richer
+  forms → extend the parser or adopt a real HTML parser.
+- **Reaction vocabulary is hardcoded emoji names (#104)** —
+  `REACT_APPROVE`/`REACT_DENY`/`REACT_DEFER` pin Slack's default emoji
+  names; custom emoji or renames would silently stop routing. Trigger:
+  the vocabulary changes → update the constants (single source).
+- **One live question per repo (#104)** — the interaction map keys
+  repos to one pending question; a second question for the same repo
+  replaces the first (the harness blocks a turn on one at a time).
+  Trigger: concurrent per-repo questions appear → key by frame id.

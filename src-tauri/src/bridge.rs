@@ -296,7 +296,7 @@ struct PendingQuestion {
 
 /// repo → the live session's stdin (the Bridge's write end of the
 /// pipe; `None` once the child is down).
-type SessionsRegistry = BTreeMap<String, Arc<Mutex<Option<ChildStdin>>>>;
+pub(crate) type SessionsRegistry = BTreeMap<String, Arc<Mutex<Option<ChildStdin>>>>;
 
 /// Render a question frame for re-posting: select → title + options;
 /// form → the HTML as-is (Slack rendering is #73's); anything else →
@@ -369,6 +369,10 @@ fn extract_session(frame: &Value) -> Option<(String, Option<String>)> {
 pub struct Bridge {
     cfg: BridgeConfig,
     sink: Arc<dyn RecoverySink>,
+    /// The interaction layer (#104): question delivery, reaction/text
+    /// routing, and the defer state machine. Attached before `start`
+    /// when a chat transport exists; `None` keeps the Bridge chat-dark.
+    interaction: Mutex<Option<Arc<crate::interaction::Interaction>>>,
     state: Arc<Mutex<BridgeState>>,
     sessions: Arc<Mutex<SessionsRegistry>>,
     stopping: Arc<AtomicBool>,
@@ -386,10 +390,25 @@ impl Bridge {
             sink,
             state: Arc::new(Mutex::new(BridgeState::default())),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            threads: Mutex::new(Vec::new()),
+            interaction: Mutex::new(None),
             stopping: Arc::new(AtomicBool::new(false)),
             started: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Attach the interaction layer (#104) before [`Bridge::start`]:
+    /// question frames then deliver to chat and inbound reactions/text
+    /// route back through it. Without one the Bridge stays chat-dark
+    /// (questions only re-post on crash recovery).
+    pub fn attach_interaction(&self, interaction: Arc<crate::interaction::Interaction>) {
+        *lock(&self.interaction) = Some(interaction);
+    }
+
+    /// The live-session registry handle (#104): the interaction layer
+    /// writes `extension_ui_response` frames through [`write_frame`].
+    pub(crate) fn sessions(&self) -> Arc<Mutex<SessionsRegistry>> {
+        Arc::clone(&self.sessions)
     }
 
     /// Start the supervision set: every declared repo with a persisted
@@ -508,6 +527,7 @@ impl Bridge {
         let state = Arc::clone(&self.state);
         let sessions = Arc::clone(&self.sessions);
         let stopping = Arc::clone(&self.stopping);
+        let interaction = lock(&self.interaction).clone();
         std::thread::Builder::new()
             .name(format!("bridge-{repo}"))
             .spawn(move || {
@@ -517,6 +537,7 @@ impl Bridge {
                     sink,
                     state,
                     sessions,
+                    interaction,
                     stopping,
                 };
                 supervisor.supervise(resume);
@@ -525,7 +546,7 @@ impl Bridge {
 }
 
 /// Write one JSON frame + newline to the repo's live stdin.
-fn write_frame(
+pub(crate) fn write_frame(
     sessions: &Mutex<SessionsRegistry>,
     repo: &str,
     frame: &Value,
@@ -560,6 +581,8 @@ struct Supervisor {
     state: Arc<Mutex<BridgeState>>,
     sessions: Arc<Mutex<SessionsRegistry>>,
     stopping: Arc<AtomicBool>,
+    /// The interaction layer (#104), when a chat transport is wired.
+    interaction: Option<Arc<crate::interaction::Interaction>>,
 }
 
 /// How a session's run ended.
@@ -703,6 +726,12 @@ impl Supervisor {
                 audit_lifecycle(&self.cfg.audit, "question-re-issue", &self.repo, "ok");
             }
         }
+        // The interaction layer's question state dies with the session
+        // (#104): a re-posted question is informational — omp drops
+        // pending questions on resume, so nothing can answer it.
+        if let Some(interaction) = &self.interaction {
+            interaction.clear(&self.repo);
+        }
         SessionEnd::Crashed { healthy }
     }
 
@@ -751,6 +780,12 @@ impl Supervisor {
                     question: render_request(frame),
                     frame: frame.clone(),
                 });
+                // Deliver to the interaction surface (#104): command
+                // text renders before the human reacts — the approval
+                // flow is the guard against injection steering the ✅.
+                if let Some(interaction) = &self.interaction {
+                    interaction.question(&self.repo, frame);
+                }
             }
             "prompt_result" | "session_settled" => {
                 if !pending.is_empty() {
@@ -760,6 +795,9 @@ impl Supervisor {
                         "bridge: turn settled; pending questions cleared"
                     );
                     pending.clear();
+                }
+                if let Some(interaction) = &self.interaction {
+                    interaction.clear(&self.repo);
                 }
             }
             _ => {}
@@ -1307,23 +1345,22 @@ exit 0
         let dyn_sink: Arc<dyn RecoverySink> = sink.clone();
         let bridge = Bridge::new(test_cfg(dir.path(), &script), dyn_sink);
         bridge.start();
+        // Sequence presence, not order: a loaded machine can fail the
+        // first spawn (ETXTBSY on the just-written script), which adds
+        // a fresh-start note ahead of the re-post — the verdict is that
+        // both expected calls land (future-work's timing-flake note).
         assert!(
             wait_until(Duration::from_secs(5), || {
-                line_count(&argv_log) >= 2 && sink.calls().len() >= 2
+                let calls = sink.calls();
+                calls
+                    .iter()
+                    .any(|c| c.starts_with("repost|home|sess-q|Allow tool: bash?"))
+                    && calls
+                        .iter()
+                        .any(|c| c.starts_with("note|home|sess-q|") && c.contains("re-covered"))
             }),
             "re-post + note never arrived: {:?}",
             sink.calls()
-        );
-        let calls = sink.calls();
-        assert!(
-            calls[0].starts_with("repost|home|sess-q|Allow tool: bash?"),
-            "unexpected re-post: {:?}",
-            calls[0]
-        );
-        assert!(
-            calls[1].starts_with("note|home|sess-q|") && calls[1].contains("re-covered"),
-            "unexpected note: {:?}",
-            calls[1]
         );
         bridge.stop();
     }

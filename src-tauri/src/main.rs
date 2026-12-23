@@ -8,7 +8,8 @@
 mod gui;
 
 use home_lab_monitor::{
-    archive, bridge, collector, config, delivery, hub, secrets, server, slack, storage_box, store,
+    archive, bridge, collector, config, delivery, hub, interaction, secrets, server, slack,
+    storage_box, store,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -253,22 +254,27 @@ fn headless_bridge(
         }
         None => Arc::new(bridge::LogSink),
     };
-    Ok((
-        bridge::Bridge::new(
-            bridge::BridgeConfig {
-                omp_bin: cfg.agent.omp_bin.clone(),
-                repos: cfg.repos.clone(),
-                state_path: config_dir.join("bridge").join("state.json"),
-                session_dir: data_dir.join("omp-sessions"),
-                backoff_base: bridge::BridgeConfig::DEFAULT_BACKOFF_BASE,
-                backoff_cap: bridge::BridgeConfig::DEFAULT_BACKOFF_CAP,
-                healthy_after: bridge::BridgeConfig::DEFAULT_HEALTHY_AFTER,
-                audit: Some(Arc::clone(store)),
-            },
-            sink,
-        ),
-        transport,
-    ))
+    let bridge = bridge::Bridge::new(
+        bridge::BridgeConfig {
+            omp_bin: cfg.agent.omp_bin.clone(),
+            repos: cfg.repos.clone(),
+            state_path: config_dir.join("bridge").join("state.json"),
+            session_dir: data_dir.join("omp-sessions"),
+            backoff_base: bridge::BridgeConfig::DEFAULT_BACKOFF_BASE,
+            backoff_cap: bridge::BridgeConfig::DEFAULT_BACKOFF_CAP,
+            healthy_after: bridge::BridgeConfig::DEFAULT_HEALTHY_AFTER,
+            audit: Some(Arc::clone(store)),
+        },
+        sink,
+    );
+    // The interaction UX (#104): the question surface rides the chat
+    // transport when one is live — questions deliver through it,
+    // reactions/text route back through the pin-filtered stream, and
+    // the poll rounds drive the defer clock.
+    if let Some(t) = &transport {
+        interaction::wire(&bridge, t, Arc::clone(store));
+    }
+    Ok((bridge, transport))
 }
 
 /// The Slack transport for this Node, when its 0600 store holds the

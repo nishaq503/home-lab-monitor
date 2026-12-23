@@ -146,6 +146,10 @@ _Avoid_: alert
 A batched chat notification collecting routine agent events — completions, progress, **Subagent** lifecycle — into one message.
 _Avoid_: summary, report
 
+**Stale-blocked**:
+A deferred question whose re-ping ceiling is exhausted: dropped from the live interaction surface, handed to the **Digest**, and marked in the fleet view.
+_Avoid_: expired, abandoned
+
 **Dead-man ping**:
 A periodic ping to an external service proving the monitor is alive; the service alerts when pings stop.
 _Avoid_: heartbeat

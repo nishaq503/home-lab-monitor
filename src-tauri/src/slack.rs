@@ -362,6 +362,10 @@ pub struct SlackTransport {
     /// `surface=agent` rows (#103); `None` logs the gap instead.
     store: Option<Arc<Store>>,
     stopping: Arc<AtomicBool>,
+    /// The interaction layer (#104): accepted inbound batches route
+    /// through it and its poll round drives the defer clock. Set after
+    /// start; `None` keeps the transport inbound-blind (pin audits only).
+    router: Arc<Mutex<Option<Arc<dyn crate::interaction::InboundRouter>>>>,
     poll_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -385,6 +389,7 @@ impl SlackTransport {
             thread_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             store,
             stopping: Arc::new(AtomicBool::new(false)),
+            router: Arc::new(Mutex::new(None)),
             poll_thread: Mutex::new(None),
         });
         let this = Arc::clone(&transport);
@@ -405,6 +410,14 @@ impl SlackTransport {
         }
     }
 
+    /// Attach the interaction layer (#104): accepted inbound batches
+    /// route through it, and every poll round drives its tick (defer
+    /// deadlines + reaction fetches). Call before the first question
+    /// delivers.
+    pub fn set_router(&self, router: Arc<dyn crate::interaction::InboundRouter>) {
+        *lock(&self.router) = Some(router);
+    }
+
     /// The provisioned id of a managed channel.
     ///
     /// # Errors
@@ -423,25 +436,53 @@ impl SlackTransport {
     /// # Errors
     /// [`SlackError::UnknownChannel`] for an unprovisioned channel, or
     /// whatever the Web API refused with.
+    pub fn post_ts(
+        &self,
+        channel_name: &str,
+        text: &str,
+        thread_ts: Option<&str>,
+    ) -> Result<String, SlackError> {
+        let channel_id = self.channel_id(channel_name)?;
+        let mut params = json!({ "channel": channel_id, "text": text });
+        if let Some(ts) = thread_ts {
+            params["thread_ts"] = json!(ts);
+        }
+        let body = self.client.call("chat.postMessage", &params)?;
+        body.get("ts")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| SlackError::Api {
+                method: "chat.postMessage".to_owned(),
+                error: "response carried no ts".to_owned(),
+            })
+    }
+
+    /// `chat.postMessage` without the returned ts — digests, notes, and
+    /// re-posts all ride it.
     pub fn post(
         &self,
         channel_name: &str,
         text: &str,
         thread_ts: Option<&str>,
     ) -> Result<(), SlackError> {
-        let channel_id = self.channel_id(channel_name)?;
-        let mut params = json!({ "channel": channel_id, "text": text });
-        if let Some(ts) = thread_ts {
-            params["thread_ts"] = json!(ts);
-        }
-        self.client.call("chat.postMessage", &params)?;
-        Ok(())
+        self.post_ts(channel_name, text, thread_ts).map(|_| ())
     }
 
     /// Bridge-originated post: stamps the reserved `◆ ` marker, then
     /// `chat.postMessage` — every Bridge post rides this seam, so system
     /// commands stay distinguishable from agent prose (structural
     /// stamping, ADR-0009).
+    pub fn post_bridge_ts(
+        &self,
+        channel_name: &str,
+        text: &str,
+        thread_ts: Option<&str>,
+    ) -> Result<String, SlackError> {
+        self.post_ts(channel_name, &stamp_bridge(text), thread_ts)
+    }
+
+    /// Bridge-originated post without the returned ts: every other
+    /// Bridge post rides this seam.
     pub fn post_bridge(
         &self,
         channel_name: &str,
@@ -452,10 +493,9 @@ impl SlackTransport {
     }
 
     /// Record the Slack thread a repo's questions live in: crash recovery
-    /// re-posts there and reply polling watches it. Nothing records
-    /// threads yet — the interaction (#104) and goal-mapping (#107)
-    /// tickets feed this seam as threads open; until then re-posts land
-    /// top-level in the repo channel.
+    /// re-posts there and reply polling watches it. The interaction
+    /// layer (#104) records each question thread as it opens; goal-mapping
+    /// (#107) feeds the same seam.
     pub fn record_question_thread(&self, repo: &str, thread_ts: &str) {
         *lock(&self.threads).entry(repo.to_owned()).or_default() = thread_ts.to_owned();
     }
@@ -486,6 +526,14 @@ impl SlackTransport {
                         wait = Some(self.cfg.poll_max);
                         break;
                     }
+                }
+            }
+            if wait.is_none() {
+                // The interaction layer's poll round (#104): defer
+                // deadlines + per-question reaction fetches.
+                let router = lock(&self.router).clone();
+                if let Some(router) = router {
+                    router.tick();
                 }
             }
             if wait.is_none() {
@@ -580,29 +628,63 @@ impl SlackTransport {
     /// The message and its reactions are checked independently: a
     /// pinned user's ✅ on a rejected post is still a pinned-user
     /// reaction. Messages without a `user` field (bot posts — the
-    /// Bridge's own included) are not user inbound: skipped with no row.
+    /// Bridge's own included) are not user inbound: no row, but their
+    /// reactions still get pin-checked and routed — question posts are
+    /// bot posts (#104).
+    ///
+    /// The interaction layer sees only pin-passing messages, with the
+    /// reactions array narrowed to pin-passing reactors (#103's rule:
+    /// the pin check stays upstream of any reaction-driven action).
     fn check_inbound(&self, channel: &str, messages: &[Value]) -> usize {
         let mut accepted = 0;
+        let mut batch: Vec<Value> = Vec::new();
         for message in messages {
-            let Some(user) = message.get("user").and_then(Value::as_str) else {
-                continue;
+            let passes = match message.get("user").and_then(Value::as_str) {
+                Some(user) => {
+                    let team = message.get("team").and_then(Value::as_str);
+                    if self.cfg.pin.allows(Some(user), team) {
+                        true
+                    } else {
+                        self.reject(channel, "message");
+                        false
+                    }
+                }
+                // Bot/system post: not user inbound.
+                None => false,
             };
-            let team = message.get("team").and_then(Value::as_str);
-            if self.cfg.pin.allows(Some(user), team) {
-                accepted += 1;
-            } else {
-                self.reject(channel, "message");
-            }
+            // Reactions carry no team — the user half is the pin.
+            let mut kept: Vec<Value> = Vec::new();
             if let Some(reactions) = message.get("reactions").and_then(Value::as_array) {
                 for reaction in reactions {
                     let Some(reactor) = reaction.get("user").and_then(Value::as_str) else {
                         continue;
                     };
-                    // Reactions carry no team — the user half is the pin.
-                    if !self.cfg.pin.allows(Some(reactor), None) {
+                    if self.cfg.pin.allows(Some(reactor), None) {
+                        kept.push(reaction.clone());
+                    } else {
                         self.reject(channel, "reaction");
                     }
                 }
+            }
+            if passes {
+                accepted += 1;
+            }
+            if passes || !kept.is_empty() {
+                let mut routed = message.clone();
+                if message.get("reactions").is_some() {
+                    // Only pin-passing reactors reach the router.
+                    routed["reactions"] = json!(kept);
+                }
+                batch.push(routed);
+            }
+        }
+        if !batch.is_empty() {
+            let router = lock(&self.router).clone();
+            if let Some(router) = router {
+                router.route(crate::interaction::InboundBatch {
+                    channel,
+                    messages: &batch,
+                });
             }
         }
         accepted
@@ -644,12 +726,95 @@ impl RecoverySink for SlackTransport {
     }
 }
 
+impl crate::interaction::InteractionChat for SlackTransport {
+    fn thread_of(&self, repo: &str) -> Option<String> {
+        lock(&self.threads).get(repo).cloned()
+    }
+
+    fn post_repo(&self, repo: &str, text: &str, thread_ts: Option<&str>) -> Option<String> {
+        match self.post_bridge_ts(&repo_channel(repo), text, thread_ts) {
+            Ok(ts) => Some(ts),
+            Err(e) => {
+                tracing::error!(error = %e, repo, "slack: interaction post failed");
+                None
+            }
+        }
+    }
+
+    fn record_thread(&self, repo: &str, thread_ts: &str) {
+        self.record_question_thread(repo, thread_ts);
+    }
+
+    fn reactions_of(&self, repo: &str, ts: &str) -> Result<Vec<(String, String)>, String> {
+        let channel = repo_channel(repo);
+        let channel_id = self.channel_id(&channel).map_err(|e| e.to_string())?;
+        let body = self
+            .client
+            .call(
+                "reactions.get",
+                &json!({ "channel": channel_id, "timestamp": ts }),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+            if let Some(message) = messages.first() {
+                if let Some(reactions) = message.get("reactions").and_then(Value::as_array) {
+                    for reaction in reactions {
+                        let Some(name) = reaction.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(users) = reaction.get("users").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for user in users.iter().filter_map(Value::as_str) {
+                            // Pin-filtered (#103/#104): an unpinned
+                            // reactor is silently dropped here — this
+                            // path re-reports current state every tick,
+                            // so a reject row would duplicate the batch
+                            // path's first-sighting row.
+                            if self.cfg.pin.allows(Some(user), None) {
+                                out.push((name.to_owned(), user.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
+
+    /// Slack's `oldest` + `inclusive=false` semantics: messages strictly
+    /// newer than `oldest`. `None` keeps everything (the first pass seeds
+    /// the cursor). The fake rides this so re-delivery never re-routes.
+    fn newer_than(messages: &[Value], oldest: Option<&str>) -> Vec<Value> {
+        fn key(ts: &str) -> (u64, u64) {
+            let (secs, frac) = ts.split_once('.').unwrap_or((ts, "0"));
+            (secs.parse().unwrap_or(0), frac.parse().unwrap_or(0))
+        }
+        let Some(oldest) = oldest.and_then(|o| {
+            o.split_once('.')
+                .map(|(s, f)| (s.parse().unwrap_or(0), f.parse().unwrap_or(0)))
+        }) else {
+            return messages.to_vec();
+        };
+        messages
+            .iter()
+            .filter(|m| {
+                m.get("ts")
+                    .and_then(Value::as_str)
+                    .map_or(true, |ts| key(ts) > oldest)
+            })
+            .cloned()
+            .collect()
+    }
 
     /// One recorded Web API call: method + JSON params.
     #[derive(Debug, Clone)]
@@ -659,8 +824,8 @@ pub(crate) mod fake {
     }
 
     /// Loopback fake Slack Web API state: listed/created channels, canned
-    /// histories and replies, recorded calls, and a scripted 429 for one
-    /// method.
+    /// histories and replies, current reactions per message ts, recorded
+    /// calls, and a scripted 429 for one method.
     #[derive(Default)]
     pub(crate) struct FakeState {
         pub(crate) listed: Mutex<Vec<(String, String)>>,
@@ -672,6 +837,9 @@ pub(crate) mod fake {
         /// `method` answer 429.
         pub(crate) throttle: Mutex<Option<(String, usize)>>,
         pub(crate) retry_after: Mutex<String>,
+        /// Message ts → its current reactions (`reactions.get`, #104):
+        /// `[{"name": …, "users": […]}]` values.
+        pub(crate) reacts: Mutex<BTreeMap<String, Vec<Value>>>,
     }
 
     impl FakeState {
@@ -724,6 +892,7 @@ pub(crate) mod fake {
                         .get(&id)
                         .cloned()
                         .unwrap_or_default();
+                    let messages = newer_than(&messages, params["oldest"].as_str());
                     (
                         200,
                         String::new(),
@@ -739,10 +908,31 @@ pub(crate) mod fake {
                         .get(&ts)
                         .cloned()
                         .unwrap_or_default();
+                    let messages = newer_than(&messages, params["oldest"].as_str());
                     (
                         200,
                         String::new(),
                         json!({ "ok": true, "messages": messages }).to_string(),
+                    )
+                }
+                "reactions.get" => {
+                    let ts = params["timestamp"].as_str().unwrap_or_default().to_owned();
+                    let reactions = self
+                        .reacts
+                        .lock()
+                        .expect("reacts")
+                        .get(&ts)
+                        .cloned()
+                        .unwrap_or_default();
+                    (
+                        200,
+                        String::new(),
+                        json!({
+                            "ok": true,
+                            "type": "message",
+                            "messages": [{ "ts": ts, "reactions": reactions }]
+                        })
+                        .to_string(),
                     )
                 }
                 "chat.postMessage" => (
