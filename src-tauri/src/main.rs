@@ -81,6 +81,7 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         collectors,
         Arc::clone(&store),
         cfg.tick_s,
+        cfg.alerts.clone(),
     ));
 
     // One poll thread per Engine, for the life of the process; its stop

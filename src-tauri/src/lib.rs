@@ -18,6 +18,7 @@ pub mod download;
 pub mod footprint;
 pub mod hub;
 pub mod mcp_slack;
+pub mod rules;
 pub mod secrets;
 pub mod server;
 pub mod shell;

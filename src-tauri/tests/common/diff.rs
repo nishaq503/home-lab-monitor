@@ -63,8 +63,8 @@ const API_FILES: &[&str] = &[
 const ROW_FILES: &[&str] = &["db/ticks.json", "db/turns.json"];
 
 /// Tables whitelisted as additive schema divergences: ADR-0002 `meta`,
-/// #82 `audit` (the committed baseline predates both).
-const RESERVED_TABLES: [&str; 2] = ["meta", "audit"];
+/// #82 `audit`, #89 `alerts` (the committed baseline predates them).
+const RESERVED_TABLES: [&str; 3] = ["meta", "audit", "alerts"];
 
 fn load(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -210,6 +210,10 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
         // parity capture's Basalt stub among them); a metrics-off
         // Engine degrades in its own state, never into a parity diff.
         extra.insert("metrics_disabled");
+        // #89: the additive `alerts` payload (thresholds / rules / ongoing
+        // / recent) — no rule fires during capture (hold gates need 30-60s
+        // and the stub counters are constant), so ongoing/recent are empty.
+        extra.insert("alerts");
         for doc in [&mut *a, &mut *b] {
             if let Some(tick) = doc.get_mut("tick") {
                 strip_obj_key(tick, "node");
@@ -255,6 +259,10 @@ fn diff_api_file(rel: &str, a: &mut Value, b: &mut Value, out: &mut Vec<String>)
                 }
             }
         }
+    } else if rel == "api/prune.json" {
+        // #89: the additive `deleted_alerts` count — alerts join prune by
+        // `opened_at`; none fire during capture (hold gates), so it is 0.
+        extra.insert("deleted_alerts");
     }
     deep_diff(a, b, rel, out, &extra);
 }

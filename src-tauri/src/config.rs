@@ -46,6 +46,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use crate::collector::ENGINES;
+use crate::rules::{AlertsConfig, RULES, RuleConfig, RuleSpec};
+use std::collections::BTreeMap;
 
 /// Default Basalt base URL.
 pub const DEFAULT_BASALT_URL: &str = "http://127.0.0.1:8080";
@@ -145,6 +147,9 @@ pub struct Config {
     pub agent: AgentConfig,
     /// Declared repos (`[[repos]]`), in file order; may be empty.
     pub repos: Vec<RepoDecl>,
+    /// Resolved alert-rule config (`[alerts.<rule>]`): the 11-signal
+    /// registry at its defaults when no section is present.
+    pub alerts: AlertsConfig,
 }
 
 /// CLI flags overriding config file; every field mirrors [`Config`] key
@@ -338,6 +343,7 @@ pub fn resolve(
         Some(entries) => validate_repo_entries(entries)?,
         None => Vec::new(),
     };
+    let alerts = resolve_alerts(file.alerts.as_ref(), &mut warnings)?;
     let tick_s = float_key(
         flags.tick_s,
         file.tick_s,
@@ -447,6 +453,7 @@ pub fn resolve(
             flush_interval_s,
             agent,
             repos,
+            alerts,
         },
         warnings,
         non_loopback_host,
@@ -1003,6 +1010,7 @@ struct FileConfig {
     engines: Option<Vec<EngineFileEntry>>,
     agent: Option<AgentFileSection>,
     repos: Option<Vec<RepoFileEntry>>,
+    alerts: Option<BTreeMap<String, AlertRuleFile>>,
 }
 
 /// One `[[engines]]` table: `id` and `url` both required, unknown keys
@@ -1032,6 +1040,19 @@ struct RepoFileEntry {
     name: Option<String>,
     path: Option<String>,
     auto_start: Option<bool>,
+}
+
+/// One `[alerts.<rule>]` table: every key optional (a missing key takes
+/// the rule default), unknown keys rejected. `warn`/`bad`/`crit` are the
+/// ladder stops a value-ladder rule reads; fixed-tier rules ignore them.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertRuleFile {
+    enabled: Option<bool>,
+    warn: Option<f64>,
+    bad: Option<f64>,
+    crit: Option<f64>,
+    hold_s: Option<f64>,
 }
 
 /// Validate `[[repos]]` file entries: unique safe names, non-empty
@@ -1072,6 +1093,90 @@ fn validate_repo_entries(entries: &[RepoFileEntry]) -> Result<Vec<RepoDecl>, Str
         });
     }
     Ok(repos)
+}
+
+/// Merge `[alerts.<rule>]` file sections over the 11-rule defaults. An
+/// unknown rule name is a hard error — a declared rule the engine does not
+/// know must not be silently dropped (the `[[engines]]` rule, ticket #60);
+/// invalid values degrade to the rule's default with a warning (ADR-0003).
+/// Fixed-tier rules (engine-down, preemptions, refusals, conv_evictions,
+/// saturation) ignore the ladder stops — their tier is inherent — but the
+/// keys still parse so the schema stays uniform.
+fn resolve_alerts(
+    file: Option<&BTreeMap<String, AlertRuleFile>>,
+    warnings: &mut Vec<String>,
+) -> Result<AlertsConfig, String> {
+    let mut config = AlertsConfig::with_defaults();
+    let Some(sections) = file else {
+        return Ok(config);
+    };
+    for (name, section) in sections {
+        let spec = RuleSpec::by_name(name).ok_or_else(|| {
+            let known: Vec<&str> = RULES.iter().map(|rule| rule.name).collect();
+            format!(
+                "alerts: unknown rule \"{name}\"; known rules: {}",
+                known.join(", ")
+            )
+        })?;
+        let base = RuleConfig::from_spec(spec);
+        let hold_s = match section.hold_s {
+            None => base.hold_s,
+            Some(h) if h.is_finite() && h >= 0.0 => h,
+            Some(h) => {
+                warnings.push(format!(
+                    "alerts.{name}.hold_s: {h} must be finite and >= 0; using default {}",
+                    base.hold_s
+                ));
+                base.hold_s
+            }
+        };
+        config.set(
+            name.clone(),
+            RuleConfig {
+                enabled: section.enabled.unwrap_or(base.enabled),
+                warn: opt_stop(
+                    section.warn,
+                    base.warn,
+                    &format!("alerts.{name}.warn"),
+                    warnings,
+                ),
+                bad: opt_stop(
+                    section.bad,
+                    base.bad,
+                    &format!("alerts.{name}.bad"),
+                    warnings,
+                ),
+                crit: opt_stop(
+                    section.crit,
+                    base.crit,
+                    &format!("alerts.{name}.crit"),
+                    warnings,
+                ),
+                hold_s,
+            },
+        );
+    }
+    Ok(config)
+}
+
+/// One optional ladder stop: absent keeps the default, a non-finite value
+/// degrades to the default with a warning.
+fn opt_stop(
+    file: Option<f64>,
+    default: Option<f64>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> Option<f64> {
+    match file {
+        None => default,
+        Some(v) if v.is_finite() => Some(v),
+        Some(v) => {
+            warnings.push(format!(
+                "{key}: {v} is not finite; using default {default:?}"
+            ));
+            default
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1117,6 +1222,7 @@ mod tests {
                     omp_bin: "omp".into(),
                 },
                 repos: vec![],
+                alerts: AlertsConfig::with_defaults(),
             }
         );
         assert!(r.warnings.is_empty());

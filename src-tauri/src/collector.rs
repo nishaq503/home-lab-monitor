@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::DEFAULT_HTTP_TIMEOUT_S;
+use crate::rules::{AlertsConfig, RuleEngine};
 use crate::secrets::Secret;
 use crate::store::{Store, Tick, Turn, now_secs, round3};
 
@@ -198,6 +199,7 @@ struct EnginePoller {
     store: Arc<Store>,
     tick_s: f64,
     state: Mutex<PollerState>,
+    rules: Mutex<RuleEngine>,
 }
 
 impl EnginePoller {
@@ -223,6 +225,16 @@ impl EnginePoller {
                 }
                 Ok(h)
             });
+        let up = result.is_ok();
+        // Evaluate the 11 signals against this pass's harvest before the
+        // liveness bookkeeping moves the payload (spec #57 Family 2).
+        {
+            let mut rules = self.lock_rules();
+            match &result {
+                Ok(h) => rules.evaluate(up, Some(&h.tick), &h.turns, now_secs()),
+                Err(_) => rules.evaluate(up, None, &[], now_secs()),
+            }
+        }
         let mut g = self.lock_state();
         match result {
             Ok(h) => {
@@ -237,7 +249,6 @@ impl EnginePoller {
             }
         }
     }
-
     /// Poll loop: one pass per `tick_s`, minus pass's own elapsed time
     /// (floored at 50 ms — Python-era wait). Blocks until process ends;
     /// that is stop signal. Desktop shell keeps polling while dashboard
@@ -304,6 +315,13 @@ impl EnginePoller {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Lock the rule engine, surviving a poisoned sibling lock.
+    fn lock_rules(&self) -> MutexGuard<'_, RuleEngine> {
+        self.rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// Poll fan-out (spec #57 foundation): one process, N Engines — one
@@ -315,6 +333,8 @@ impl EnginePoller {
 /// split from Engine trait so seam stays harvest-only.
 pub struct Poller {
     engines: Vec<Arc<EnginePoller>>,
+    /// Resolved alert-rule config, for the snapshot `alerts` payload.
+    alerts: AlertsConfig,
 }
 
 impl Poller {
@@ -322,23 +342,35 @@ impl Poller {
     /// configured Engine, in config order — the store to persist
     /// through, and the resolved tick interval in seconds (uniform
     /// cadence across Engines).
-    pub fn new(collectors: Vec<Box<dyn EngineCollector>>, store: Arc<Store>, tick_s: f64) -> Self {
+    pub fn new(
+        collectors: Vec<Box<dyn EngineCollector>>,
+        store: Arc<Store>,
+        tick_s: f64,
+        alerts: AlertsConfig,
+    ) -> Self {
         let engines = collectors
             .into_iter()
             .map(|collector| {
+                let name = collector.name();
                 Arc::new(EnginePoller {
                     collector,
                     store: Arc::clone(&store),
                     tick_s,
                     state: Mutex::new(PollerState::default()),
+                    rules: Mutex::new(RuleEngine::new(
+                        name.to_owned(),
+                        alerts.clone(),
+                        Arc::clone(&store),
+                    )),
                 })
             })
             .collect();
-        Self { engines }
+        Self { engines, alerts }
     }
 
-    /// One pass per Engine: harvest, persist, record outcome. Engines
-    /// are independent — one failing never touches another's state.
+    /// One pass per Engine: harvest, persist, record outcome, and
+    /// evaluate the alert rules. Engines are independent — one failing
+    /// never touches another's state.
     pub fn poll_once(&self) {
         for engine in &self.engines {
             engine.poll_once();
@@ -372,6 +404,12 @@ impl Poller {
             map.insert("engines".to_owned(), json!(engines));
         }
         payload
+    }
+
+    /// The resolved alert-rule config (snapshot `alerts.thresholds` /
+    /// `alerts.rules` for #95/#96 consumers).
+    pub fn alerts_config(&self) -> &AlertsConfig {
+        &self.alerts
     }
 }
 
@@ -2035,6 +2073,7 @@ basalt_quoted \"5\"\n";
             vec![Box::new(FakeEngine::new("fake", 2, Duration::ZERO))],
             store.clone(),
             1.0,
+            AlertsConfig::with_defaults(),
         );
 
         // Before any pass: down, no status, every snapshot key present.
@@ -2093,6 +2132,7 @@ basalt_quoted \"5\"\n";
             ],
             Arc::clone(&store),
             1.0,
+            AlertsConfig::with_defaults(),
         );
 
         poller.poll_once();
@@ -2137,6 +2177,7 @@ basalt_quoted \"5\"\n";
             vec![Box::new(fast.clone()), Box::new(slow.clone())],
             Arc::clone(&store),
             MIN_TICK_S,
+            AlertsConfig::with_defaults(),
         );
 
         poller.run();
@@ -2412,7 +2453,12 @@ basalt_quoted \"5\"\n";
             Store::open(&dir.path().join("monitor.db"), "test-node", &["ollama"]).expect("open"),
         );
         let collector = OllamaCollector::new(&format!("http://127.0.0.1:{port}"), 0.5);
-        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+        let poller = Poller::new(
+            vec![Box::new(collector)],
+            store.clone(),
+            1.0,
+            AlertsConfig::with_defaults(),
+        );
 
         poller.poll_once();
         let s = poller.snapshot();
@@ -2438,6 +2484,7 @@ basalt_quoted \"5\"\n";
             vec![Box::new(OllamaCollector::new(&fake.url, 3.0))],
             Arc::clone(&store),
             1.0,
+            AlertsConfig::with_defaults(),
         );
         poller.poll_once();
 
@@ -2684,7 +2731,12 @@ basalt_quoted \"5\"\n";
             Store::open(&dir.path().join("monitor.db"), "test-node", &["llama.cpp"]).expect("open"),
         );
         let collector = LlamaCollector::new(&fake.url, 3.0, false).expect("collector");
-        let poller = Poller::new(vec![Box::new(collector)], Arc::clone(&store), 1.0);
+        let poller = Poller::new(
+            vec![Box::new(collector)],
+            Arc::clone(&store),
+            1.0,
+            AlertsConfig::with_defaults(),
+        );
         poller.poll_once();
 
         let s = poller.snapshot();
@@ -2842,7 +2894,12 @@ basalt_quoted \"5\"\n";
         );
         let collector = LlamaCollector::new(&format!("http://127.0.0.1:{port}"), 0.5, false)
             .expect("collector");
-        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+        let poller = Poller::new(
+            vec![Box::new(collector)],
+            store.clone(),
+            1.0,
+            AlertsConfig::with_defaults(),
+        );
 
         poller.poll_once();
         let s = poller.snapshot();
@@ -3092,6 +3149,7 @@ basalt_quoted \"5\"\n";
             )],
             Arc::clone(&store),
             1.0,
+            AlertsConfig::with_defaults(),
         );
         poller.poll_once();
         assert_eq!(poller.snapshot()["up"], json!(true));
@@ -3114,7 +3172,12 @@ basalt_quoted \"5\"\n";
         );
         let collector =
             VllmCollector::new(&format!("http://127.0.0.1:{port}"), 0.5, None).expect("collector");
-        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+        let poller = Poller::new(
+            vec![Box::new(collector)],
+            store.clone(),
+            1.0,
+            AlertsConfig::with_defaults(),
+        );
 
         poller.poll_once();
         let s = poller.snapshot();
@@ -3142,6 +3205,7 @@ basalt_quoted \"5\"\n";
             )],
             Arc::clone(&store),
             1.0,
+            AlertsConfig::with_defaults(),
         );
         poller.poll_once();
 
@@ -3341,6 +3405,7 @@ basalt_quoted \"5\"\n";
             )],
             Arc::clone(&store),
             1.0,
+            AlertsConfig::with_defaults(),
         );
         poller.poll_once();
         let s = poller.snapshot();
@@ -3390,6 +3455,7 @@ basalt_quoted \"5\"\n";
             )],
             Arc::clone(&store),
             1.0,
+            AlertsConfig::with_defaults(),
         );
         poller.poll_once();
         assert_eq!(poller.snapshot()["up"], json!(true));
@@ -3475,7 +3541,12 @@ basalt_quoted \"5\"\n";
         );
         let collector = SglangCollector::new(&format!("http://127.0.0.1:{port}"), 0.5, None)
             .expect("collector");
-        let poller = Poller::new(vec![Box::new(collector)], store.clone(), 1.0);
+        let poller = Poller::new(
+            vec![Box::new(collector)],
+            store.clone(),
+            1.0,
+            AlertsConfig::with_defaults(),
+        );
 
         poller.poll_once();
         let s = poller.snapshot();

@@ -635,3 +635,34 @@
   not ride the frozen `/api/snapshot` `monitor` payload. Trigger: a
   dashboard or rule (#89) wants per-stage backpressure → surface the
   key additively.
+
+- **Rule engine — landed (#89); multi-Engine TTFT attribution open** —
+  `rules.rs` evaluates the 11 signals per Engine each tick and writes Alert
+  episodes to the additive `alerts` table (the snapshot `ongoing`/`recent`
+  feeds ride to #95/#96). The `ttft` rule takes p95 over harvested turns,
+  but turns carry no Engine column (Basalt-only, ADR-0005), so on a
+  multi-Engine Node the p95 mixes every Engine's turns. Trigger: a
+  multi-Engine Node needs per-Engine TTFT SLOs → key turns by Engine
+  (additive column) and filter the rule per Engine.
+- **Event-rule "hold" is a quiet window, not a sustain gate (#89)** —
+  point-event rules (preemptions, refusals, conv_evictions, saturation)
+  open on the first breach and auto-resolve `hold_s` after the last one;
+  only the sustained ladder rules (gpu_temp/vram/kv/cache_floor/ttft/
+  tok_dip) and engine_down gate on a breach held continuously ≥ `hold_s`
+  before opening (the AC hold gate). Trigger: an event rule needs a sustain
+  gate → give `RuleSpec.event` rules a breach-since threshold.
+- **GPU util is colouring-only, not a rule (#89)** — `util` rides
+  `alerts.thresholds` from `UTIL_COLOR_STOPS` for tile/chart colour but is
+  deliberately absent from the 11-rule registry (no `[alerts.util]`).
+  Trigger: a util alert (sustained saturation / thermal-throttle proxy) is
+  wanted → add it to `RULES` and drop the colouring-only special case.
+- **Open Alerts do not escalate in place (#89)** — an opened Alert keeps
+  its opening tier; a breach escalating WARNING → CRITICAL resolves the
+  open Alert and opens a fresh one (sustained rules), so `duration_s`
+  measures one tier's span. Trigger: a live episode must show its peak
+  tier → update the open row's tier on escalation.
+- **Prune estimate ignores alerts (#89)** — `prune` deletes Alert episodes
+  by `opened_at` and reports `deleted_alerts`, but `prune_estimate` still
+  counts Tick/Turn only, so the reclaimed-bytes estimate slightly
+  understates once alerts accumulate. Trigger: alert rows grow numerous
+  enough to matter → add an alert count to the estimate.

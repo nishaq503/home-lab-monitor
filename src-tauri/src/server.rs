@@ -41,6 +41,9 @@ const SERVER: &str = "home-lab-monitor/0.1";
 /// (#96/#106) reads this feed, deeper history stays in the table.
 const AUDIT_FEED_LIMIT: i64 = 50;
 
+/// Alert event-history feed cap (#96 rides it): newest first, capped.
+const ALERT_FEED_LIMIT: i64 = 50;
+
 /// Frozen dashboard, embedded at compile time: headless and desktop
 /// serve the same bytes. Assets live under `src-tauri/web/` (moved
 /// from the retired Python package's tree, #24).
@@ -302,6 +305,11 @@ fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
     let audit = store
         .audit_events(AUDIT_FEED_LIMIT)
         .map_err(|e| e.to_string())?;
+    let alerts = poller.alerts_config();
+    let ongoing = store.ongoing_alerts().map_err(|e| e.to_string())?;
+    let recent = store
+        .recent_alerts(ALERT_FEED_LIMIT)
+        .map_err(|e| e.to_string())?;
     Ok(json!({
         "now": now_secs(),
         "monitor": poller.snapshot(),
@@ -309,6 +317,12 @@ fn snapshot_value(store: &Store, poller: &Poller) -> Result<Value, String> {
         "ticks": ticks,
         "db": db,
         "audit": to_value(audit)?,
+        "alerts": json!({
+            "thresholds": alerts.thresholds_value(),
+            "rules": alerts.rules_value(),
+            "ongoing": to_value(ongoing)?,
+            "recent": to_value(recent)?,
+        }),
     }))
 }
 
@@ -536,6 +550,7 @@ mod tests {
             vec![crate::collector::create("basalt", "http://127.0.0.1:9", 3.0).expect("collector")],
             Arc::clone(&store),
             1.0,
+            crate::rules::AlertsConfig::with_defaults(),
         ));
         let hub = Arc::new(HubContext::new(30.0));
         let server =

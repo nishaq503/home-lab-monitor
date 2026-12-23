@@ -180,6 +180,13 @@ const META_SQL: &str =
 /// kinds beyond verb executions (#103 agent rows).
 const AUDIT_SQL: &str = "CREATE TABLE IF NOT EXISTS audit (\n    ts REAL NOT NULL,\n    surface TEXT NOT NULL,\n    verb TEXT,\n    node TEXT NOT NULL,\n    target TEXT,\n    result TEXT NOT NULL\n);";
 
+/// Alert episode table (spec #57 Family 2, ADR-0006): additive, created
+/// idempotently on every open like the audit table. One row per opened
+/// Alert; `resolved_at` stays null while the episode is open. Joins
+/// Prune by `opened_at` (the same date semantics as Tick/Turn). The
+/// committed parity baseline predates it, so it is whitelisted there.
+const ALERTS_SQL: &str = "CREATE TABLE IF NOT EXISTS alerts (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    node TEXT NOT NULL,\n    engine TEXT NOT NULL,\n    rule TEXT NOT NULL,\n    tier TEXT NOT NULL,\n    value REAL,\n    opened_at REAL NOT NULL,\n    resolved_at REAL\n);";
+
 /// `node_name` key in meta table.
 const NODE_KEY: &str = "node_name";
 
@@ -474,6 +481,31 @@ pub struct AuditRow {
     pub result: String,
 }
 
+/// One alert episode row (spec #57 Family 2, ADR-0006): an opened Alert
+/// and, once the condition clears, its `resolved_at` + `duration_s`. The
+/// event-history feed (#96) and the snapshot `alerts` payload read these;
+/// `tier` is the wire name (`careful` / `warning` / `critical`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AlertRow {
+    /// Row id (insertion order).
+    pub id: i64,
+    /// Engine the alert fired for.
+    pub engine: String,
+    /// Rule name (one of the 11 signals).
+    pub rule: String,
+    /// Tier wire name at open.
+    pub tier: String,
+    /// Triggering metric value; null for liveness / correlation rules.
+    pub value: Option<f64>,
+    /// Unix seconds the episode opened.
+    pub opened_at: f64,
+    /// Unix seconds the condition cleared; null while open.
+    pub resolved_at: Option<f64>,
+    /// Episode duration in seconds (`resolved_at - opened_at`); null while
+    /// open.
+    pub duration_s: Option<f64>,
+}
+
 /// `/api/history` payload: window points span (`window_s` parameter echoed
 /// for empty stores), bucket width in seconds, bucketed points, oldest
 /// first.
@@ -592,6 +624,8 @@ pub struct PruneResult {
     pub deleted_ticks: usize,
     /// Turns deleted.
     pub deleted_turns: usize,
+    /// Alert episodes deleted (join prune by `opened_at`).
+    pub deleted_alerts: usize,
     /// Database size before the prune, in bytes.
     pub bytes_before: u64,
     /// Database size after the prune (post-VACUUM), in bytes.
@@ -642,6 +676,10 @@ impl Store {
         // Additive audit table (#82): idempotent on every open, so
         // every migration path above lands it without a version bump.
         conn.execute_batch(AUDIT_SQL)?;
+        // Additive alert table (spec #57 Family 2, ADR-0006): idempotent
+        // on every open like the audit table — every migration path lands
+        // it without a version bump.
+        conn.execute_batch(ALERTS_SQL)?;
         let node = if let Some(name) = stored_node_name(&conn)? {
             name
         } else {
@@ -835,6 +873,99 @@ impl Store {
         Ok(rows)
     }
 
+    /// Open one Alert episode, returning its row id. The rule engine
+    /// (rules.rs) calls this when a breach holds; `tier` is the wire name
+    /// and `value` the triggering metric (null for engine-down /
+    /// saturation).
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn open_alert(
+        &self,
+        engine: &str,
+        rule: &str,
+        tier: &str,
+        value: Option<f64>,
+        opened_at: f64,
+    ) -> Result<i64, StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO alerts (node, engine, rule, tier, value, opened_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![self.node.as_str(), engine, rule, tier, value, opened_at],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Resolve the Alert `id` at `resolved_at`. A no-op when the row is
+    /// already resolved or was pruned away, so the rule engine can retry
+    /// safely.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn resolve_alert(&self, id: i64, resolved_at: f64) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE alerts SET resolved_at = ?1 WHERE id = ?2 AND resolved_at IS NULL",
+            rusqlite::params![resolved_at, id],
+        )?;
+        Ok(())
+    }
+
+    /// Map an alerts row; `duration_s` is derived from the resolved span.
+    fn map_alert(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlertRow> {
+        let opened_at: f64 = row.get(5)?;
+        let resolved_at: Option<f64> = row.get(6)?;
+        Ok(AlertRow {
+            id: row.get(0)?,
+            engine: row.get(1)?,
+            rule: row.get(2)?,
+            tier: row.get(3)?,
+            value: row.get(4)?,
+            opened_at,
+            resolved_at,
+            duration_s: resolved_at.map(|resolved| resolved - opened_at),
+        })
+    }
+
+    /// This Node's open (unresolved) Alert episodes, oldest first — the
+    /// snapshot `alerts.ongoing` feed and the tray/delivery seam (#95).
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn ongoing_alerts(&self) -> Result<Vec<AlertRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, engine, rule, tier, value, opened_at, resolved_at \
+             FROM alerts WHERE node = ?1 AND resolved_at IS NULL ORDER BY opened_at",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.node.as_str()], Self::map_alert)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// This Node's newest Alert episodes (open and resolved alike), newest
+    /// `opened_at` first, capped at `limit` — the event-history feed #96
+    /// rides.
+    ///
+    /// # Errors
+    /// SQLite failure.
+    pub fn recent_alerts(&self, limit: i64) -> Result<Vec<AlertRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, engine, rule, tier, value, opened_at, resolved_at \
+             FROM alerts WHERE node = ?1 ORDER BY opened_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![self.node.as_str(), limit],
+                Self::map_alert,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Bucketed tick history for one Engine: newest `window_s` seconds
     /// (None/0 = everything), averaged into at most `max_points` buckets of
     /// at least one second, values rounded to 3 decimals — Python-era
@@ -966,10 +1097,21 @@ impl Store {
             "DELETE FROM turns WHERE node = ? AND started_at < ?",
             rusqlite::params![self.node.as_str(), before],
         )?;
+        // Alert episodes join prune by `opened_at` — the same date
+        // semantics as Tick/Turn. An open episode pruned mid-flight leaves
+        // the rule engine's resolve a no-op (the row is gone), which is
+        // safe: a persisting condition re-opens a fresh episode. The
+        // estimate route stays Tick/Turn-only — alerts are a few event
+        // rows, negligible against the reclaimed-bytes estimate.
+        let deleted_alerts = conn.execute(
+            "DELETE FROM alerts WHERE node = ? AND opened_at < ?",
+            rusqlite::params![self.node.as_str(), before],
+        )?;
         conn.execute_batch("VACUUM")?;
         Ok(PruneResult {
             deleted_ticks,
             deleted_turns,
+            deleted_alerts,
             bytes_before,
             bytes_after: db_bytes(&self.path),
         })

@@ -349,21 +349,30 @@ const TIERS = [
 	["Diagnostic", ["turns"]],
 ];
 
-const THRESH = {
-	temp: [70, 80],
-	vram: [85, 95],
-	kv: [85, 95],
-	ttft: [1, 2],
-	cache: [60, 40],
-	util: [80, 95],
+// Bootstrap mirror of the backend's default ladder stops; loadSnapshot()
+// overwrites from snap.alerts.thresholds. [warn, bad, crit]; null = no stop.
+let THRESH = {
+	temp: [70, 80, null],
+	vram: [85, 95, null],
+	kv: [85, 95, null],
+	ttft: [1, 2, null],
+	cache: [60, 40, null],
+	util: [80, 95, null],
 };
 
-/** Value color tier; invert=true means low values are bad. null = neutral. */
+/** Value color tier; invert=true means low values are bad. Stops are
+ * [warn, bad, crit]; a null stop never fires. null = neutral. */
 function tier(v, stops, invert = false) {
 	if (v == null || isNaN(v)) return null;
-	const [w, c] = stops;
-	if (invert) return v <= c ? "var(--bad)" : v <= w ? "var(--warn)" : null;
-	return v >= c ? "var(--bad)" : v >= w ? "var(--warn)" : null;
+	const [w, b, c] = stops;
+	if (invert) {
+		if (c != null && v <= c) return "var(--crit)";
+		if (b != null && v <= b) return "var(--bad)";
+		return w != null && v <= w ? "var(--warn)" : null;
+	}
+	if (c != null && v >= c) return "var(--crit)";
+	if (b != null && v >= b) return "var(--bad)";
+	return w != null && v >= w ? "var(--warn)" : null;
 }
 
 function percentile(vals, p) {
@@ -1388,6 +1397,7 @@ async function jpost(u, b) {
 async function loadSnapshot() {
 	try {
 		snap = await jget("/api/snapshot");
+		if (snap.alerts?.thresholds) THRESH = snap.alerts.thresholds;
 		renderDb(snap.db || {});
 	} catch (e) {
 		snap = null;

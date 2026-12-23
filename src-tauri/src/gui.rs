@@ -216,6 +216,7 @@ fn start_backend(
         collectors,
         Arc::clone(&store),
         cfg.tick_s,
+        cfg.alerts.clone(),
     ));
     poller.run();
 

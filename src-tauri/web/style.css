@@ -12,6 +12,7 @@
   --ok: #7de08d;
   --bad: #ff8f8f;
   --warn: #ffc861;
+  --crit: #ff4d4f;
 }
 
 * {
