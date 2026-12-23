@@ -37,6 +37,9 @@ function fmtAxis(v, unit) {
 }
 const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
+/** HTML-escape engine-supplied text before it rides an attribute or element. */
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
 // ------------------------------------------------------------ SVG charts
 
 const NS = "http://www.w3.org/2000/svg";
@@ -463,12 +466,17 @@ const windowTurns = (turns) => {
 	return turns.filter((x) => (x.started_at || 0) >= cutoff);
 };
 
-/** Uptime-Kuma-style heartbeat bar: one beat per turn, colored by outcome. */
-function beatStrip(turns, slowS = 1) {
+/** Slow-turn test: rides the single-sourced ttft warn stop (null = never slow). */
+const isSlowTurn = (t) => THRESH.ttft[0] != null && t.first_token_s != null && t.first_token_s > THRESH.ttft[0];
+
+/** Uptime-Kuma-style heartbeat bar: one beat per turn, colored by outcome;
+ * the native title tooltip carries the turn summary (engine strings escaped). */
+function beatStrip(turns) {
 	return turns
 		.map((t) => {
-			const cls = t.error || t.http_status >= 400 ? "bad" : t.first_token_s != null && t.first_token_s > slowS ? "slow" : "ok";
-			return `<i class="beat ${cls}" title="${tstr(t.started_at)} · ${t.state ?? "?"} · ttft ${nf(t.first_token_s, 2)} s · wall ${nf(t.wallclock_s, 1)} s · ${int(t.predicted_n)} tok"></i>`;
+			const cls = t.error || t.http_status >= 400 ? "bad" : isSlowTurn(t) ? "slow" : "ok";
+			const err = t.error ? ` · ${esc(String(t.error).slice(0, 80))}` : t.http_status >= 400 ? ` · HTTP ${t.http_status}` : "";
+			return `<i class="beat ${cls}" title="${tstr(t.started_at)} · ${esc(t.state ?? "?")} · ttft ${nf(t.first_token_s, 2)} s · wall ${nf(t.wallclock_s, 1)} s · ${int(t.predicted_n)} tok${err}"></i>`;
 		})
 		.join("");
 }
@@ -505,13 +513,27 @@ function breaches(c) {
 	return out;
 }
 
-/** Kuma four-state banner, minus maintenance. */
+/** Banner verdict titles across the 4-tier vocabulary (spec #57 Family 4). */
+const BANNER_TITLES = {
+	ok: "All operational",
+	careful: "Minor service issue",
+	warning: "Partially degraded service",
+	critical: "Degraded service",
+};
+
+/** Kuma four-state banner, minus maintenance — the whole-page verdict
+ * extended across the 4-tier vocabulary (#97): the worst of the ongoing
+ * rule-engine alerts and the live breach levels (bad ≈ WARNING, warn ≈
+ * CAREFUL, ADR-0006); engine-down rides CRITICAL. The strip stays the
+ * detail surface — the sub carries breaches only, never the alert list. */
 function bannerState(c) {
 	const b = breaches(c);
-	if (b.some((x) => x.group === null)) return { cls: "bad", title: "Degraded service", sub: b[0].text };
-	if (b.some((x) => x.level === "bad")) return { cls: "warn", title: "Partially degraded service", sub: b.map((x) => x.text).join(" · ") };
-	if (b.length) return { cls: "warn", title: "Partially degraded service", sub: b.map((x) => x.text).join(" · ") };
-	return { cls: "ok", title: "All operational", sub: "" };
+	const down = b.find((x) => x.group === null);
+	if (down) return { cls: "critical", title: "Service down", sub: down.text };
+	const worst = worstTier(c.snap?.alerts?.ongoing || []);
+	const breachTier = b.some((x) => x.level === "bad") ? "warning" : b.length ? "careful" : "ok";
+	const verdict = TIER_RANK[worst] > TIER_RANK[breachTier] ? worst : breachTier;
+	return { cls: verdict, title: BANNER_TITLES[verdict], sub: b.map((x) => x.text).join(" · ") };
 }
 
 /** Persistent alerts strip (ADR-0006): the sole "what is wrong now" surface
@@ -561,7 +583,7 @@ function tilesFor(key, c) {
 	switch (key) {
 		case "serving":
 			return [
-				{ label: "TTFT p50", value: nf(percentile(tt, 50), 2) + " s" },
+				{ label: "TTFT p50", value: nf(percentile(tt, 50), 2) + " s", tierColor: tier(percentile(tt, 50), THRESH.ttft) },
 				{ label: "TTFT p90", value: nf(percentile(tt, 90), 2) + " s", tierColor: tier(percentile(tt, 90), THRESH.ttft) },
 				{ label: "TTFT p99", value: nf(percentile(tt, 99), 2) + " s", tierColor: tier(percentile(tt, 99), THRESH.ttft), spark: tt.slice(-80), color: PAL.c1 },
 				{ label: "wall p50", value: nf(percentile(walls, 50), 1) + " s" },
@@ -1077,7 +1099,7 @@ function turnsBlock(c, filter) {
 		all: () => true,
 		completed: (t) => t.state === "completed",
 		error: (t) => t.error || t.http_status >= 400,
-		slow: (t) => t.first_token_s != null && t.first_token_s > THRESH.ttft[0],
+		slow: isSlowTurn,
 	}[filter];
 	const rows = c.turns.filter(keep);
 	// Grouping state reads the loaded turns, not the filtered rows: A2's

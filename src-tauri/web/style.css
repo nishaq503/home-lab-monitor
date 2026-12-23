@@ -216,24 +216,30 @@ body.kiosk .topbar {
 .banner.ok .b-title {
   color: var(--ok);
 }
-.banner.warn {
+.banner.careful {
   border-color: #6e5a2e;
 }
-.banner.warn .b-title {
+.banner.careful .b-title {
   color: var(--warn);
 }
-.banner.bad {
+.banner.warning {
   border-color: #6e3535;
 }
-.banner.bad .b-title {
+.banner.warning .b-title {
   color: var(--bad);
+}
+.banner.critical {
+  border-color: #74282a;
+}
+.banner.critical .b-title {
+  color: var(--crit);
 }
 .banner .b-sub {
   color: var(--muted);
 }
 
 /* persistent alerts strip (ADR-0006): the sole "what is wrong now" surface,
- * under the banner. Border tint mirrors the banner's ok/warn/bad pattern;
+ * under the banner. Border tint mirrors the banner's tier pattern;
  * CRITICAL rides the --crit token (#89). No animation (wave constraint). */
 .strip {
   display: flex;

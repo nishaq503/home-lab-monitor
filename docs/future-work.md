@@ -771,3 +771,15 @@
   from the dashboard. Trigger: users need episodes older than 50 → add a
   limit param to the feed or a dedicated endpoint (rides #106's
   drill-down seam).
+- **Public status page deferred (spec #57 Family 4, #97)** — the
+  Uptime-Kuma-style public status page stays out of this wave: it is only
+  meaningful once LAN/Hub exposure lands (it rides the Hub transport
+  decision). Trigger: Hub exposure ships and a shareable status view is
+  wanted → build it on the Hub transport.
+- **Turns surfaces interpolate engine strings raw (#97 note)** — #97
+  escapes the beat tooltip (`esc()`), but the turns table (id / path /
+  state / error, #69) and the more-info dialog (#69) still interpolate
+  Basalt-supplied strings into innerHTML unescaped; a string carrying
+  markup or a quote could break the row or inject (local-only trust
+  boundary today). Trigger: a hardening pass or a markup-bearing engine
+  string shows up → route the remaining interpolations through `esc()`.
