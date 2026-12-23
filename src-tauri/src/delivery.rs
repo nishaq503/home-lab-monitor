@@ -96,12 +96,52 @@ impl Default for DeliveryConfig {
     }
 }
 
+/// The suppression decision as a shareable value (#105): the routing
+/// layer rides the same maintenance + quiet-hours gate as alert
+/// delivery — it gates DELIVERY only, never recording (#95's rule).
+#[derive(Debug, Clone)]
+pub struct SuppressionGate {
+    quiet_hours: Option<QuietHours>,
+    maintenance: Arc<AtomicBool>,
+}
+
+impl SuppressionGate {
+    /// A gate over the quiet-hours window and the maintenance flag
+    /// (the tray toggle's flag; it takes precedence).
+    pub fn new(quiet_hours: Option<QuietHours>, maintenance: Arc<AtomicBool>) -> Self {
+        Self {
+            quiet_hours,
+            maintenance,
+        }
+    }
+
+    /// Suppressed at wall-clock second `ts`: its local minute decides
+    /// the quiet-hours window.
+    pub fn suppressed_at(&self, ts: f64) -> bool {
+        self.suppressed_minutes(local_minutes_of_day(ts, local_offset_s()))
+    }
+
+    /// Suppressed right now (wall clock).
+    pub fn suppressed_now(&self) -> bool {
+        self.suppressed_at(now_epoch_s())
+    }
+
+    /// The gate over a local minute: maintenance takes precedence;
+    /// otherwise the quiet-hours window decides.
+    fn suppressed_minutes(&self, minute: u32) -> bool {
+        if self.maintenance.load(AtomicOrdering::Relaxed) {
+            return true;
+        }
+        self.quiet_hours
+            .is_some_and(|window| in_quiet_window(minute, window))
+    }
+}
 /// The delivery layer: one per process, shared by every Engine's rule
 /// engine. Channel failures log and drop — delivery never breaks the
 /// poll loop (the rule engine's store-failure rule).
 pub struct Delivery {
     config: DeliveryConfig,
-    maintenance: Arc<AtomicBool>,
+    gate: SuppressionGate,
     tray: Mutex<Option<TraySink>>,
     agent: ureq::Agent,
 }
@@ -120,9 +160,10 @@ impl Delivery {
             .timeout_global(Some(Duration::from_secs_f64(timeout_s)))
             .build()
             .into();
+        let gate = SuppressionGate::new(config.quiet_hours, maintenance);
         Self {
             config,
-            maintenance,
+            gate,
             tray: Mutex::new(tray),
             agent,
         }
@@ -211,21 +252,10 @@ impl Delivery {
         .run();
     }
 
-    /// The suppression gate over a local minute: maintenance takes
-    /// precedence; otherwise the quiet-hours window decides.
-    fn suppressed_minutes(&self, minute: u32) -> bool {
-        if self.maintenance.load(AtomicOrdering::Relaxed) {
-            return true;
-        }
-        self.config
-            .quiet_hours
-            .is_some_and(|window| in_quiet_window(minute, window))
-    }
-
     /// The suppression gate at wall-clock second `ts`: its local
     /// minute decides the quiet-hours window.
     fn suppressed(&self, ts: f64) -> bool {
-        self.suppressed_minutes(local_minutes_of_day(ts, local_offset_s()))
+        self.gate.suppressed_at(ts)
     }
 
     fn tray_sink(&self) -> Option<TraySink> {
@@ -603,26 +633,18 @@ mod tests {
 
     #[test]
     fn quiet_hours_suppress_inside_the_window_only() {
-        let quiet = delivery(
-            DeliveryConfig {
-                quiet_hours: Some(QuietHours {
-                    start_min: 1320,
-                    end_min: 420,
-                }),
-                ..Default::default()
-            },
+        let quiet = SuppressionGate::new(
+            Some(QuietHours {
+                start_min: 1320,
+                end_min: 420,
+            }),
             Arc::new(AtomicBool::new(false)),
-            None,
         );
         assert!(quiet.suppressed_minutes(1380), "23:00 in window");
         assert!(quiet.suppressed_minutes(300), "05:00 in window");
         assert!(!quiet.suppressed_minutes(600), "10:00 outside");
         // Maintenance takes precedence: it suppresses outside any window.
-        let maint = delivery(
-            DeliveryConfig::default(),
-            Arc::new(AtomicBool::new(true)),
-            None,
-        );
+        let maint = SuppressionGate::new(None, Arc::new(AtomicBool::new(true)));
         assert!(maint.suppressed_minutes(600));
     }
 

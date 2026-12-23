@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::audit::record_agent;
-use crate::bridge::{RecoverySink, RepostedQuestion, lock, sleep_chunked};
+use crate::bridge::{RecoverySink, RepostedQuestion, lock, re_covered_note, sleep_chunked};
 use crate::secrets::Secret;
 use crate::store::Store;
 
@@ -717,9 +717,7 @@ impl RecoverySink for SlackTransport {
     }
 
     fn note_recovered(&self, repo: &str, session_id: Option<&str>, detail: &str) {
-        let session = session_id.unwrap_or("(none yet)");
-        let text =
-            format!("re-covered after recovery: repo `{repo}` (session `{session}`) — {detail}");
+        let text = re_covered_note(repo, session_id, detail);
         if let Err(e) = self.post_bridge(CHANNEL_ALERTS, &text, None) {
             tracing::error!(error = %e, repo, "slack: re-covered note failed");
         }

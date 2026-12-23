@@ -886,11 +886,11 @@
   and the box-full prompt's row deletion awaits the `box-cleanup-delete`
   verb's UI seam. Trigger: #106 lands → wire the designation flow to the
   provisioning seam + the box-full prompt to `box-cleanup-delete`.
-- **Command audit rows await the #105/#107 parsers (#103)** — reply auth
-  audits inbound rejects and Bridge lifecycle events; the `command` verb
-  (who asked the agent to do what, with what outcome) needs the routing
-  and proposal machinery to exist first. Trigger: #105/#107 land → record
-  command rows at the dispatch points (`Surface::Agent`, metadata only).
+- **Command audit rows for #107's verbs await the mechanism (#103)** —
+  #105 records the `command` row at the digest dispatch point
+  (`Surface::Agent`, metadata only); spin-up/goal verbs need the
+  proposal machinery. Trigger: #107 lands → record command rows at
+  its dispatch points.
 - **Late unpinned reactors are pin-checked but not reject-audited
   (#104)** — the inbound batch audits every unpinned reactor on first
   sighting; the `reactions.get` tick path pin-filters silently because
@@ -915,10 +915,6 @@
   pin without `slack_team_id` accepts the user from any team (config
   warns). Trigger: multi-team deployments appear → require both halves
   or document the open-team semantics in the UI.
-- **Digest handoff awaits #105's composer (#104)** — the interaction
-  layer queues exhausted deferrals as `DigestItem { repo, text }` and
-  exposes `drain_digest`; nothing composes digests yet (#105 owns it).
-  Trigger: #105 lands → feed the queue into digest composition.
 - **Stale-blocked marks await the fleet data path (#108)** —
   `Interaction::stale_blocked` exposes the marks and the audit row
   rides the ingest seam; displaying them in the fleet table needs
@@ -941,3 +937,23 @@
   repos to one pending question; a second question for the same repo
   replaces the first (the harness blocks a turn on one at a time).
   Trigger: concurrent per-repo questions appear → key by frame id.
+- **Hooks spool shape is not pinned (#105)** — the observe-only
+  watcher reads pending `extension_ui_request` lines (inform-only
+  methods excluded) and `blocked: true` lines, keying episodes by
+  repo/session + frame id; omp's hooks output shape was never probed.
+  Trigger: capture omp's hooks spool → pin the shape (or adopt the
+  real frame schema).
+- **On-demand digest during suppression stays silent (#105)** — a
+  `digest` request under quiet hours/maintenance rides the same gate
+  as every delivery; queued items wait for the window lift. Trigger:
+  a user wants an explicit request to override quiet → let the
+  on-demand path bypass the gate.
+- **The #logs raw dump posts every pipe frame (#105)** — ungated
+  per-frame `chat.postMessage` to the muted sink; a busy repo could
+  hit Slack rate limits (a 429 drops the dump, logged). Trigger:
+  429s on #logs → batch the dump or gate it by config.
+- **Suppressed soft pings are recorded, not held (#105)** — a
+  suppressed `#alerts` ping rides an audit row (`alert`/`suppressed`)
+  and drops; digest items instead stay queued and deliver after the
+  window lifts. Trigger: a user wants suppressed pings held for
+  later → hold them like the digest queue.

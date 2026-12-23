@@ -103,8 +103,8 @@ pub trait InboundRouter: Send + Sync {
     fn tick(&self);
 }
 
-/// One handoff item for the digest composer (#105 owns composition;
-/// until it lands, the composer reads [`Interaction::drain_digest`]).
+/// One handoff item for the digest composer (#105): the composer
+/// reads [`Interaction::drain_digest`].
 #[derive(Debug, Clone)]
 pub struct DigestItem {
     /// The repo the item belongs to.

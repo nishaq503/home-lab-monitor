@@ -58,8 +58,10 @@ impl Surface {
 /// a Slack inbound verdict. Metadata only (spec #57): `verb` is the
 /// event kind (`spawn` / `resume` / `spin-down` / `crash-recovery` /
 /// `question-re-issue` for lifecycle; `message` / `reaction` for a
-/// reply-auth reject), `target` the repo or channel name, `result`
-/// `ok` / `error` / `rejected` — never message or command text.
+/// reply-auth reject; `alert` for a suppressed `#alerts` soft ping and
+/// `command` for an on-demand digest request — #105), `target` the
+/// repo or channel name, `result` `ok` / `error` / `rejected` /
+/// `suppressed` — never message or command text.
 ///
 /// An audit gap never takes the agent plane down: the event still
 /// flows, and the gap is logged (ADR-0004, the [`AuditedVerbs`]

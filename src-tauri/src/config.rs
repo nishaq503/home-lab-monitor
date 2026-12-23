@@ -143,6 +143,11 @@ pub struct AgentConfig {
     /// a different team is rejected. Unset: the team dimension is
     /// unconstrained (a warned misconfiguration).
     pub slack_team_id: Option<String>,
+    /// `agent.hooks_spool` — the hooks spool JSONL path for
+    /// observe-only TUI-run sessions (#105): a pending question or
+    /// `blocked: true` line soft-pings `#alerts`. Unset: TUI sessions
+    /// stay unobserved (the Bridge cannot attach RPC to them anyway).
+    pub hooks_spool: Option<PathBuf>,
 }
 
 /// One declared Repo (`[[repos]]`): the Bridge spawns or resumes its
@@ -495,12 +500,19 @@ pub fn resolve(
                 "unset",
                 &mut warnings,
             ),
+            hooks_spool: section
+                .hooks_spool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
         },
         None => AgentConfig {
             enabled: false,
             omp_bin: DEFAULT_OMP_BIN.to_owned(),
             slack_user_id: None,
             slack_team_id: None,
+            hooks_spool: None,
         },
     };
     if agent.enabled {
@@ -1444,6 +1456,7 @@ struct AgentFileSection {
     omp_bin: Option<String>,
     slack_user_id: Option<String>,
     slack_team_id: Option<String>,
+    hooks_spool: Option<String>,
 }
 
 /// One `[[repos]]` table: `name`/`path` required (validated with a
@@ -1751,6 +1764,7 @@ mod tests {
                     omp_bin: "omp".into(),
                     slack_user_id: None,
                     slack_team_id: None,
+                    hooks_spool: None,
                 },
                 repos: vec![],
                 alerts: AlertsConfig::with_defaults(),
@@ -2834,6 +2848,27 @@ url = \"http://100.1.2.40:8090\"
         assert!(r.warnings.iter().any(|w| w.contains("storage_box.url")));
     }
 
+    #[test]
+    fn agent_hooks_spool_parses_to_the_observe_only_watcher() {
+        let toml = r#"
+            [agent]
+            enabled = true
+            hooks_spool = "/var/spool/omp-hooks.jsonl"
+        "#;
+        let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
+        assert_eq!(
+            r.config.agent.hooks_spool,
+            Some(PathBuf::from("/var/spool/omp-hooks.jsonl"))
+        );
+        // Unset: TUI sessions stay unobserved.
+        let r = resolve(
+            Some("[agent]\nenabled = true\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert_eq!(r.config.agent.hooks_spool, None);
+    }
     #[test]
     fn agent_reply_auth_pin_parses_and_warns_when_incomplete() {
         // The full pin: both keys resolve, no reply-auth warning.

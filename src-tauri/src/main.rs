@@ -8,8 +8,8 @@
 mod gui;
 
 use home_lab_monitor::{
-    archive, bridge, collector, config, delivery, hub, interaction, secrets, server, slack,
-    storage_box, store,
+    archive, bridge, collector, config, delivery, hub, interaction, routing, secrets, server,
+    slack, storage_box, store,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -88,9 +88,10 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // Alert delivery (#95): one layer per process — headless binds no
     // tray; the dead-man pings the configured endpoints while the poller
     // lives.
+    let maintenance = Arc::new(AtomicBool::new(false));
     let delivery = Arc::new(delivery::Delivery::new(
         cfg.delivery.clone(),
-        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&maintenance),
         None,
         cfg.http_timeout_s,
     ));
@@ -208,10 +209,10 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     // Its children ride the process — exit closes the pipes and each omp
     // takes the EOF shutdown (<0.5 s, session flushed; #52).
     let bridge = if cfg.agent.enabled {
-        match headless_bridge(cfg, &store) {
-            Ok((bridge, transport)) => {
+        match headless_bridge(cfg, &store, &maintenance) {
+            Ok((bridge, transport, routing)) => {
                 bridge.start();
-                Some((bridge, transport))
+                Some((bridge, transport, routing))
             }
             Err(e) => {
                 tracing::error!("agent enabled but the bridge is unavailable: {e}");
@@ -223,8 +224,11 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     };
 
     server.serve()?;
-    if let Some((bridge, transport)) = &bridge {
+    if let Some((bridge, transport, routing)) = &bridge {
         bridge.stop();
+        if let Some(routing) = routing {
+            routing.stop();
+        }
         if let Some(transport) = transport {
             transport.stop();
         }
@@ -232,16 +236,29 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// The headless bridge stack: the Bridge, its transport (when the
+/// Node's 0600 store holds the shared bot token), and the routing
+/// layer (#105) over it.
+type HeadlessBridge = (
+    bridge::Bridge,
+    Option<Arc<slack::SlackTransport>>,
+    Option<Arc<routing::Routing>>,
+);
+
 /// Build the Bridge from the resolved Node config: state file under the
 /// config dir (0600, ticket #63's convention), sessions under the data
 /// dir. The Slack transport (#73) rides as the Bridge's
 /// [`bridge::RecoverySink`] when the Node's 0600 store holds the shared
 /// bot token; without one (or when provisioning fails) the Bridge rides
 /// [`bridge::LogSink`] — sessions must not be hostage to the chat cloud.
+/// With a live transport, the routing layer (#105) rides alongside:
+/// `#alerts` soft pings, the ~30-min digest, the `#logs` raw dump, and
+/// the observe-only TUI watcher.
 fn headless_bridge(
     cfg: &config::Config,
     store: &Arc<store::Store>,
-) -> Result<(bridge::Bridge, Option<Arc<slack::SlackTransport>>), Box<dyn std::error::Error>> {
+    maintenance: &Arc<AtomicBool>,
+) -> Result<HeadlessBridge, Box<dyn std::error::Error>> {
     let config_dir =
         config::config_dir().ok_or("no platform config dir for the bridge state file")?;
     let data_dir = config::data_dir().ok_or("no platform data dir for bridge sessions")?;
@@ -267,14 +284,29 @@ fn headless_bridge(
         },
         sink,
     );
-    // The interaction UX (#104): the question surface rides the chat
-    // transport when one is live — questions deliver through it,
-    // reactions/text route back through the pin-filtered stream, and
-    // the poll rounds drive the defer clock.
+    // The interaction UX (#104) + the routing layer (#105): the question
+    // surface and the routing table ride the chat transport when one is
+    // live — questions deliver through it, inbound routes back through
+    // the pin-filtered stream (the routing layer decorates #104's
+    // surface with the on-demand digest trigger), and the poll rounds
+    // drive the defer clock.
+    let mut routing = None;
     if let Some(t) = &transport {
-        interaction::wire(&bridge, t, Arc::clone(store));
+        let interaction = interaction::wire(&bridge, t, Arc::clone(store));
+        let router = routing::Routing::new(
+            t.clone(),
+            interaction,
+            cfg.repos.iter().map(|r| r.name.clone()).collect(),
+            delivery::SuppressionGate::new(cfg.delivery.quiet_hours, Arc::clone(maintenance)),
+            routing::DEFAULT_DIGEST_CADENCE,
+            cfg.agent.hooks_spool.clone(),
+            Some(Arc::clone(store)),
+        );
+        bridge.attach_routing(Arc::clone(&router));
+        t.set_router(router.clone() as Arc<dyn interaction::InboundRouter>);
+        routing = Some(router);
     }
-    Ok((bridge, transport))
+    Ok((bridge, transport, routing))
 }
 
 /// The Slack transport for this Node, when its 0600 store holds the

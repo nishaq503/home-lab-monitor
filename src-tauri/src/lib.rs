@@ -21,6 +21,7 @@ pub mod footprint;
 pub mod hub;
 pub mod interaction;
 pub mod mcp_slack;
+pub mod routing;
 pub mod rules;
 pub mod secrets;
 pub mod server;

@@ -278,7 +278,7 @@ impl BridgeConfig {
 
 /// `extension_ui_request` methods that expect no reply (#52 §2):
 /// plugins/extensions emit them; answering is wrong.
-const INFORM_ONLY_METHODS: &[&str] = &[
+pub(crate) const INFORM_ONLY_METHODS: &[&str] = &[
     "setStatus",
     "notify",
     "setWidget",
@@ -301,7 +301,7 @@ pub(crate) type SessionsRegistry = BTreeMap<String, Arc<Mutex<Option<ChildStdin>
 /// Render a question frame for re-posting: select → title + options;
 /// form → the HTML as-is (Slack rendering is #73's); anything else →
 /// title, else the method name.
-fn render_request(frame: &Value) -> String {
+pub(crate) fn render_request(frame: &Value) -> String {
     let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
     let title = frame.get("title").and_then(Value::as_str).unwrap_or("");
     match method {
@@ -325,6 +325,15 @@ fn render_request(frame: &Value) -> String {
         other if title.is_empty() => other.to_owned(),
         _ => title.to_owned(),
     }
+}
+
+/// The re-covered note text (#65's `#alerts` note; #105 routes it as
+/// a gated soft ping): repo + session + the crash detail.
+pub fn re_covered_note(repo: &str, session_id: Option<&str>, detail: &str) -> String {
+    format!(
+        "re-covered after recovery: repo `{repo}` (session `{}`) — {detail}",
+        session_id.unwrap_or("(none yet)")
+    )
 }
 
 fn str_field(value: &Value, key: &str) -> Option<String> {
@@ -373,6 +382,10 @@ pub struct Bridge {
     /// routing, and the defer state machine. Attached before `start`
     /// when a chat transport exists; `None` keeps the Bridge chat-dark.
     interaction: Mutex<Option<Arc<crate::interaction::Interaction>>>,
+    /// The routing layer (#105): the `#alerts` soft pings, the digest
+    /// composer's pipe-frame source, and the `#logs` raw dump.
+    /// Attached before `start` when a chat transport exists.
+    routing: Mutex<Option<Arc<crate::routing::Routing>>>,
     state: Arc<Mutex<BridgeState>>,
     sessions: Arc<Mutex<SessionsRegistry>>,
     stopping: Arc<AtomicBool>,
@@ -392,6 +405,7 @@ impl Bridge {
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             threads: Mutex::new(Vec::new()),
             interaction: Mutex::new(None),
+            routing: Mutex::new(None),
             stopping: Arc::new(AtomicBool::new(false)),
             started: AtomicBool::new(false),
         }
@@ -403,6 +417,14 @@ impl Bridge {
     /// (questions only re-post on crash recovery).
     pub fn attach_interaction(&self, interaction: Arc<crate::interaction::Interaction>) {
         *lock(&self.interaction) = Some(interaction);
+    }
+
+    /// Attach the routing layer (#105) before [`Bridge::start`]: pipe
+    /// frames then ride the routing table — `#logs` raw dump, routine
+    /// events → the ~30-min digest, blocking decisions + crash notes →
+    /// `#alerts` soft pings. Without one the frames stay unsent.
+    pub fn attach_routing(&self, routing: Arc<crate::routing::Routing>) {
+        *lock(&self.routing) = Some(routing);
     }
 
     /// The live-session registry handle (#104): the interaction layer
@@ -528,6 +550,7 @@ impl Bridge {
         let sessions = Arc::clone(&self.sessions);
         let stopping = Arc::clone(&self.stopping);
         let interaction = lock(&self.interaction).clone();
+        let routing = lock(&self.routing).clone();
         std::thread::Builder::new()
             .name(format!("bridge-{repo}"))
             .spawn(move || {
@@ -538,6 +561,7 @@ impl Bridge {
                     state,
                     sessions,
                     interaction,
+                    routing,
                     stopping,
                 };
                 supervisor.supervise(resume);
@@ -583,6 +607,8 @@ struct Supervisor {
     stopping: Arc<AtomicBool>,
     /// The interaction layer (#104), when a chat transport is wired.
     interaction: Option<Arc<crate::interaction::Interaction>>,
+    /// The routing layer (#105), when a chat transport is wired.
+    routing: Option<Arc<crate::routing::Routing>>,
 }
 
 /// How a session's run ended.
@@ -648,8 +674,18 @@ impl Supervisor {
                         self.repo
                     ),
                 };
-                self.sink
-                    .note_recovered(&self.repo, resume.as_deref(), &detail);
+                if let Some(routing) = &self.routing {
+                    // The re-covered note is an `#alerts` soft ping
+                    // (#105): gated by quiet hours + maintenance,
+                    // recorded when suppressed.
+                    routing.alert(
+                        &self.repo,
+                        &re_covered_note(&self.repo, resume.as_deref(), &detail),
+                    );
+                } else {
+                    self.sink
+                        .note_recovered(&self.repo, resume.as_deref(), &detail);
+                }
                 audit_lifecycle(&self.cfg.audit, "crash-recovery", &self.repo, "error");
             }
             match self.run(&mut child, &mut resume, spawned_at) {
@@ -742,6 +778,12 @@ impl Supervisor {
         pending: &mut Vec<PendingQuestion>,
         resume: &mut Option<String>,
     ) {
+        // #105: every pipe frame rides the routing layer — the `#logs`
+        // raw dump, routine events → the digest queue, blocking
+        // decisions → an immediate `#alerts` soft ping.
+        if let Some(routing) = &self.routing {
+            routing.frame(&self.repo, &frame);
+        }
         match frame.get("type").and_then(Value::as_str).unwrap_or("") {
             "ready" => {
                 tracing::debug!(repo = %self.repo, "bridge: harness ready; asking state");
@@ -1697,5 +1739,90 @@ exit 0
                 .any(|(v, r)| v == "crash-recovery" && r == "error"),
             "the crash-recovery row: {rows:?}"
         );
+    }
+    #[test]
+    fn pipe_frames_ride_routing_logs_dump_digest_and_blocking_ping() {
+        use crate::interaction::{Interaction, InteractionChat};
+        use crate::slack::SlackTransport;
+        use crate::slack::fake::{
+            FakeSlack, calls_of, channel_calls, test_cfg as slack_cfg, token,
+        };
+        // #105: the Bridge's pipe frames ride the routing layer — every
+        // frame dumps to `#logs`, the settled turn batches into the
+        // digest, and the pending question soft-pings `#alerts`.
+        let dir = tempfile::tempdir().expect("tmp");
+        let script = fake_child(
+            dir.path(),
+            "fake-omp.sh",
+            &[
+                ("HLM_FAKE_QUESTION", "Allow tool: bash?"),
+                ("HLM_FAKE_SETTLE", "1"),
+            ],
+        );
+        let fake = FakeSlack::start();
+        let store = Arc::new(
+            Store::open(&dir.path().join("monitor.db"), "test-node", &["basalt"])
+                .expect("open store"),
+        );
+        let transport = SlackTransport::start(
+            slack_cfg(&fake, vec!["home".to_owned()]),
+            token(),
+            Some(Arc::clone(&store)),
+        )
+        .expect("start");
+        let sessions: SessionsRegistry = BTreeMap::new();
+        let interaction = Arc::new(Interaction::new(
+            transport.clone() as Arc<dyn InteractionChat>,
+            Arc::new(Mutex::new(sessions)),
+            Some(Arc::clone(&store)),
+            Arc::new(Instant::now),
+        ));
+        let routing = crate::routing::Routing::new(
+            transport.clone(),
+            interaction,
+            vec!["home".to_owned()],
+            crate::delivery::SuppressionGate::new(None, Arc::new(AtomicBool::new(false))),
+            Duration::from_millis(50),
+            None,
+            Some(Arc::clone(&store)),
+        );
+        let bridge = Bridge::new(test_cfg(dir.path(), &script), Arc::new(LogSink));
+        bridge.attach_routing(Arc::clone(&routing));
+        bridge.start();
+        // The blocking decision: an immediate `#alerts` soft ping.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                calls_of(&fake.state, "chat.postMessage").iter().any(|c| {
+                    c.params["channel"] == json!("Calerts")
+                        && c.params["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("blocked on"))
+                })
+            }),
+            "the blocked soft ping never posted"
+        );
+        // The raw dump: every pipe frame posts to `#logs`.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                channel_calls(&fake.state, "chat.postMessage", "Clogs").len() >= 2
+            }),
+            "the #logs dump never posted"
+        );
+        // The routine event: the settled turn batches into the digest.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                channel_calls(&fake.state, "chat.postMessage", "Crepo-home")
+                    .iter()
+                    .any(|c| {
+                        c.params["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("turn settled"))
+                    })
+            }),
+            "the digest never posted"
+        );
+        bridge.stop();
+        routing.stop();
+        transport.stop();
     }
 }
