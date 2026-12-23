@@ -171,3 +171,11 @@
   `footprint-trend` branch received its first two lines; a launch
   failure there means the app does not tolerate the SNI-less
   environment (fix: stub watcher or tolerate-and-record).
+- **Host allowlist is vacuous on wildcard binds** — the #58 gate lets
+  every Host through when `host = "0.0.0.0"` (or `::`): the interface
+  names such a bind serves are not enumerable, and ADR-0003 already
+  warns that bind has no auth. DNS rebinding (T2) therefore stays open
+  on wildcard binds; loopback and specific-address binds are fully
+  gated. Trigger: Hub ingest/listener work (#31) or a LAN-exposure
+  decision introduces real non-loopback binds — allowlist the
+  machine's interface addresses then.

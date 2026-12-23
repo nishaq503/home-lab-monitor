@@ -340,7 +340,7 @@ fn float_key(
 
 /// Loopback means `localhost` or IPv4/IPv6 loopback address; anything else
 /// — including host that does not parse — counts as exposed.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
         || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())

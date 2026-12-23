@@ -12,6 +12,11 @@
 //!   is structural: nothing read from disk at runtime, no path can escape
 //!   the asset set.
 //!
+//! Request gate (spec #58): every request must name a served Host — any
+//! loopback name or the configured bind host (wildcard binds pass any
+//! Host) — and POSTs must carry a same-origin `Origin`; refusals are 403
+//! in the frozen error shape. Closes DNS rebinding (T2) and blind
+//! cross-site writes (T1): docs/research/peer-auth-threat-model.md.
 //! Threading: tiny_http parallelizes connections, preserves per-connection
 //! request order; each request handled on its own thread, Python-era
 //! ThreadingHTTPServer model.
@@ -22,6 +27,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server as HttpServer, StatusCode};
 
 use crate::collector::Poller;
+use crate::config::is_loopback;
 use crate::store::{Store, now_secs};
 
 /// Python era's `server_version`: every response identifies the monitor.
@@ -68,6 +74,8 @@ pub struct Server {
     http: HttpServer,
     store: Arc<Store>,
     poller: Arc<Poller>,
+    /// Configured bind host: Host-allowlist entry (spec #58).
+    host: String,
 }
 
 impl Server {
@@ -90,6 +98,7 @@ impl Server {
             http,
             store,
             poller,
+            host: host.to_owned(),
         })
     }
 
@@ -104,6 +113,11 @@ impl Server {
         loop {
             match self.http.recv() {
                 Ok(request) => {
+                    if let Some(reason) = refusal(&request, &self.host) {
+                        let resp = header(error_response(reason, 403), "Server", SERVER);
+                        let _ = request.respond(resp);
+                        continue;
+                    }
                     let store = Arc::clone(&self.store);
                     let poller = Arc::clone(&self.poller);
                     std::thread::spawn(move || handle_request(request, &store, &poller));
@@ -139,6 +153,64 @@ fn handle_request(mut request: Request, store: &Store, poller: &Poller) {
     };
     let response = header(response, "Server", SERVER);
     let _ = request.respond(response);
+}
+
+/// Host + Origin gate (spec #58): every request must name a host the
+/// monitor serves, and POSTs must come from the same origin. Returns the
+/// refusal reason, or `None` when the request may dispatch.
+fn refusal(request: &Request, bind_host: &str) -> Option<&'static str> {
+    // HTTP/1.1 requires Host; a request without one cannot be allowlisted.
+    let host = request_header(request, "host").unwrap_or_default();
+    if !host_allowed(host, bind_host) {
+        return Some("host not allowed");
+    }
+    if matches!(request.method(), Method::Post) {
+        if let Some(origin) = request_header(request, "origin") {
+            if !origin_allowed(origin, host) {
+                return Some("cross-origin request refused");
+            }
+        }
+    }
+    None
+}
+
+/// Case-insensitive header lookup by field name.
+fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str())
+}
+
+/// Host allowlist: any loopback name, or the configured bind host.
+/// Wildcard binds (0.0.0.0 / ::) serve every interface name, so any Host
+/// passes — ADR-0003's exposure warning covers that configuration.
+fn host_allowed(host_header: &str, bind_host: &str) -> bool {
+    if bind_host.eq_ignore_ascii_case("0.0.0.0") || bind_host.eq_ignore_ascii_case("::") {
+        return true;
+    }
+    let name = host_name(host_header);
+    is_loopback(name) || name.eq_ignore_ascii_case(bind_host)
+}
+
+/// Host header → name without port: `127.0.0.1:8090` → `127.0.0.1`,
+/// `[::1]:8090` → `::1`. Malformed shapes simply fail the allowlist.
+fn host_name(host: &str) -> &str {
+    match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(host, |(name, _)| name),
+        None => host.split_once(':').map_or(host, |(name, _)| name),
+    }
+}
+
+/// Same-origin POST gate: the Origin must be `http://` + the request's
+/// Host authority. Browsers send Origin on every cross-origin POST, so a
+/// mismatch is a blind cross-site write; `null` (file://, sandboxed
+/// iframe) never matches.
+fn origin_allowed(origin: &str, host: &str) -> bool {
+    origin.split_once("://").is_some_and(|(scheme, authority)| {
+        scheme.eq_ignore_ascii_case("http") && authority.eq_ignore_ascii_case(host)
+    })
 }
 
 /// GET dispatch: static asset set + `/api/*` routes. Python era resolved
@@ -402,7 +474,7 @@ mod tests {
     fn get(port: u16, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
         exchange(
             port,
-            &format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"),
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
         )
     }
 
@@ -411,7 +483,7 @@ mod tests {
         exchange(
             port,
             &format!(
-                "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -681,5 +753,116 @@ mod tests {
         let (status, _, body) = post(f.port, "/api/nope", r#"{"before": 0}"#);
         assert_eq!(status, 404);
         assert_eq!(body, br#"{"error":"not found"}"#);
+    }
+
+    /// One raw request with explicit Host and optional extra header lines
+    /// (Host/Origin gate tests); POSTs carry a valid prune body.
+    fn raw_request(method: &str, path: &str, host: &str, extra: &str) -> String {
+        let body = if method == "POST" {
+            r#"{"before": 0}"#
+        } else {
+            ""
+        };
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn host_not_on_allowlist_is_refused() {
+        let f = fixture();
+        // DNS-rebinding shape (T2): the connection reaches the monitor but
+        // the Host names a host it does not serve.
+        for host in ["rebind.attacker.com:8090", "evil.example", "test"] {
+            let raw = raw_request("GET", "/api/snapshot", host, "");
+            let (status, _, body) = exchange(f.port, &raw);
+            assert_eq!(status, 403, "{host}");
+            assert!(serde_json::from_slice::<Value>(&body).expect("json")["error"].is_string());
+        }
+        // The static surface and POSTs are gated the same way.
+        assert_eq!(
+            exchange(f.port, &raw_request("GET", "/", "evil.example", "")).0,
+            403
+        );
+        assert_eq!(
+            exchange(
+                f.port,
+                &raw_request("POST", "/api/prune", "evil.example", "")
+            )
+            .0,
+            403
+        );
+        // A request with no Host at all cannot be allowlisted.
+        let no_host = "GET /api/snapshot HTTP/1.1\r\nConnection: close\r\n\r\n";
+        assert_eq!(exchange(f.port, no_host).0, 403);
+    }
+
+    #[test]
+    fn cross_origin_post_is_refused() {
+        let f = fixture();
+        let host = format!("127.0.0.1:{}", f.port);
+        // CSRF blind-write shape (T1): browsers send Origin on every
+        // cross-origin POST; a mismatch with Host is refused.
+        for origin in [
+            "http://evil.example",
+            "http://evil.example:8090",
+            "http://127.0.0.2:8090",
+            "null",
+        ] {
+            let extra = format!("Origin: {origin}\r\n");
+            let raw = raw_request("POST", "/api/prune", &host, &extra);
+            assert_eq!(exchange(f.port, &raw).0, 403, "{origin}");
+        }
+        // Same-origin POST passes: Origin matches the Host authority.
+        let extra = format!("Origin: http://{host}\r\n");
+        let raw = raw_request("POST", "/api/prune", &host, &extra);
+        assert_eq!(exchange(f.port, &raw).0, 200);
+        // No Origin: non-browser clients (curl, parity harness) unaffected.
+        let raw = raw_request("POST", "/api/prune", &host, "");
+        assert_eq!(exchange(f.port, &raw).0, 200);
+        // GETs are gated by Host alone — a foreign Origin on a read is not
+        // the write surface this gate exists for.
+        let extra = "Origin: http://evil.example\r\n";
+        let raw = raw_request("GET", "/api/snapshot", &host, extra);
+        assert_eq!(exchange(f.port, &raw).0, 200);
+    }
+
+    #[test]
+    fn loopback_hosts_keep_working() {
+        let f = fixture();
+        // Every loopback name form passes: bare, ported, case variants,
+        // bracketed IPv6.
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8090",
+            "localhost",
+            "localhost:8090",
+            "LOCALHOST",
+            "[::1]:8090",
+        ] {
+            let raw = raw_request("GET", "/api/snapshot", host, "");
+            assert_eq!(exchange(f.port, &raw).0, 200, "{host}");
+        }
+    }
+
+    #[test]
+    fn host_allowlist_matches_bind_host_and_wildcards() {
+        // Non-loopback bind: loopback names and the bind host pass; foreign
+        // names do not.
+        assert!(host_allowed("192.168.1.5:8090", "192.168.1.5"));
+        assert!(host_allowed("localhost:8090", "192.168.1.5"));
+        assert!(!host_allowed("evil.example", "192.168.1.5"));
+        // Wildcard binds serve every interface name: any Host passes.
+        assert!(host_allowed("anything.example:8090", "0.0.0.0"));
+        assert!(host_allowed("anything.example:8090", "::"));
+        // Port stripping and bracketed IPv6.
+        assert_eq!(host_name("[::1]:8090"), "::1");
+        assert_eq!(host_name("127.0.0.1:1234"), "127.0.0.1");
+        assert_eq!(host_name("localhost"), "localhost");
+        // Origin gate: same-origin only.
+        assert!(origin_allowed("http://127.0.0.1:8090", "127.0.0.1:8090"));
+        assert!(!origin_allowed("http://127.0.0.1:8091", "127.0.0.1:8090"));
+        assert!(!origin_allowed("null", "127.0.0.1:8090"));
     }
 }
