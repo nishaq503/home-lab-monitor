@@ -33,6 +33,6 @@ jobs:
       - name: Install prek
         run: npm install -g @j178/prek
       - name: Install uv
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Run hooks
         run: prek run --all-files
