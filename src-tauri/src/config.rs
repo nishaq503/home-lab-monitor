@@ -666,6 +666,21 @@ pub fn resolve(
         "(unset)",
         &mut warnings,
     );
+    // A flag-passed token rides argv: readable from /proc/<pid>/cmdline
+    // by every local reader. The config file is the quieter home — the
+    // spec's paste-into-config posture (#91/#83; ADR-0007's recorded
+    // exception).
+    if flags
+        .hub_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        warnings.push(
+            "hub_token was passed via --hub-token: the value is readable from the process \
+             cmdline (/proc/<pid>/cmdline); prefer the config file (ADR-0007)"
+                .to_owned(),
+        );
+    }
     if hub_token.is_some() && hub_url.is_none() {
         warnings.push("hub_token is set without hub_url; Node-push ingest is inert".to_owned());
     }
@@ -2367,6 +2382,41 @@ mod tests {
         assert_eq!(r.config.flush_interval_s, DEFAULT_FLUSH_INTERVAL_S);
         assert!(r.warnings.iter().any(|w| w.contains("hub_token")));
         assert!(r.warnings.iter().any(|w| w.contains("flush_interval_s")));
+    }
+
+    #[test]
+    fn a_flag_passed_hub_token_warns_about_cmdline_exposure() {
+        // The flag form rides argv (/proc/<pid>/cmdline); the config file
+        // is the spec's paste-into-config home (#91/#83, ADR-0007).
+        let flags = Flags {
+            hub_token: Some("tok".into()),
+            ..Flags::default()
+        };
+        let r = resolve(
+            Some("hub_url = \"http://100.1.2.3:8090\"\n"),
+            &flags,
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("--hub-token") && w.contains("/proc")),
+            "a flag-passed token must warn about cmdline exposure: {:?}",
+            r.warnings
+        );
+        // The file form is the quiet home: no exposure warning.
+        let r = resolve(
+            Some("hub_url = \"http://100.1.2.3:8090\"\nhub_token = \"tok\"\n"),
+            &Flags::default(),
+            &defaults(),
+        )
+        .expect("resolve");
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("--hub-token")),
+            "a file-passed token must not warn: {:?}",
+            r.warnings
+        );
     }
 
     #[test]

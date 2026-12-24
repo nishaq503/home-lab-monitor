@@ -639,7 +639,8 @@ impl SlackTransport {
         let mut accepted = 0;
         let mut batch: Vec<Value> = Vec::new();
         for message in messages {
-            let passes = match message.get("user").and_then(Value::as_str) {
+            let user = message.get("user").and_then(Value::as_str);
+            let passes = match user {
                 Some(user) => {
                     let team = message.get("team").and_then(Value::as_str);
                     if self.cfg.pin.allows(Some(user), team) {
@@ -669,7 +670,13 @@ impl SlackTransport {
             if passes {
                 accepted += 1;
             }
-            if passes || !kept.is_empty() {
+            // User-bearing messages batch ONLY on their own pin pass
+            // (#103): a pinned reactor's reaction must not launder an
+            // unpinned sender's post into the trusted batch — downstream
+            // consumers read `user` as trust. User-absent (bot) posts keep
+            // the reaction-driven path: their pin-passing reactions route
+            // (question posts are bot posts, #104).
+            if passes || (user.is_none() && !kept.is_empty()) {
                 let mut routed = message.clone();
                 if message.get("reactions").is_some() {
                     // Only pin-passing reactors reach the router.
@@ -1471,5 +1478,162 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].result, "rejected");
         assert_eq!(rows[0].verb.as_deref(), Some("message"));
+    }
+
+    /// Records every batch the transport routes, so tests can assert
+    /// what reached the interaction layer (#103's trust boundary).
+    #[derive(Default)]
+    struct RecordingRouter {
+        batches: Mutex<Vec<(String, Vec<Value>)>>,
+    }
+
+    impl RecordingRouter {
+        fn batches(&self) -> Vec<(String, Vec<Value>)> {
+            self.batches.lock().expect("batches").clone()
+        }
+    }
+
+    impl crate::interaction::InboundRouter for RecordingRouter {
+        fn route(&self, batch: crate::interaction::InboundBatch<'_>) {
+            self.batches
+                .lock()
+                .expect("batches")
+                .push((batch.channel.to_owned(), batch.messages.to_vec()));
+        }
+        fn tick(&self) {}
+    }
+
+    #[test]
+    fn a_pinned_reaction_does_not_batch_an_unpinned_message() {
+        let fake = FakeSlack::start();
+        let mut cfg = test_cfg(&fake, vec!["webapp".to_owned()]);
+        cfg.pin = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: Some("T1".to_owned()),
+        };
+        let (_dir, store) = audit_store();
+        let transport =
+            SlackTransport::start(cfg, token(), Some(Arc::clone(&store))).expect("start");
+        let router = Arc::new(RecordingRouter::default());
+        let inbound: Arc<dyn crate::interaction::InboundRouter> = router.clone();
+        transport.set_router(inbound);
+        // The message appears only after the router is attached, so the
+        // pass that sees it definitely routes through the wired router.
+        fake.state.histories.lock().expect("hist").insert(
+            "Crepo-webapp".to_owned(),
+            vec![json!({
+                "ts": "100.001",
+                "user": "U2",
+                "team": "T1",
+                "text": "rm -rf /",
+                "reactions": [{ "name": "white_check_mark", "user": "U1" }],
+            })],
+        );
+        // The fake re-serves nothing past the cursor, so round 3's call
+        // proves the round that saw the message finished — including its
+        // batch decision — before the negative assertion.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                channel_calls(&fake.state, "conversations.history", "Crepo-webapp").len() >= 3
+                    && store.audit_events(10).expect("events").len() >= 1
+            }),
+            "the reject row or the third round never arrived"
+        );
+        transport.stop();
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1, "only the unpinned message audits");
+        assert_eq!(rows[0].verb.as_deref(), Some("message"));
+        assert_eq!(rows[0].result, "rejected");
+        assert!(
+            router.batches().is_empty(),
+            "a pinned reactor must not launder an unpinned sender's post"
+        );
+    }
+
+    #[test]
+    fn a_pinned_senders_own_message_batches() {
+        let fake = FakeSlack::start();
+        let mut cfg = test_cfg(&fake, vec!["webapp".to_owned()]);
+        cfg.pin = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: Some("T1".to_owned()),
+        };
+        let (_dir, store) = audit_store();
+        let transport =
+            SlackTransport::start(cfg, token(), Some(Arc::clone(&store))).expect("start");
+        let router = Arc::new(RecordingRouter::default());
+        let inbound: Arc<dyn crate::interaction::InboundRouter> = router.clone();
+        transport.set_router(inbound);
+        fake.state.histories.lock().expect("hist").insert(
+            "Crepo-webapp".to_owned(),
+            vec![user_msg("100.001", "U1", "T1", "hello")],
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || !router.batches().is_empty()),
+            "the pinned sender's message never batched"
+        );
+        transport.stop();
+        let batches = router.batches();
+        assert_eq!(
+            batches.len(),
+            1,
+            "the cursor advances past it: batched exactly once"
+        );
+        assert_eq!(batches[0].0, "repo-webapp");
+        assert_eq!(batches[0].1.len(), 1);
+        assert_eq!(batches[0].1[0]["user"], json!("U1"));
+        assert_eq!(batches[0].1[0]["text"], json!("hello"));
+        let rows = store.audit_events(10).expect("events");
+        assert!(rows.is_empty(), "the pinned sender draws no reject row");
+    }
+
+    #[test]
+    fn a_bot_post_with_pinned_reactions_still_batches() {
+        let fake = FakeSlack::start();
+        let mut cfg = test_cfg(&fake, vec!["webapp".to_owned()]);
+        cfg.pin = ReplyPin {
+            user_id: Some("U1".to_owned()),
+            team_id: Some("T1".to_owned()),
+        };
+        let (_dir, store) = audit_store();
+        let transport =
+            SlackTransport::start(cfg, token(), Some(Arc::clone(&store))).expect("start");
+        let router = Arc::new(RecordingRouter::default());
+        let inbound: Arc<dyn crate::interaction::InboundRouter> = router.clone();
+        transport.set_router(inbound);
+        // Question posts are bot posts (#104): no `user`, but the
+        // reactions still route — narrowed to the pin-passing reactors.
+        fake.state.histories.lock().expect("hist").insert(
+            "Crepo-webapp".to_owned(),
+            vec![json!({
+                "ts": "100.001",
+                "bot_id": "B1",
+                "text": "◆ pick one [a / b]",
+                "reactions": [
+                    { "name": "white_check_mark", "user": "U1" },
+                    { "name": "eyes", "user": "U2" },
+                ],
+            })],
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || !router.batches().is_empty()),
+            "the bot post's pinned reactions never routed"
+        );
+        transport.stop();
+        let batches = router.batches();
+        assert_eq!(batches.len(), 1);
+        let (_, messages) = &batches[0];
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].get("user").is_none(), "bot posts carry no user");
+        assert_eq!(
+            messages[0]["reactions"],
+            json!([{ "name": "white_check_mark", "user": "U1" }]),
+            "only the pin-passing reactor reaches the router"
+        );
+        // The bot post itself draws no row; the unpinned reactor does.
+        let rows = store.audit_events(10).expect("events");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verb.as_deref(), Some("reaction"));
+        assert_eq!(rows[0].result, "rejected");
     }
 }
