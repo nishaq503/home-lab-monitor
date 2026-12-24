@@ -8,11 +8,8 @@ rust-version = "1.100"
 hostname = "0.4.2"
 regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-sha2 = "0.11" # parity capture's fixture_sha256 gate (issue #54)
+sha2 = "0.11"
 serde = { version = "1.0.230", features = ["derive"] }
-# arbitrary_precision: Number keeps the source literal and as_f64/as_i64
-# std-parse it, so JSON floats match Python-era bits exactly (serde_json's
-# default fast path is 1 ULP off on some inputs — parity-visible).
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 tauri = { version = "2.13", features = ["tray-icon", "linux-ksni"] }
 tauri-plugin-autostart = "^2"
@@ -29,10 +26,8 @@ ureq = "3.6.0"
 tempfile = "3.27.0"
 
 [build-dependencies]
-# tauri-build versioning trails tauri's (2.8.x builds tauri 2.13.x).
 tauri-build = { version = "2", features = [] }
 
-# rust-magic-linter: STANDARD PRESET (issue #15) — guardrails + pedantic + output/async safety
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"

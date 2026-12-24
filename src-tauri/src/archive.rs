@@ -1,30 +1,3 @@
-//! Archive + pull-back (#102, umbrella spec #57 Family 6, ADR-0007/0008):
-//! the Model moves between a Node and its Storage box, riding the box's
-//! SSH key — push = archive, pull = pull-back, one credential both ways.
-//!
-//! The Node-side engine: the automatic loop archives least-recently-used
-//! Models (the #98 ledger's order) until the one enabled bound is
-//! satisfied; every move is logged and notified. The transfer rides the
-//! box key (private half in the Node's 0600 store) over the #64 client
-//! posture; the box side is a forced-command endpoint
-//! (`home-lab-monitor archive-receive`, ADR-0007's box-key lifecycle)
-//! with a closed op allowlist: `receive` (archive push — sha256 verified
-//! on arrival), `send` (pull-back — the same credential, ADR-0007), and
-//! `cleanup_delete`. The endpoint is the box-key's only inbound surface:
-//! the forced-command line wraps the key with `restrict` + no
-//! forwarding, and the endpoint refuses every other op.
-//!
-//! sha256 is the integrity contract in both directions: the pusher
-//! hashes before the push, the box verifies on arrival; the puller
-//! verifies the streamed bytes against the box's header hash. A local
-//! copy is deleted only after the box confirms the verified arrival —
-//! archiving is a move, never a speculative delete.
-//!
-//! Transport follows the #64/#93 precedent: the system `ssh` client as a
-//! subprocess (named-dependencies constraint), the envelope on stdin,
-//! the verdict on stdout — file bytes ride stdin/stdout after the
-//! envelope line, never argv.
-
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -43,56 +16,30 @@ use crate::dispatcher::HubDispatcher;
 use crate::ssh::{self, SshError, SshTarget};
 use crate::store::Store;
 
-/// The fixed remote command for one box-key transfer session (#102):
-/// with the `command=` forced-command line installed
-/// ([`crate::storage_box::box_authorized_line`]) sshd runs the endpoint
-/// and ignores this; without it, the binary must be on the box SSH
-/// user's PATH (the [`crate::dispatcher::DISPATCHER_COMMAND`] precedent).
 pub const BOX_TRANSFER_COMMAND: &str = "home-lab-monitor archive-receive";
 
-/// Maximum envelope line (bytes): op + model name + hashes + size —
-/// small; the file bytes ride after it, uncapped by this.
 const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 
-/// Why an archive/pull-back operation failed. Messages carry names,
-/// paths, and output-encoded remote output — never key material.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
-    /// The ssh store, a validation boundary, or the transport failed.
     #[error(transparent)]
     Ssh(#[from] SshError),
-    /// Filesystem failure at a local path.
     #[error("io at {path}: {source}")]
-    Io {
-        /// Path the OS failed on.
-        path: PathBuf,
-        /// Underlying OS error.
-        source: io::Error,
-    },
-    /// A trust-boundary validation refused the input.
+    Io { path: PathBuf, source: io::Error },
     #[error("validation: {0}")]
     Validation(String),
-    /// sha256 on arrival did not match — the move is refused.
     #[error("integrity: {model}: expected {expected}, arrived {actual}")]
     Integrity {
-        /// The model whose bytes failed verification.
         model: String,
-        /// The hash the sender/box expected.
         expected: String,
-        /// The hash the arriving bytes produced.
         actual: String,
     },
-    /// This Node is not set up for the transfer (no box designated, no
-    /// box key, no pinned host keys).
     #[error("unconfigured: {0}")]
     Unconfigured(String),
-    /// The far side refused the operation.
     #[error("refused: {0}")]
     Refused(String),
-    /// The local store failed.
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
-    /// The secrets store failed.
     #[error(transparent)]
     Secret(#[from] crate::secrets::SecretError),
 }
@@ -107,8 +54,6 @@ impl ArchiveError {
 }
 
 impl From<crate::dispatcher::NodeError> for ArchiveError {
-    /// The trust-boundary errors ([`crate::dispatcher::validate_model_name`],
-    /// `resolve_under`) ride the archive's validation/refusal variants.
     fn from(e: crate::dispatcher::NodeError) -> Self {
         match e {
             crate::dispatcher::NodeError::Validation(reason) => Self::Validation(reason),
@@ -117,57 +62,34 @@ impl From<crate::dispatcher::NodeError> for ArchiveError {
     }
 }
 
-/// The verdict of one transfer: the verified sha256 + byte count.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferReceipt {
-    /// The sha256 both sides verified (hex, lowercase).
     pub sha256: String,
-    /// The bytes moved.
     pub bytes: u64,
 }
 
-/// One completed archive move (logged + notified per move, spec #57).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchiveMove {
-    /// The model that moved.
     pub model: String,
-    /// Its bytes.
     pub bytes: u64,
-    /// The sha256 verified on arrival at the box.
     pub sha256: String,
 }
 
-/// One pull-back's report: `pulled: false` when the model was already
-/// on the Node's disk (the load composition's no-op path).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PullBackReport {
-    /// True when bytes actually crossed from the box.
     pub pulled: bool,
-    /// The bytes pulled.
     pub bytes: u64,
-    /// The sha256 verified on arrival at the Node.
     pub sha256: String,
-    /// Wall-clock seconds the pull took.
     pub duration_s: f64,
 }
 
-/// Disk usage of the filesystem holding `probe` (the df triple).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiskUsage {
-    /// Total bytes.
     pub total_bytes: u64,
-    /// Used bytes.
     pub used_bytes: u64,
-    /// Free bytes.
     pub free_bytes: u64,
 }
 
-/// The filesystem usage at `probe`: one `df -P -k` invocation — the same
-/// call the Dispatcher's df verb makes (#72); the archive bound reads
-/// the used side of it.
-///
-/// # Errors
-/// [`ArchiveError::Io`] when df cannot run or its output is unexpected.
 pub fn df_usage(probe: &Path) -> Result<DiskUsage, ArchiveError> {
     let out = Command::new("df")
         .args(["-P", "-k"])
@@ -201,11 +123,6 @@ pub fn df_usage(probe: &Path) -> Result<DiskUsage, ArchiveError> {
     })
 }
 
-/// Whether the bound is satisfied: the used side of the disk is at or
-/// below the one enabled bound — pct compares percent used, GB compares
-/// used bytes against `gb * 1e9` (decimal GB, the df convention). A
-/// filesystem with no total reads satisfied — archiving never fires on
-/// unknown capacity.
 pub fn bound_satisfied(usage: &DiskUsage, bound: &ArchiveBound) -> bool {
     match bound {
         ArchiveBound::Pct(pct) => {
@@ -219,11 +136,6 @@ pub fn bound_satisfied(usage: &DiskUsage, bound: &ArchiveBound) -> bool {
     }
 }
 
-/// The archive candidates, least-recently-used first (spec #57 §Archive,
-/// #98's ledger): the ledger's LRU order filtered to what is on disk;
-/// models the ledger does not know ride after it, name-ordered — absence
-/// is not "never used" (vLLM/SGLang do not feed the ledger, #98's
-/// future-work note), so they never jump the queue.
 pub fn lru_candidates(ledger: &[(String, f64)], on_disk: &[(String, u64)]) -> Vec<String> {
     let on_disk_names: HashSet<&str> = on_disk.iter().map(|(name, _)| name.as_str()).collect();
     let mut out: Vec<String> = ledger
@@ -242,23 +154,14 @@ pub fn lru_candidates(ledger: &[(String, f64)], on_disk: &[(String, u64)]) -> Ve
     out
 }
 
-/// The Node→box transfer client: one ssh session per operation over the
-/// #64 posture, riding the box key (the Node's 0600 store file as the
-/// `-i` identity — key material never crosses memory or argv) + the
-/// pinned box host keys. The forced-command endpoint decides the verdict
-/// (the response line); the ssh exit code is the fallback when no line
-/// arrives.
 pub struct BoxTransfer {
     target: SshTarget,
     identity: PathBuf,
     known_hosts: PathBuf,
-    /// Test seam (the #93 `sftp_bin` pattern): override the system ssh
-    /// client with a stub resolved by absolute path.
     ssh_bin: Option<PathBuf>,
 }
 
 impl BoxTransfer {
-    /// Transfer at explicit stores — the test seam.
     pub fn new(target: SshTarget, identity: PathBuf, known_hosts: PathBuf) -> Self {
         Self {
             target,
@@ -268,20 +171,11 @@ impl BoxTransfer {
         }
     }
 
-    /// Test seam (the #93 stub pattern): resolve the system ssh client
-    /// through a stub script by absolute path.
     pub fn with_ssh_bin(mut self, bin: PathBuf) -> Self {
         self.ssh_bin = Some(bin);
         self
     }
 
-    /// Transfer from the Node's designation ([archive] box fields): the
-    /// identity is the box key's 0600 store file, the host keys the
-    /// Node-side pin under `<config>/ssh/known_hosts/<box-node>`.
-    ///
-    /// # Errors
-    /// [`ArchiveError::Unconfigured`] when the box key or the pinned
-    /// host keys are absent, or the platform provides no config dir.
     pub fn from_config(box_target: &SshTarget) -> Result<Self, ArchiveError> {
         ssh::validate_target(box_target)?;
         let secrets = crate::secrets::NodeSecrets::open_default()?;
@@ -304,13 +198,6 @@ impl BoxTransfer {
         Ok(Self::new(box_target.clone(), identity, known_hosts))
     }
 
-    /// Push one model to the box (archive direction): hash the local
-    /// file, send the envelope + bytes, and read the box's arrival
-    /// verdict (sha256 verified there, spec #57 §Transfer).
-    ///
-    /// # Errors
-    /// As [`BoxTransfer::from_config`], plus transport failure, a local
-    /// read failure, or the box's refusal (integrity included).
     pub fn receive_file(&self, model: &str, local: &Path) -> Result<TransferReceipt, ArchiveError> {
         let (sha256, bytes) = sha256_file(local)?;
         let envelope = json!({
@@ -352,14 +239,6 @@ impl BoxTransfer {
         }
     }
 
-    /// Pull one model back from the box (pull-back direction, ADR-0007:
-    /// the same credential): read the box's header (sha256 + size), then
-    /// stream the bytes into `dest`, verifying the sha256 on arrival —
-    /// a mismatch removes `dest` and refuses.
-    ///
-    /// # Errors
-    /// As [`BoxTransfer::receive_file`], plus the arrival integrity
-    /// failure ([`ArchiveError::Integrity`]).
     pub fn send_to(&self, model: &str, dest: &Path) -> Result<TransferReceipt, ArchiveError> {
         let envelope = json!({ "op": "send", "model": model });
         let mut child = self.spawn()?;
@@ -462,12 +341,6 @@ impl BoxTransfer {
         })
     }
 
-    /// Ask the box to delete one archived model (the box-key cleanup
-    /// path of the box-full flow; the Hub-driven path is the
-    /// `box-cleanup-delete` Dispatcher verb).
-    ///
-    /// # Errors
-    /// As [`BoxTransfer::receive_file`].
     pub fn cleanup_delete(&self, model: &str) -> Result<(), ArchiveError> {
         let envelope = json!({ "op": "cleanup_delete", "model": model });
         let mut child = self.spawn()?;
@@ -495,9 +368,6 @@ impl BoxTransfer {
         }
     }
 
-    /// One ssh session: the #64 posture with the box-key identity and
-    /// the pinned box host keys, the fixed endpoint command (ignored
-    /// under the forced-command wrap, the PATH fallback without it).
     fn spawn(&self) -> Result<std::process::Child, ArchiveError> {
         ssh::validate_target(&self.target)?;
         if !self.identity.is_file() {
@@ -528,9 +398,6 @@ impl BoxTransfer {
             .map_err(|source| ArchiveError::Ssh(SshError::Process { source }))
     }
 
-    /// Read the one verdict line and reap the session: an empty line
-    /// means the session produced nothing — the exit code carries the
-    /// verdict. Takes the child by value: this method owns the session.
     fn read_verdict(&self, mut child: std::process::Child) -> Result<Value, ArchiveError> {
         let mut stdout = child
             .stdout
@@ -564,15 +431,6 @@ fn fs_remove_file(path: &Path) -> io::Result<()> {
     std::fs::remove_file(path)
 }
 
-/// The box-side endpoint: read one request envelope from stdin, serve
-/// one operation, write the verdict line (and, for `send`, the bytes
-/// after the header line) to stdout.
-///
-/// stdout is the protocol channel — no logging subscriber is installed
-/// in this mode (the [`crate::dispatcher::cmd_dispatcher`] precedent).
-///
-/// # Errors
-/// Stdin read failure, an oversized envelope, or a stdout write failure.
 pub fn cmd_archive_receive() -> Result<(), Box<dyn std::error::Error>> {
     let mut stdin = io::stdin();
     let envelope_line = match read_line_capped(&mut stdin, MAX_ENVELOPE_BYTES) {
@@ -617,11 +475,6 @@ pub fn cmd_archive_receive() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Serve one transfer envelope against `archive_dir`: read the payload
-/// from `payload` (the bytes after the envelope line), write the verdict
-/// to `out`. Protocol-level refusals are verdict lines (`ok: false`) —
-/// `Err` carries only a stdout write failure. The op allowlist is closed:
-/// anything else is refused (ADR-0007's box-key scope).
 pub fn serve_transfer(
     envelope: &Value,
     archive_dir: &Path,
@@ -632,7 +485,6 @@ pub fn serve_transfer(
     let model = envelope.get("model").and_then(Value::as_str).unwrap_or("");
     let result = match op {
         "receive" => serve_receive(envelope, model, archive_dir, payload).map(Some),
-        // send writes its own header line (the bytes ride after it).
         "send" => serve_send(model, archive_dir, out).map(|()| None),
         "cleanup_delete" => serve_cleanup_delete(model, archive_dir)
             .map(|()| Some(json!({"ok": true, "deleted": model}))),
@@ -647,9 +499,6 @@ pub fn serve_transfer(
     }
 }
 
-/// `receive`: stream the payload into a temp file under the archive dir,
-/// verify the sha256 on arrival (spec #57 §Transfer), and atomically
-/// move it into place. A mismatch refuses and leaves nothing behind.
 fn serve_receive(
     envelope: &Value,
     model: &str,
@@ -722,9 +571,6 @@ fn serve_receive(
     Ok(json!({"ok": true, "sha256": expected, "bytes": bytes}))
 }
 
-/// `send`: the box streams one archived model — hash pass, header line,
-/// stream pass. The client verifies the sha256 on its arrival (ADR-0007:
-/// pull-back rides the same credential).
 fn serve_send(model: &str, archive_dir: &Path, out: &mut dyn Write) -> Result<(), ArchiveError> {
     crate::dispatcher::validate_model_name(model)?;
     let src = crate::dispatcher::resolve_under(archive_dir, model)?;
@@ -743,10 +589,6 @@ fn serve_send(model: &str, archive_dir: &Path, out: &mut dyn Write) -> Result<()
     out.flush().map_err(|source| ArchiveError::io(&src, source))
 }
 
-/// `cleanup_delete`: remove one archived model on the box — the
-/// box-key path of the box-full flow (the Hub-driven path is the
-/// `box-cleanup-delete` Dispatcher verb; deletion exists on the box
-/// only, spec #57).
 fn serve_cleanup_delete(model: &str, archive_dir: &Path) -> Result<(), ArchiveError> {
     crate::dispatcher::validate_model_name(model)?;
     let path = crate::dispatcher::resolve_under(archive_dir, model)?;
@@ -754,8 +596,6 @@ fn serve_cleanup_delete(model: &str, archive_dir: &Path) -> Result<(), ArchiveEr
     Ok(())
 }
 
-/// Read one `\n`-terminated line, capped: a byte-at-a-time read over the
-/// buffered stdin (the envelope is small; the file bytes ride after).
 fn read_line_capped(
     reader: &mut impl Read,
     cap: usize,
@@ -777,7 +617,6 @@ fn read_line_capped(
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Write one JSON line + flush.
 fn write_line(out: &mut dyn Write, value: &Value) -> Result<(), ArchiveError> {
     let mut line = serde_json::to_vec(value)
         .map_err(|e| ArchiveError::Refused(format!("verdict serialization: {e}")))?;
@@ -790,7 +629,6 @@ fn write_line(out: &mut dyn Write, value: &Value) -> Result<(), ArchiveError> {
         })
 }
 
-/// The streaming sha256 + byte count of a file.
 fn sha256_file(path: &Path) -> Result<(String, u64), ArchiveError> {
     let mut file = File::open(path).map_err(|source| ArchiveError::io(path, source))?;
     let mut hasher = Sha256::new();
@@ -809,8 +647,6 @@ fn sha256_file(path: &Path) -> Result<(String, u64), ArchiveError> {
     Ok((hex_sha256(&hasher.finalize()), bytes))
 }
 
-/// Lowercase hex of digest bytes — the [`crate::dispatcher::sha256_hex`]
-/// convention, without re-hashing (the input IS the digest).
 fn hex_sha256(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -821,15 +657,6 @@ fn hex_sha256(bytes: &[u8]) -> String {
     out
 }
 
-/// One automatic archive cycle (#102): while the disk crosses the bound
-/// and candidates remain, move the least-recently-used Model to the box
-/// (LRU-first, #98's ledger) — every move logged + notified. The loop
-/// stops on a transport/integrity failure (the next interval retries)
-/// and skips a model name the trust boundary refuses.
-///
-/// # Errors
-/// [`ArchiveError::Store`] on a ledger read failure; the first move's
-/// failure when it is not a validation skip.
 pub fn archive_until_satisfied(
     store: &Store,
     models_dir: &Path,
@@ -878,9 +705,6 @@ pub fn archive_until_satisfied(
     Ok(moves)
 }
 
-/// The models-dir inventory (names relative to the dir + byte sizes) —
-/// the archive candidates' source, the Dispatcher `list` walk
-/// ([`crate::dispatcher::collect_models`]).
 fn on_disk_models(models_dir: &Path) -> Result<Vec<(String, u64)>, ArchiveError> {
     let mut values = Vec::new();
     crate::dispatcher::collect_models(models_dir, models_dir, &mut values)
@@ -896,14 +720,6 @@ fn on_disk_models(models_dir: &Path) -> Result<Vec<(String, u64)>, ArchiveError>
         .collect())
 }
 
-/// One archive move (#102): validate the name, push the model over the
-/// box credential (sha256 verified on arrival at the box), and delete
-/// the local copy only after the verified arrival — archiving is a move
-/// (spec #57 §Archive), never a speculative delete.
-///
-/// # Errors
-/// [`ArchiveError::Validation`] on a refused name, or the transfer's
-/// failure modes.
 pub fn archive_model(
     transfer: &BoxTransfer,
     models_dir: &Path,
@@ -925,14 +741,6 @@ pub fn archive_model(
     })
 }
 
-/// One pull-back (#102): a model already on disk is a no-op ok (the
-/// load composition's fast path); otherwise the box streams it over the
-/// box credential, the sha256 is verified on arrival at the Node, and
-/// the file lands atomically in the models dir.
-///
-/// # Errors
-/// [`ArchiveError::Validation`] on a refused name, the transfer's
-/// failure modes, or the arrival integrity failure.
 pub fn pull_back(
     transfer: &BoxTransfer,
     models_dir: &Path,
@@ -971,10 +779,6 @@ pub fn pull_back(
     }
 }
 
-/// Spawn the automatic archive loop (#102): inert unless `[archive]`
-/// designates a box AND the box key + pinned host keys are provisioned
-/// on this Node ("only when a Storage box is configured", spec #57).
-/// One cycle per `tick_s` — the Node's heartbeat.
 pub fn spawn_auto(cfg: &config::Config, store: Arc<Store>, delivery: Option<Arc<Delivery>>) {
     let Some(box_target) = cfg.archive.box_target() else {
         tracing::info!("archive loop inert: no storage box designated ([archive])");
@@ -1017,20 +821,11 @@ pub fn spawn_auto(cfg: &config::Config, store: Arc<Store>, delivery: Option<Arc<
     tracing::info!(node = %box_target.node, "archive loop armed");
 }
 
-/// Hub-side load composition (#102 AC2): loading a Model pull-backs
-/// first — the `pull-back` verb is idempotent (a model already on the
-/// Node's disk is a no-op ok) — then loads. Progress: the pull-back's
-/// report (bytes, sha256, duration) rides the response for the UI
-/// (#106 renders it); the one-session protocol carries no mid-stream
-/// progress (docs/future-work.md).
 pub struct ModelLoads<D: NodeVerbs = HubDispatcher> {
     verbs: D,
 }
 
 impl ModelLoads<crate::audit::AuditedVerbs<HubDispatcher>> {
-    /// Store rooted at `base` (the platform config dir, like
-    /// [`HubDispatcher`]); `audit_store` is the Hub store the audit rows
-    /// ride (#82 — every invocation records as [`Surface::HubUi`]).
     pub fn open(base: &Path, audit_store: Arc<Store>) -> Self {
         use crate::audit::{AuditedVerbs, Surface};
         Self {
@@ -1040,18 +835,10 @@ impl ModelLoads<crate::audit::AuditedVerbs<HubDispatcher>> {
 }
 
 impl<D: NodeVerbs> ModelLoads<D> {
-    /// Composition over an explicit verb seam — the test seam.
     pub fn with_verbs(verbs: D) -> Self {
         Self { verbs }
     }
 
-    /// Pull-back first, then load: the archived model returns to the
-    /// Node (sha256-verified) before the Engine loads it.
-    ///
-    /// # Errors
-    /// [`crate::dispatcher::DispError`] from either verb session — a
-    /// pull-back refusal stops the load (the model is nowhere to load
-    /// from).
     pub fn load(
         &self,
         target: &SshTarget,
@@ -1077,12 +864,6 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Mutex;
 
-    // --- stub ssh (the #93 fake_box precedent) --------------------------
-
-    /// The stub ssh client: ignores argv, serves one envelope from stdin
-    /// against an embedded box root. It emulates the endpoint's framing
-    /// (envelope line in, verdict line + bytes out); the sha256
-    /// verification rides [`serve_transfer`]'s own tests.
     fn fake_ssh(dir: &Path, truncate: bool) -> PathBuf {
         let root = dir.join("box");
         std::fs::create_dir_all(&root).expect("box root");
@@ -1137,9 +918,6 @@ esac
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod stub");
         }
-        // Warm the just-written script: the real exec rides production
-        // `BoxTransfer::spawn` — a transient ETXTBSY on the
-        // write-then-exec would panic the pull assertions (#57 review).
         crate::testutil::warm_script(&path);
         path
     }
@@ -1152,15 +930,12 @@ esac
         }
     }
 
-    /// A transfer wired to the stub ssh + stub identity/pin files.
     fn transfer(dir: &Path, truncate: bool) -> BoxTransfer {
         std::fs::write(dir.join("identity"), b"stub identity").expect("identity");
         std::fs::write(dir.join("known_hosts"), b"stub pin").expect("pin");
         BoxTransfer::new(target(), dir.join("identity"), dir.join("known_hosts"))
             .with_ssh_bin(fake_ssh(dir, truncate))
     }
-
-    // --- the box-key endpoint (serve_transfer) --------------------------
 
     #[test]
     fn receive_verifies_sha256_on_arrival() {
@@ -1190,7 +965,6 @@ esac
             std::fs::read(archive.join("org/m1")).expect("landed"),
             payload
         );
-        // A corrupted arrival refuses and leaves nothing behind.
         let bad = json!({
             "op": "receive",
             "model": "org/m2",
@@ -1215,13 +989,11 @@ esac
     fn the_op_allowlist_is_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let archive = dir.path().join("archive");
-        // Unknown op: refused (ADR-0007's box-key scope).
         let env = json!({"op": "shell", "model": "m1"});
         let mut out = Vec::new();
         serve_transfer(&env, &archive, &mut Cursor::new(&b""[..]), &mut out).expect("serve");
         let verdict: Value = serde_json::from_slice(&out).expect("verdict");
         assert_eq!(verdict["ok"], json!(false));
-        // Bad model charset: refused at the trust boundary.
         let env = json!({"op": "cleanup_delete", "model": "../escape"});
         let mut out = Vec::new();
         serve_transfer(&env, &archive, &mut Cursor::new(&b""[..]), &mut out).expect("serve");
@@ -1248,15 +1020,12 @@ esac
         );
         assert_eq!(header["size_bytes"], json!(11));
         assert_eq!(bytes, "model bytes");
-        // A missing model refuses.
         let env = json!({"op": "send", "model": "gone"});
         let mut out = Vec::new();
         serve_transfer(&env, &archive, &mut Cursor::new(&b""[..]), &mut out).expect("serve");
         let verdict: Value = serde_json::from_slice(&out).expect("verdict");
         assert_eq!(verdict["ok"], json!(false));
     }
-
-    // --- the Node-side transfer client ----------------------------------
 
     #[test]
     fn receive_file_rides_the_box_credential() {
@@ -1280,7 +1049,6 @@ esac
         std::fs::write(dir.path().join("box/m1"), b"x").expect("write");
         t.cleanup_delete("m1").expect("cleanup");
         assert!(!dir.path().join("box/m1").exists());
-        // The missing row refuses.
         let err = t.cleanup_delete("m1").expect_err("refused");
         assert!(matches!(err, ArchiveError::Refused(_)), "{err}");
     }
@@ -1297,8 +1065,6 @@ esac
         assert!(matches!(err, ArchiveError::Unconfigured(_)), "{err}");
     }
 
-    // --- the engine ------------------------------------------------------
-
     #[test]
     fn lru_order_puts_ledger_absent_models_last() {
         let ledger = vec![("m1".to_owned(), 100.0), ("m2".to_owned(), 200.0)];
@@ -1308,7 +1074,6 @@ esac
             ("m2".to_owned(), 200u64),
         ];
         assert_eq!(lru_candidates(&ledger, &on_disk), vec!["m1", "m2", "m3"]);
-        // Ledger rows for models no longer on disk drop out.
         let ledger = vec![("m2".to_owned(), 1.0), ("gone".to_owned(), 2.0)];
         assert_eq!(lru_candidates(&ledger, &on_disk), vec!["m2", "m1", "m3"]);
     }
@@ -1322,14 +1087,12 @@ esac
         };
         assert!(bound_satisfied(&usage, &ArchiveBound::Pct(85.0)));
         assert!(!bound_satisfied(&usage, &ArchiveBound::Pct(84.9)));
-        // Unknown capacity never fires the loop.
         let usage = DiskUsage {
             total_bytes: 0,
             used_bytes: 0,
             free_bytes: 0,
         };
         assert!(bound_satisfied(&usage, &ArchiveBound::Pct(85.0)));
-        // GB compares used bytes against the decimal-GB threshold.
         let usage = DiskUsage {
             total_bytes: 10,
             used_bytes: 1_000_000_000,
@@ -1362,13 +1125,11 @@ esac
         let moved = archive_model(&t, &models, "m1").expect("archive");
         assert_eq!(moved.model, "m1");
         assert_eq!(moved.bytes, 11);
-        // The local copy is gone only after the box confirmed arrival.
         assert!(!models.join("m1").exists());
         assert_eq!(
             std::fs::read(dir.path().join("box/m1")).expect("box file"),
             b"model bytes"
         );
-        // A missing local model refuses; a bad name refuses at the boundary.
         let err = archive_model(&t, &models, "m1").expect_err("refused");
         assert!(matches!(err, ArchiveError::Refused(_)), "{err}");
         let err = archive_model(&t, &models, "../escape").expect_err("validation");
@@ -1383,13 +1144,11 @@ esac
         std::fs::write(dir.path().join("box/m2"), b"model bytes").expect("write");
         let models = dir.path().join("models");
         std::fs::create_dir_all(&models).expect("models");
-        // An on-disk model is a no-op ok — the load composition's fast path.
         std::fs::write(models.join("m3"), b"here").expect("write");
         let t = transfer(dir.path(), false);
         let report = pull_back(&t, &models, "m3").expect("noop");
         assert!(!report.pulled);
         assert_eq!(std::fs::read(models.join("m3")).expect("file"), b"here");
-        // The pull-back lands the verified bytes.
         let report = pull_back(&t, &models, "m1").expect("pull");
         assert!(report.pulled);
         assert_eq!(
@@ -1397,7 +1156,6 @@ esac
             b"model bytes"
         );
         assert_eq!(report.bytes, 11);
-        // A truncated stream refuses: nothing lands, no part left behind.
         let tt = transfer(dir.path(), true);
         let err = pull_back(&tt, &models, "m2").expect_err("truncated");
         assert!(matches!(err, ArchiveError::Integrity { .. }), "{err}");
@@ -1421,11 +1179,9 @@ esac
         store
             .record_model_usage(&["m2".to_owned()], 200.0)
             .expect("ledger");
-        // A bound the real disk never satisfies: the loop runs to exhaustion.
         let bound = ArchiveBound::Pct(0.0000001);
         let t = transfer(dir.path(), false);
         let moves = archive_until_satisfied(&store, &models, &t, &bound, None).expect("cycle");
-        // LRU-first: the ledger knows m1, m2; m3 (ledger-absent) rides last.
         let order: Vec<&str> = moves.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(order, vec!["m1", "m2", "m3"]);
         assert!(std::fs::read_dir(&models).expect("dir").next().is_none());
@@ -1436,7 +1192,6 @@ esac
 
     #[test]
     fn every_move_notifies() {
-        // The webhook endpoint: a local listener collecting POST bodies.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let received = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1485,14 +1240,11 @@ esac
         let moves =
             archive_until_satisfied(&store, &models, &t, &bound, Some(&delivery)).expect("cycle");
         assert_eq!(moves.len(), 1);
-        // One notify per move: the webhook body carries the move.
         let bodies = received.lock().expect("lock");
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         assert!(bodies[0].contains("\"kind\":\"archive\""), "{}", bodies[0]);
         assert!(bodies[0].contains("\"model\":\"m1\""), "{}", bodies[0]);
     }
-
-    // --- the Hub-side load composition -----------------------------------
 
     struct FakeNode {
         calls: Arc<Mutex<Vec<(String, Args)>>>,

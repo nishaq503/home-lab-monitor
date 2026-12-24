@@ -1,35 +1,13 @@
-//! Owner/attach startup decision for the desktop shell (ticket #18,
-//! spec #13 "Serving and residency").
-//!
-//! The configured dashboard port doubles as the instance lock: the
-//! desktop shell probes it before starting any backend. A running
-//! headless CLI (or any other listener) holding the port wins — the
-//! shell attaches instead of colliding; a free port means the shell
-//! owns the backend for this machine.
-
 use std::io::ErrorKind;
 use std::net::TcpListener;
 
-/// Which backend the desktop shell starts: [`InstanceMode::Owner`]
-/// binds and serves in-process; [`InstanceMode::Attach`] skips server
-/// and poller and points the window at the running instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceMode {
-    /// Port is free: this process binds, serves, and polls.
     Owner,
-    /// Port is held by a running monitor: attach its URL, start nothing.
+
     Attach,
 }
 
-/// Probe the configured dashboard port: bind succeeds → [`InstanceMode::Owner`],
-/// address in use → [`InstanceMode::Attach`]. The probe listener is dropped
-/// before the caller binds for real; the race window is microseconds on a
-/// single-user machine, and a stolen port in between fails the owner bind
-/// loudly (same contract as [`crate::server::Server::bind`]).
-///
-/// # Errors
-/// Propagates bind failures that are not address-in-use — e.g. an
-/// unparseable host — so startup fails loudly instead of misrouting.
 pub fn probe(host: &str, port: u16) -> Result<InstanceMode, std::io::Error> {
     match TcpListener::bind((host, port)) {
         Ok(listener) => {
@@ -41,9 +19,6 @@ pub fn probe(host: &str, port: u16) -> Result<InstanceMode, std::io::Error> {
     }
 }
 
-/// URL the dashboard window loads. Wildcard bind addresses become
-/// loopback — the window is always on this machine — and IPv6 literals
-/// get brackets; real hosts pass through unchanged.
 pub fn window_url(host: &str, port: u16) -> String {
     let authority = match host {
         "0.0.0.0" => "127.0.0.1".to_string(),
@@ -71,10 +46,6 @@ mod tests {
 
     #[test]
     fn probe_reports_owner_when_port_is_free() {
-        // Ephemeral-port race: any socket creation on the machine can
-        // take the port in the window between the drop and the probe —
-        // retry over fresh ephemeral ports (bounded) instead of
-        // flaking (#57 review).
         for _ in 0..5 {
             let holder = TcpListener::bind("127.0.0.1:0").expect("hold a port");
             let port = holder.local_addr().expect("holder addr").port();

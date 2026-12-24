@@ -1,2 +1,1 @@
-# yaml-language-server: $schema=https://skills.sh/schemas/config.json
 { agents: { exclude: [claude-code] } }

@@ -1,28 +1,3 @@
-//! Rule engine (spec #57 Family 2, ADR-0006): the backend evaluates the
-//! umbrella's **11 signals** every poll pass — headless, no Tauri — and
-//! turns a sustained breach into an **Alert** on the four-tier vocabulary
-//! OK / CAREFUL / WARNING / CRITICAL. CAREFUL ≈ today's dashboard `warn`,
-//! WARNING ≈ today's `bad`; CRITICAL is the new top tier (engine-down,
-//! saturation, per-rule crit stops).
-//!
-//! Per-rule config lives in `[alerts.<rule>]` (config.rs parses it into
-//! [`AlertsConfig`]); direction (high-is-bad vs floor) is fixed per rule
-//! and the defaults reproduce the dashboard's former `THRESH` stops, so a
-//! default install alerts exactly where the tiles used to colour. A breach
-//! must hold its rule's `hold_s` before it opens an Alert (sustained
-//! gauges and engine-down); delta and correlation rules open on the event
-//! and auto-resolve `hold_s` after the last one. Alerts persist in the
-//! `alerts` table (store.rs) with `resolved_at` + duration and join prune.
-//! Open/resolve events ride [`crate::delivery`] when the process wires
-//! one (#95) — tier routing, suppression, and the dead-man ping live there.
-//!
-//! The engine is per-Engine: each [`crate::collector::EnginePoller`] owns
-//! one and drives it after every pass, so engine-down and the gauge /
-//! delta signals key the Engine that produced them. Turns are Basalt-only
-//! (no engine column, ADR-0005), so the TTFT signal reads the Node's
-//! request ring regardless of which Engine is evaluated — exact for the
-//! common single-Engine config, a documented limitation otherwise.
-
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -32,35 +7,20 @@ use serde_json::{Value, json};
 use crate::delivery::{AlertEvent, Delivery};
 use crate::store::{Store, Tick, Turn, counter_deltas};
 
-/// Rolling window the tok/s dip rule compares against, in seconds: the
-/// "rolling 5-min median" of decode tok/s.
 const TOK_DIP_WINDOW_S: f64 = 300.0;
 
-/// GPU-utilisation colour stops. Util is *not* one of the 11 alert rules
-/// (it has no engine-down-style liveness and no sustained-breach semantics
-/// in the umbrella); it stays a dashboard-only colouring threshold, so the
-/// single-sourced `thresholds` payload carries it from here rather than a
-/// rule. Values mirror the dashboard's former `THRESH.util`.
 const UTIL_COLOR_STOPS: [Option<f64>; 3] = [Some(80.0), Some(95.0), None];
 
-/// The four-tier alert vocabulary (ADR-0006). Ordered: a higher variant
-/// is more severe. `Ok` is the absence of a breach, never stored on an
-/// Alert row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// No breach.
     Ok,
-    /// Lowest alert tier — the dashboard's former `warn`.
     Careful,
-    /// The dashboard's former `bad`.
     Warning,
-    /// New top tier: engine-down, saturation, or a rule's crit stop.
     Critical,
 }
 
 impl Tier {
-    /// Wire name (`ok` / `careful` / `warning` / `critical`).
     pub fn as_str(self) -> &'static str {
         match self {
             Tier::Ok => "ok",
@@ -71,48 +31,25 @@ impl Tier {
     }
 }
 
-/// Ladder direction, fixed per rule (spec #57): `High` breaches at or
-/// above a stop, `Floor` (a low-is-bad gauge such as the prefix cache) at
-/// or below it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
-    /// Value at/above the stop is bad.
     High,
-    /// Value at/below the stop is bad.
     Floor,
 }
 
-/// Static definition of one rule in the [`RULES`] registry: its name,
-/// direction, whether its tier is fixed (event rules) or read from the
-/// warn/bad/crit ladder, its default stops, and its default hold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RuleSpec {
-    /// Rule name — the `[alerts.<rule>]` TOML key and the wire name.
     pub name: &'static str,
-    /// Ladder direction; unused by fixed-tier event rules.
     pub direction: Direction,
-    /// `Some` for fixed-tier event rules (their tier never changes);
-    /// `None` for value ladders, which read warn/bad/crit.
     pub fixed_tier: Option<Tier>,
-    /// Opens on the event (delta / correlation) rather than gating on a
-    /// sustained hold: event rules fire when the breach is first seen and
-    /// auto-resolve `hold_s` after the last one.
     pub event: bool,
-    /// Default `warn` stop (CAREFUL), `None` when the rule has no ladder.
     pub default_warn: Option<f64>,
-    /// Default `bad` stop (WARNING).
     pub default_bad: Option<f64>,
-    /// Default `crit` stop (CRITICAL); `None` by default — CRITICAL is
-    /// opt-in per ladder rule and inherent for engine-down / saturation.
     pub default_crit: Option<f64>,
-    /// Default `hold_s`: 60 for engine-down, 30 elsewhere.
     pub default_hold_s: f64,
 }
 
-/// The 11-signal registry (spec #57 Family 2), in evaluation order. The
-/// names are the `[alerts.<rule>]` vocabulary; config.rs validates
-/// against them and [`AlertsConfig::default`] seeds from these stops.
 pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         name: "engine_down",
@@ -227,34 +164,21 @@ pub const RULES: &[RuleSpec] = &[
 ];
 
 impl RuleSpec {
-    /// The spec registered under `name`, if any — config.rs validates
-    /// `[alerts.<rule>]` keys against this.
     pub fn by_name(name: &str) -> Option<&'static RuleSpec> {
         RULES.iter().find(|spec| spec.name == name)
     }
 }
 
-/// One rule's resolved config: the `[alerts.<rule>]` section merged over
-/// its [`RuleSpec`] defaults. `warn`/`bad`/`crit` are ladder stops (a
-/// fixed-tier rule ignores them — its tier is inherent); `hold_s` gates
-/// the breach for sustained rules and bounds the episode for event rules.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleConfig {
-    /// Whether the rule evaluates at all; `false` resolves any open Alert
-    /// and skips evaluation.
     pub enabled: bool,
-    /// CAREFUL stop (ladder rules).
     pub warn: Option<f64>,
-    /// WARNING stop (ladder rules).
     pub bad: Option<f64>,
-    /// CRITICAL stop (ladder rules); `None` = no crit tier.
     pub crit: Option<f64>,
-    /// Sustained-hold duration (s) / event episode quiet window (s).
     pub hold_s: f64,
 }
 
 impl RuleConfig {
-    /// The spec's defaults as a config.
     pub fn from_spec(spec: &RuleSpec) -> Self {
         Self {
             enabled: true,
@@ -266,16 +190,12 @@ impl RuleConfig {
     }
 }
 
-/// The resolved config for all 11 rules, keyed by rule name. Seeded from
-/// [`RULES`] defaults; config.rs overlays `[alerts.<rule>]` sections.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AlertsConfig {
     rules: BTreeMap<String, RuleConfig>,
 }
 
 impl AlertsConfig {
-    /// Every rule at its [`RuleSpec`] default — the install that
-    /// reproduces the dashboard's former `THRESH` colouring.
     pub fn with_defaults() -> Self {
         let mut rules = BTreeMap::new();
         for spec in RULES {
@@ -284,19 +204,14 @@ impl AlertsConfig {
         Self { rules }
     }
 
-    /// One rule's config, if registered.
     pub fn get(&self, name: &str) -> Option<&RuleConfig> {
         self.rules.get(name)
     }
 
-    /// Override one rule's config (config.rs merge step).
     pub fn set(&mut self, name: String, config: RuleConfig) {
         self.rules.insert(name, config);
     }
 
-    /// The `rules` half of the snapshot `alerts` payload: each rule's
-    /// resolved config plus its fixed direction / tier metadata, so the
-    /// delivery (#95) and strip (#96) consumers read one source.
     pub fn rules_value(&self) -> Value {
         let mut map = serde_json::Map::with_capacity(RULES.len());
         for spec in RULES {
@@ -319,11 +234,6 @@ impl AlertsConfig {
         Value::Object(map)
     }
 
-    /// The `thresholds` half of the snapshot `alerts` payload: the
-    /// dashboard's former `THRESH` shape (`metric -> [warn, bad, crit]`)
-    /// derived from the ladder rules, so tile colouring and rule
-    /// evaluation share one source (spec #57 single-sourcing). `util` is
-    /// colouring-only (no rule) and rides from [`UTIL_COLOR_STOPS`].
     pub fn thresholds_value(&self) -> Value {
         let stops = |name: &str| match self.get(name) {
             Some(config) => json!([config.warn, config.bad, config.crit]),
@@ -340,9 +250,6 @@ impl AlertsConfig {
     }
 }
 
-/// Nearest-rank percentile matching the dashboard's `percentile()`: sort,
-/// index `floor(p/100 * n)` clamped to the last element. `None` for no
-/// samples.
 fn percentile(values: &[f64], p: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -353,7 +260,6 @@ fn percentile(values: &[f64], p: f64) -> Option<f64> {
     Some(sorted[index.min(sorted.len() - 1)])
 }
 
-/// Median of a slice (average of the two middle values when even).
 fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -368,8 +274,6 @@ fn median(values: &[f64]) -> Option<f64> {
     })
 }
 
-/// VRAM fill percent (`gpu_used / gpu_total * 100`), `None` when either
-/// side is missing.
 fn vram_pct(tick: &Tick) -> Option<f64> {
     match (tick.gpu_used, tick.gpu_total) {
         (Some(used), Some(total)) if total > 0.0 => Some(used / total * 100.0),
@@ -377,8 +281,6 @@ fn vram_pct(tick: &Tick) -> Option<f64> {
     }
 }
 
-/// KV fill percent (`kv_used / kv_capacity * 100`), `None` when either
-/// side is missing.
 fn kv_pct(tick: &Tick) -> Option<f64> {
     match (tick.kv_used, tick.kv_capacity) {
         (Some(used), Some(capacity)) if capacity > 0.0 => Some(used / capacity * 100.0),
@@ -386,9 +288,6 @@ fn kv_pct(tick: &Tick) -> Option<f64> {
     }
 }
 
-/// One rule's live hold state: when the current sustained breach began,
-/// the open Alert (if any), and — for event rules — the last breach time
-/// that bounds the episode.
 #[derive(Debug, Default)]
 struct HoldState {
     breach_since: Option<f64>,
@@ -396,40 +295,24 @@ struct HoldState {
     last_breach: Option<f64>,
 }
 
-/// An Alert this engine opened and has not yet resolved.
 #[derive(Debug)]
 struct OpenAlert {
     id: i64,
-    /// The episode's tier — resolutions ride only WARNING/CRITICAL (#95).
     tier: Tier,
 }
 
-/// The per-Engine rule evaluator. Owned by one [`crate::collector::EnginePoller`]
-/// (no shared mutable state across poll threads); drives the 11 signals
-/// after every pass and persists Alerts through the shared store. Store
-/// failures are logged and retried on the next pass — evaluation never
-/// fails the poll loop.
 pub struct RuleEngine {
     engine: String,
     config: AlertsConfig,
     store: Arc<Store>,
-    /// Alert delivery (#95): open/resolve events ride here when wired.
     delivery: Option<Arc<Delivery>>,
-    /// Previous pass's tick, the reset-safe delta baseline (#47).
     last_tick: Option<Tick>,
-    /// `(ts, decode_tok_s)` samples inside the rolling dip window.
     tok_window: VecDeque<(f64, f64)>,
-    /// Last time a preemption delta was seen (saturation correlation).
     last_preemption: Option<f64>,
     holds: BTreeMap<String, HoldState>,
 }
 
 impl RuleEngine {
-    /// A fresh engine for `engine` evaluating against `config`, persisting
-    /// through `store`, and delivering open/resolve events through
-    /// `delivery` when present (#95). No open state: the first pass
-    /// re-baselines deltas (all `None`) so a restart never counts a
-    /// counter from zero.
     pub fn new(
         engine: String,
         config: AlertsConfig,
@@ -448,10 +331,6 @@ impl RuleEngine {
         }
     }
 
-    /// Evaluate all 11 signals for one pass. `up` is the Engine's
-    /// post-pass liveness, `tick`/`turns` the harvest (both absent when
-    /// the pass failed), `now` the wall-clock second holds and timestamps
-    /// key on.
     pub fn evaluate(&mut self, up: bool, tick: Option<&Tick>, turns: &[Turn], now: f64) {
         let deltas: BTreeMap<&'static str, Option<f64>> = match tick {
             Some(tick) => counter_deltas(self.last_tick.as_ref(), tick),
@@ -475,8 +354,6 @@ impl RuleEngine {
                 continue;
             };
             if !config.enabled {
-                // A disabled rule resolves any Alert it had opened and
-                // stops evaluating — the condition is no longer watched.
                 self.resolve_open(spec.name, now);
                 self.holds.remove(spec.name);
                 continue;
@@ -489,8 +366,6 @@ impl RuleEngine {
         }
     }
 
-    /// The breach a rule signals this pass: `(tier, triggering value)`,
-    /// `None` when the rule is OK or its signal is absent.
     fn breach_for(
         &self,
         spec: &RuleSpec,
@@ -552,7 +427,6 @@ impl RuleEngine {
         }
     }
 
-    /// Advance one rule's hold state machine for this pass's breach.
     fn apply_hold(
         &mut self,
         spec: &RuleSpec,
@@ -561,10 +435,6 @@ impl RuleEngine {
         now: f64,
     ) {
         if spec.event {
-            // Event rule: open on the first breach, stay open while
-            // breaches recur, resolve once quiet for `hold_s`. The hold
-            // borrow is scoped so the store calls below don't conflict
-            // with it.
             match breach {
                 Some((tier, value)) => {
                     let needs_open = {
@@ -592,8 +462,6 @@ impl RuleEngine {
             }
             return;
         }
-        // Sustained rule: the breach must hold `hold_s` before the Alert
-        // opens; clearing it resolves the Alert and resets the hold.
         match breach {
             Some((tier, value)) => {
                 let needs_open = {
@@ -616,8 +484,6 @@ impl RuleEngine {
         }
     }
 
-    /// Persist an opened Alert; `None` on a store failure (logged, the
-    /// hold state stays un-opened so the next pass retries).
     fn open_alert(&self, rule: &str, tier: Tier, value: Option<f64>, now: f64) -> Option<i64> {
         match self
             .store
@@ -641,16 +507,11 @@ impl RuleEngine {
         }
     }
 
-    /// Resolve this rule's open Alert (if any) and clear the hold state.
     fn resolve_open(&mut self, rule: &str, now: f64) {
-        // The hold borrow is scoped so the delivery call below (an
-        // &self borrow) doesn't conflict with it; a failed resolve
-        // returns early with the Alert put back, cleanup skipped.
         let tier = {
             let hold = self.holds.entry(rule.to_owned()).or_default();
             let tier = if let Some(open) = hold.open.take() {
                 if let Err(e) = self.store.resolve_alert(open.id, now) {
-                    // Put it back: a failed resolve must not lose the Alert.
                     hold.open = Some(open);
                     tracing::warn!(engine = %self.engine, rule, "resolve alert: {e}");
                     return;
@@ -663,7 +524,6 @@ impl RuleEngine {
             hold.last_breach = None;
             tier
         };
-        // Resolutions ride only episodes that reached WARNING/CRITICAL (#95).
         if let Some(tier) = tier.filter(|t| *t >= Tier::Warning) {
             self.deliver(&AlertEvent {
                 tier,
@@ -676,8 +536,6 @@ impl RuleEngine {
         }
     }
 
-    /// Hand one event to the delivery layer (#95); inert when no
-    /// delivery is wired.
     fn deliver(&self, event: &AlertEvent) {
         if let Some(delivery) = &self.delivery {
             delivery.deliver(event);
@@ -685,9 +543,6 @@ impl RuleEngine {
     }
 }
 
-/// Ladder tier for `value` against the rule's stops: `High` breaches at
-/// or above, `Floor` at or below; the highest stop crossed wins. `None`
-/// when the value or every stop is absent.
 fn ladder(
     value: Option<f64>,
     config: &RuleConfig,
@@ -711,8 +566,6 @@ fn ladder(
     None
 }
 
-/// Event-rule breach: a positive delta (or correlation count) fires the
-/// rule's fixed tier with the delta as the recorded value.
 fn event(delta: Option<f64>, spec: &RuleSpec) -> Option<(Tier, Option<f64>)> {
     let tier = spec.fixed_tier?;
     let delta = delta?;
@@ -735,7 +588,6 @@ mod tests {
         RuleEngine::new("basalt".to_owned(), config, Arc::clone(&store), None)
     }
 
-    /// A tick with `ts` and the gauge fields a test sets by hand.
     fn tick(ts: f64) -> Tick {
         Tick {
             ts,
@@ -772,13 +624,10 @@ mod tests {
         let store = store();
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
-        // 65 °C is below the 70 warn stop: no breach, no Alert.
         let mut t = tick(100.0);
         t.gpu_temp = Some(65.0);
         eng.evaluate(true, Some(&t), &[], 100.0);
         assert!(ongoing(&store).is_empty());
-        // 72 crosses warn (CAREFUL), 82 crosses bad (WARNING): hold 30 s
-        // means neither opens before 130.
         t.gpu_temp = Some(72.0);
         eng.evaluate(true, Some(&t), &[], 101.0);
         t.gpu_temp = Some(82.0);
@@ -815,11 +664,9 @@ mod tests {
         let mut eng = engine(config, Arc::clone(&store));
         let mut t = tick(100.0);
         t.gpu_temp = Some(82.0);
-        // Breach starts at 100; 29 s in (129) it has not held 30 s.
         eng.evaluate(true, Some(&t), &[], 100.0);
         eng.evaluate(true, Some(&t), &[], 129.0);
         assert!(ongoing(&store).is_empty(), "29 s < 30 s hold");
-        // 31 s in it has.
         eng.evaluate(true, Some(&t), &[], 131.0);
         assert_eq!(ongoing(&store).len(), 1, "31 s >= 30 s hold");
     }
@@ -834,15 +681,12 @@ mod tests {
         eng.evaluate(true, Some(&t), &[], 100.0);
         eng.evaluate(true, Some(&t), &[], 131.0);
         assert_eq!(ongoing(&store).len(), 1);
-        // Temperature drops below the bad stop: the Alert resolves.
         t.gpu_temp = Some(50.0);
         eng.evaluate(true, Some(&t), &[], 140.0);
         assert!(ongoing(&store).is_empty(), "resolved on clear");
         let recent = store.recent_alerts(10).expect("recent");
         assert_eq!(recent.len(), 1);
         assert!(recent[0].resolved_at.is_some());
-        // Opened at 131 (the 30 s hold from the 100 breach elapsed), resolved
-        // at 140: the episode duration is 9 s.
         let duration = recent[0].resolved_at.expect("resolved") - recent[0].opened_at;
         assert!((duration - 9.0).abs() < 0.001, "duration {duration}");
     }
@@ -852,7 +696,6 @@ mod tests {
         let store = store();
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
-        // Down from 100; 59 s in (159) the 60 s hold has not elapsed.
         eng.evaluate(false, None, &[], 100.0);
         eng.evaluate(false, None, &[], 159.0);
         assert!(ongoing(&store).is_empty(), "59 s < 60 s hold");
@@ -861,7 +704,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].rule, "engine_down");
         assert_eq!(rows[0].tier, "critical");
-        // Back up: resolves.
         eng.evaluate(true, None, &[], 162.0);
         assert!(ongoing(&store).is_empty());
     }
@@ -872,12 +714,10 @@ mod tests {
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
         let mut t = tick(100.0);
-        // cache 65 is above the 60 warn stop: OK.
         t.cache_pct = Some(65.0);
         eng.evaluate(true, Some(&t), &[], 100.0);
         eng.evaluate(true, Some(&t), &[], 131.0);
         assert!(ongoing(&store).is_empty(), "65 > 60 warn floor");
-        // cache 35 is below the 40 bad stop: WARNING.
         t.cache_pct = Some(35.0);
         eng.evaluate(true, Some(&t), &[], 132.0);
         eng.evaluate(true, Some(&t), &[], 163.0);
@@ -911,7 +751,6 @@ mod tests {
         config.set("gpu_temp".to_owned(), gpu);
         let mut eng = engine(config, Arc::clone(&store));
         let mut t = tick(100.0);
-        // 76 crosses the overridden bad stop (75), not the default (80).
         t.gpu_temp = Some(76.0);
         eng.evaluate(true, Some(&t), &[], 100.0);
         eng.evaluate(true, Some(&t), &[], 131.0);
@@ -925,7 +764,6 @@ mod tests {
         let store = store();
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
-        // 100 turns at 2.5 s: p95 crosses the 2 s bad stop.
         let turns: Vec<Turn> = (0..100).map(|_| turn(2.5)).collect();
         eng.evaluate(true, Some(&tick(100.0)), &turns, 100.0);
         eng.evaluate(true, Some(&tick(131.0)), &turns, 131.0);
@@ -946,7 +784,6 @@ mod tests {
         let mut second = tick(101.0);
         second.preemptions_total = Some(7.0);
         second.uptime_s = Some(1001.0);
-        // First pass baselines (delta None); second sees delta 2 > 0.
         eng.evaluate(true, Some(&first), &[], 100.0);
         assert!(ongoing(&store).is_empty());
         eng.evaluate(true, Some(&second), &[], 101.0);
@@ -954,7 +791,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].rule, "preemptions");
         assert_eq!(rows[0].tier, "warning");
-        // Quiet for hold_s (30) with no new event: resolves.
         let mut quiet = tick(131.0);
         quiet.preemptions_total = Some(7.0);
         quiet.uptime_s = Some(1031.0);
@@ -971,8 +807,8 @@ mod tests {
         first.preemptions_total = Some(9.0);
         first.uptime_s = Some(1000.0);
         let mut restarted = tick(101.0);
-        restarted.preemptions_total = Some(2.0); // below previous …
-        restarted.uptime_s = Some(10.0); // … and uptime dropped: restart
+        restarted.preemptions_total = Some(2.0);
+        restarted.uptime_s = Some(10.0);
         eng.evaluate(true, Some(&first), &[], 100.0);
         eng.evaluate(true, Some(&restarted), &[], 101.0);
         assert!(
@@ -986,13 +822,11 @@ mod tests {
         let store = store();
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
-        // Steady 100 tok/s across the window …
         for ts in [10.0, 60.0, 120.0, 180.0, 240.0] {
             let mut t = tick(ts);
             t.decode_tok_s = Some(100.0);
             eng.evaluate(true, Some(&t), &[], ts);
         }
-        // … then a dip to 40 (ratio 0.4 <= 0.5 warn): CAREFUL after hold.
         let mut dip = tick(250.0);
         dip.decode_tok_s = Some(40.0);
         eng.evaluate(true, Some(&dip), &[], 250.0);
@@ -1009,13 +843,12 @@ mod tests {
         let store = store();
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
-        // Baseline tick with a preemption so the correlation window opens.
         let mut base = tick(100.0);
         base.preemptions_total = Some(3.0);
         base.uptime_s = Some(1000.0);
         base.waiting = Some(2.0);
         base.kv_used = Some(90.0);
-        base.kv_capacity = Some(100.0); // 90% >= 85 warn
+        base.kv_capacity = Some(100.0);
         let mut prev = tick(101.0);
         prev.preemptions_total = Some(3.0);
         prev.uptime_s = Some(1001.0);
@@ -1023,18 +856,14 @@ mod tests {
         prev.kv_used = Some(90.0);
         prev.kv_capacity = Some(100.0);
         eng.evaluate(true, Some(&base), &[], 100.0);
-        // Next pass: preemption delta 0 (no new event) but the window still
-        // holds it; queue + KV still saturated → correlation fires.
         let mut cur = tick(102.0);
-        cur.preemptions_total = Some(4.0); // delta 1 > 0 this pass too
+        cur.preemptions_total = Some(4.0);
         cur.uptime_s = Some(1002.0);
         cur.waiting = Some(2.0);
         cur.kv_used = Some(90.0);
         cur.kv_capacity = Some(100.0);
         eng.evaluate(true, Some(&cur), &[], 102.0);
         let rows = ongoing(&store);
-        // The preemption delta also opens the `preemptions` rule (Warning);
-        // saturation must fire Critical alongside it on the correlation.
         assert!(
             rows.iter()
                 .any(|r| r.rule == "saturation" && r.tier == "critical"),
@@ -1044,9 +873,6 @@ mod tests {
 
     #[test]
     fn metrics_disabled_engine_is_not_engine_down() {
-        // A pass that succeeds (harvest OK) with up=true never trips
-        // engine-down even when metrics are off — the hint degrades in
-        // its own state (ADR-0005/0006). Up=true → no breach.
         let store = store();
         let config = AlertsConfig::with_defaults();
         let mut eng = engine(config, Arc::clone(&store));
@@ -1058,8 +884,6 @@ mod tests {
 
     #[test]
     fn percentile_matches_the_dashboard_formula() {
-        // The dashboard's `percentile()` indexes `floor(p/100 * n)` into the
-        // 0-based sorted array, so p95 of 1..=100 is index 95 (value 96).
         let values: Vec<f64> = (1..=100).map(|v| v as f64).collect();
         assert_eq!(percentile(&values, 95.0), Some(96.0));
         assert_eq!(percentile(&[], 95.0), None);

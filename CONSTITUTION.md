@@ -27,11 +27,9 @@
 
 ### 4. Documentation
 
-- All public functions must have doc comments
-- Doc comments must include:
-  - Brief description of what the function does
-  - `# Errors` section if it returns `Result`
-  - `# Examples` for complex functions
+- **No comments in source** - the `ban-rust-comments` hook bans them
+- **Documentation lives in docs** - GLOSSARY.md, `docs/adr/`, README.md
+- **Names carry meaning** - the public API is self-describing
 
 ### 5. Testing
 

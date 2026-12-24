@@ -1,20 +1,3 @@
-//! The Slack tool as an MCP server: the agent's cognition-plane seam
-//! (ticket #84, umbrella #57 Family 7; ADR-0009).
-//!
-//! Hybrid split: the Bridge (control plane) owns the sessions' processes
-//! and relays control; the agent reaches Slack through this tool, wired
-//! as an MCP stdio server the harness spawns
-//! (`home-lab-monitor mcp-slack`) — the seam stays harness-agnostic.
-//! Structural stamping lives in the wrapper: every agent-originated post
-//! carries the repo prefix ([`crate::slack::stamp_agent`]); Bridge posts
-//! carry the reserved `◆ ` marker instead, so system commands are always
-//! distinguishable from agent prose (ADR-0009).
-//!
-//! The wire is plain JSON-RPC 2.0 over stdio, one message per line — no
-//! MCP SDK dependency: the handshake and two tools are a few dozen
-//! lines, and stdout *is* the protocol, so this mode installs no logging
-//! subscriber (like the `stub`/`dispatcher` subcommands).
-
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::sync::Mutex;
@@ -27,26 +10,16 @@ use crate::config;
 use crate::secrets::{NodeSecrets, Secret};
 use crate::slack::{SlackClient, SlackConfig, SlackError, repo_channel, stamp_agent};
 
-/// MCP protocol version answered when the client names none.
 const PROTOCOL_VERSION: &str = "2024-11-05";
-/// shortcut: goal reads return the newest 50 top-level posts; a repo
-/// channel sustaining more unread goals than that would hide older ones
-/// — raise (or page) when a real cadence shows it.
 const GOALS_LIMIT: u64 = 50;
 
-/// The Slack tool the agent drives: reads goals, works threads, posts
-/// status. Every post rides the stamping wrapper — the repo prefix is
-/// structural, not honor-system (ADR-0009).
 pub struct SlackTool {
     client: SlackClient,
-    /// The Node's declared repos — the tool's closed universe.
     repos: Vec<String>,
-    /// Repo channel name → id (resolved lazily, cached).
     channels: Mutex<BTreeMap<String, String>>,
 }
 
 impl SlackTool {
-    /// Build against the Web API at `base_url` with the bot token.
     pub fn new(base_url: &str, token: Secret, repos: Vec<String>) -> Self {
         Self {
             client: SlackClient::new(base_url, token),
@@ -55,11 +28,6 @@ impl SlackTool {
         }
     }
 
-    /// The id of a declared repo's channel, resolved once and cached.
-    ///
-    /// # Errors
-    /// [`SlackError::UnknownChannel`] when the repo is not declared or
-    /// its channel was never provisioned/listed.
     fn channel_id(&self, repo: &str) -> Result<String, SlackError> {
         let name = repo_channel(repo);
         if !self.repos.iter().any(|r| r == repo) {
@@ -68,8 +36,6 @@ impl SlackTool {
         if let Some(id) = lock(&self.channels).get(&name).cloned() {
             return Ok(id);
         }
-        // shortcut: one page of 1000; a workspace past that would miss
-        // channels — paginate when a homelab ever grows that many.
         let body = self
             .client
             .call("conversations.list", &json!({ "limit": 1000 }))?;
@@ -90,9 +56,6 @@ impl SlackTool {
             .ok_or_else(|| SlackError::UnknownChannel(name))
     }
 
-    /// Read the repo's goals: its newest top-level posts (a top-level
-    /// post in a served repo's channel is a Goal, spec #57), newest
-    /// first, each with its ts, text, and reply count.
     pub fn read_goals(&self, repo: &str) -> Result<Vec<Value>, SlackError> {
         let channel = self.channel_id(repo)?;
         let body = self.client.call(
@@ -112,9 +75,6 @@ impl SlackTool {
         Ok(goals)
     }
 
-    /// Post a status in the agent's own words — top-level (which opens
-    /// a thread) or inside `thread_ts` (which works one). The wrapper
-    /// stamps the repo prefix onto the post; returns the new ts.
     pub fn post_status(
         &self,
         repo: &str,
@@ -135,14 +95,12 @@ impl SlackTool {
     }
 }
 
-/// Tool-call arguments, parsed and validated at the boundary.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadGoalsArgs {
     repo: String,
 }
 
-/// Tool-call arguments, parsed and validated at the boundary.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PostStatusArgs {
@@ -152,9 +110,6 @@ struct PostStatusArgs {
     thread_ts: Option<String>,
 }
 
-/// The JSON-RPC-MCP stdio loop: one message per line in, one response
-/// per line out. Notifications (no `id`) draw no response; EOF ends the
-/// session; a vanished client ends it.
 pub fn serve(reader: impl BufRead, mut writer: impl Write, tool: &SlackTool) {
     for line in reader.lines() {
         let Ok(line) = line else { break };
@@ -177,8 +132,6 @@ pub fn serve(reader: impl BufRead, mut writer: impl Write, tool: &SlackTool) {
     }
 }
 
-/// One request → the response to write (None: notification or the
-/// request carried no id, which draws nothing).
 fn handle(request: &Value, tool: &SlackTool) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request
@@ -214,9 +167,6 @@ fn handle(request: &Value, tool: &SlackTool) -> Option<Value> {
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-/// One `tools/call`: dispatch by name; tool failures and bad arguments
-/// come back as `isError` content (the MCP convention), not protocol
-/// errors.
 fn call_tool(request: &Value, tool: &SlackTool) -> Value {
     let name = request
         .pointer("/params/name")
@@ -285,15 +235,9 @@ fn post_status_schema() -> Value {
     })
 }
 
-/// The `mcp-slack` subcommand: serve the Slack tool over stdio MCP for
-/// the Node's harness. Config + 0600-store token at startup; stdout is
-/// the protocol, so no logging subscriber is installed.
 pub fn cmd_mcp_slack() -> Result<(), Box<dyn std::error::Error>> {
     let resolution = config::load(&config::Flags::default())?;
     for warning in &resolution.warnings {
-        // stdout is the MCP protocol; diagnostics ride stderr (the
-        // `print_stderr` lint bans the macro — the stub's write pattern
-        // is the house way).
         let _ = std::io::stderr().write_all(format!("warning: {warning}\n").as_bytes());
     }
     let token = NodeSecrets::open_default()?
@@ -321,8 +265,6 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    /// An in-process MCP client over two unix socketpair halves; the
-    /// server thread owns the other ends.
     fn spawn_server(
         fake: &FakeSlack,
         repos: Vec<String>,
@@ -338,7 +280,6 @@ mod tests {
         (client_tx, BufReader::new(client_rx), handle)
     }
 
-    /// One request in, one response line out.
     fn request(client: &mut UnixStream, reader: &mut BufReader<UnixStream>, req: Value) -> Value {
         writeln!(client, "{req}").expect("write request");
         client.flush().expect("flush");
@@ -369,8 +310,6 @@ mod tests {
             init["result"]["serverInfo"]["name"],
             json!("home-lab-monitor-slack")
         );
-        // The initialized notification draws no response: the next
-        // request's reply proves the loop skipped it.
         writeln!(
             client,
             "{}",
@@ -411,7 +350,6 @@ mod tests {
         );
         let (mut client, mut reader, handle) = spawn_server(&fake, vec!["webapp".to_owned()]);
 
-        // post_status: stamped with the repo prefix, top-level.
         let posted = request(
             &mut client,
             &mut reader,
@@ -430,7 +368,6 @@ mod tests {
         assert_eq!(posts[0].params["text"], json!("[webapp] tests are green"));
         assert!(posts[0].params.get("thread_ts").is_none());
 
-        // Work a thread: thread_ts rides through, stamp unchanged.
         request(
             &mut client,
             &mut reader,
@@ -446,7 +383,6 @@ mod tests {
         assert_eq!(posts[1].params["thread_ts"], json!("1.1"));
         assert_eq!(posts[1].params["text"], json!("[webapp] on it"));
 
-        // read_goals: the channel's top-level posts, newest first.
         let goals = request(
             &mut client,
             &mut reader,
@@ -466,7 +402,6 @@ mod tests {
         let history_calls = calls_of(&fake.state, "conversations.history");
         assert_eq!(history_calls[0].params["channel"], json!("Crepo-webapp"));
 
-        // An undeclared repo is refused (closed set), not resolved.
         let refused = request(
             &mut client,
             &mut reader,
@@ -489,7 +424,6 @@ mod tests {
         let fake = FakeSlack::start();
         let (client, _reader, handle) = spawn_server(&fake, vec!["webapp".to_owned()]);
         drop(client);
-        // The server must notice EOF and return, not hang.
         assert!(
             wait_until(Duration::from_secs(5), || { handle.is_finished() }),
             "serve() must end when the client hangs up"

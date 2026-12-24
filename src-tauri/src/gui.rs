@@ -1,12 +1,3 @@
-//! Resident desktop shell (ticket #18, spec #13 "Serving and
-//! residency"): owner/attach startup probe, Tauri v2 window on the
-//! in-process dashboard, tray menu, hide-on-close, and single-instance
-//! handoff. Ticket #19 (ADR-0003) adds the first-run wizard, the
-//! settings window, and tray chrome — Node name and Basalt liveness —
-//! over the same shell. Ticket #20 adds the tray start-at-login
-//! checkbox mirroring the autostart plugin. API shapes verified by the
-//! #12 footprint spike.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -19,37 +10,22 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem}
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 
-/// Window label — the single-instance handoff and tray "Show" target it.
 const WINDOW_LABEL: &str = "main";
-/// First-run wizard window label (ticket #19).
 const WIZARD_LABEL: &str = "wizard";
-/// Settings window label (ticket #19).
 const SETTINGS_LABEL: &str = "settings";
-/// Tray chrome refresh period in seconds (ticket #19).
 const TRAY_REFRESH_S: u64 = 2;
 
-/// Per-launch shell state: CLI flags stay authoritative, and every
-/// command re-resolves config from them, so the wizard's file write is
-/// picked up without stale state.
 struct ShellState {
     flags: config::Flags,
 }
 
-/// Tray menu items the refresh loop rewrites (ticket #19 chrome) and
-/// mirrors (ticket #20 autostart checkbox).
 struct TrayChrome {
     node: MenuItem<tauri::Wry>,
     liveness: MenuItem<tauri::Wry>,
     autostart: CheckMenuItem<tauri::Wry>,
-    /// #95: maintenance-mode toggle — mirrors the in-process flag.
     maintenance: CheckMenuItem<tauri::Wry>,
 }
 
-/// Start the resident shell: probe the configured port (the owner/
-/// attach lock), start the backend in owner mode, then run the Tauri
-/// app — window, tray, single-instance handoff. With no config file the
-/// first-run wizard owns the launch instead (ticket #19): the backend
-/// starts when the wizard finishes.
 pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     let resolution = config::load(flags)?;
     for warning in &resolution.warnings {
@@ -57,18 +33,10 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     }
     let cfg = &resolution.config;
 
-    // Port 0 (ephemeral bind) gives the probe no stable lock and the
-    // window no stable URL — the desktop shell needs a fixed port.
     if cfg.port == 0 {
         return Err("--port 0 is headless-only; the desktop shell needs a fixed port".into());
     }
 
-    // Hub ingest context (#83, #91): presence signals + the default
-    // flush interval, the pairing registry, shared by the server and
-    // the window focus signal. A receiving-enabled box validates
-    // failover pushes against the registry synced into its receive
-    // directory (#100) — prepared here, ahead of the registry that
-    // reads it.
     let registry = match (cfg.storage_box.receive, cfg.storage_box.dir.as_deref()) {
         (true, Some(dir)) => {
             let dir = storage_box::prepare_receive(dir)?;
@@ -81,9 +49,6 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         _ => hub::TokenRegistry::open_default(),
     };
     let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s, registry));
-    // Alert delivery (#95): one layer per process; the maintenance flag
-    // is the tray toggle's truth (no config key — ADR-0003's autostart
-    // precedent), and the tray sink binds once the shell exists.
     let maintenance = Arc::new(AtomicBool::new(false));
     let delivery = Arc::new(delivery::Delivery::new(
         cfg.delivery.clone(),
@@ -92,9 +57,6 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
         cfg.http_timeout_s,
     ));
 
-    // First-run gate (ADR-0003): the wizard runs exactly when no config
-    // file exists; skipping it writes the defaults and takes the same
-    // finish path.
     let wizard = !config::config_file_path().is_some_and(|path| path.exists());
 
     let mut local_backend = wizard;
@@ -113,20 +75,13 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     tauri::Builder::default()
-        // Single-instance plugin registered first (spec #13): a second
-        // launch hands off here instead of starting a competing monitor.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main(app);
         }))
-        // Start-at-login state lives only in the OS mechanism (ADR-0003,
-        // no config key): LaunchAgent on macOS, XDG .desktop on Linux,
-        // HKCU Run key on Windows.
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        // Tray-native alert delivery (#95): the plugin raises the OS
-        // notifications the delivery layer's tray sink shows.
         .plugin(tauri_plugin_notification::init())
         .manage(ShellState {
             flags: flags.clone(),
@@ -151,12 +106,7 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
                 open_dashboard(app.handle(), &resolution)?;
             }
             let tray = build_tray(app, &resolution, local_backend)?;
-            // The tray lives as long as its handle: dropping the
-            // TrayIcon removes the icon, so manage keeps it alive for
-            // the app's lifetime.
             app.manage(tray);
-            // #95: bind the tray notification sink now the shell exists —
-            // CAREFUL+ alerts ride OS notifications from here on.
             let delivery = app.state::<Arc<delivery::Delivery>>().inner().clone();
             let app_handle = app.handle().clone();
             delivery.set_tray_sink(Arc::new(move |event: &delivery::AlertEvent| {
@@ -188,13 +138,6 @@ pub fn run(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Open the dashboard window (spec #13): the in-process server's URL in
-/// owner mode, the running instance's in attach mode. Close ≠ quit —
-/// hiding keeps poller and server alive, so history never gaps when the
-/// dashboard is closed. Shared by the normal launch and the wizard
-/// finish (ticket #19); the caller passes the resolution its launch path
-/// already validated — a refused config never reaches here. The guard
-/// keeps a second call from double-opening.
 fn open_dashboard(app: &tauri::AppHandle, resolution: &config::Resolution) -> tauri::Result<()> {
     if app.get_webview_window(WINDOW_LABEL).is_some() {
         return Ok(());
@@ -208,26 +151,17 @@ fn open_dashboard(app: &tauri::AppHandle, resolution: &config::Resolution) -> ta
         .build()?;
     let win = window.clone();
     let hub = app.state::<Arc<hub::HubContext>>().inner().clone();
-    window.on_window_event(move |event| {
-        match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                // A failed hide is non-fatal: the app stays resident
-                // either way, the window simply remains visible.
-                let _ = win.hide();
-            }
-            // Presence signal (#83): the Hub's ingest directive rides
-            // 1 Hz while its window holds focus.
-            WindowEvent::Focused(focused) => hub.presence().set_focused(*focused),
-            _ => {}
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let _ = win.hide();
         }
+        WindowEvent::Focused(focused) => hub.presence().set_focused(*focused),
+        _ => {}
     });
     Ok(())
 }
 
-/// Open the first-run wizard window (ticket #19): the three questions
-/// on one page. Finish writes the config, starts collecting, and opens
-/// the dashboard from the `wizard_finish` command.
 fn open_wizard(app: &tauri::AppHandle) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, WIZARD_LABEL, WebviewUrl::App("wizard.html".into()))
         .title("home-lab-monitor — first run")
@@ -237,16 +171,12 @@ fn open_wizard(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Open (or focus) the settings window (ticket #19): the general-tier
-/// knobs; saves merge into the config file.
 fn open_settings(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window(SETTINGS_LABEL) {
         let _ = window.show();
         let _ = window.set_focus();
         return;
     }
-    // Failure is non-fatal beyond the window not appearing: the app
-    // stays resident either way.
     if let Err(e) =
         WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("settings.html".into()))
             .title("home-lab-monitor — settings")
@@ -258,9 +188,6 @@ fn open_settings(app: &tauri::AppHandle) {
     }
 }
 
-/// Owner mode: open the store and run poller + in-process server
-/// exactly like the headless CLI — one serving path for both modes
-/// (spec #13). A bind failure stays a hard error.
 fn start_backend(
     cfg: &config::Config,
     hub_ctx: &Arc<hub::HubContext>,
@@ -272,9 +199,6 @@ fn start_backend(
         &cfg.node_name,
         &engine_ids,
     )?);
-    // Fan-out (spec #57): one collector per configured Engine, one
-    // poll thread each; an Engine whose collector has not landed yet
-    // (#88) refuses the run at startup — never silently dropped.
     let collectors = cfg
         .engines
         .iter()
@@ -288,16 +212,9 @@ fn start_backend(
         Some(Arc::clone(delivery)),
     ));
     poller.run();
-    // #95: the dead-man pings the configured endpoints while the poller
-    // lives, stopping when it dies — suppression never touches it.
     delivery.spawn_deadman(poller.alive());
 
-    // Hub UI binding (#92): an exposed bind demands the HTTP Basic
-    // credential from the 0600 store (ADR-0007).
     let basic = crate::basic_credential(&cfg.host, cfg.port)?;
-    // Management plane (#106): the verb/config/download orchestration
-    // the management surface drives; the target registry stays empty
-    // until hub-assisted provisioning (#31) lands.
     let manage = Arc::new(manage::ManageApi::open(
         Arc::clone(&store),
         &config::config_dir().ok_or("no platform config dir")?,
@@ -313,8 +230,6 @@ fn start_backend(
         basic,
         Some(manage),
     )?;
-    // Node-push ingest (#83): inert unless hub_url is configured —
-    // outbound-only; the pusher opens no listener.
     if let Some(url) = &cfg.hub_url {
         Arc::new(hub::Pusher::new(
             Arc::clone(&store),
@@ -332,8 +247,6 @@ fn start_backend(
         tracing::info!("home-lab-monitor: pushing ticks to {url}");
     }
 
-    // Storage box (#93): hub-side snapshot push — inert unless a box
-    // is designated. VACUUM INTO + SFTP, keep last N, no remote command.
     if let Some(node) = &cfg.storage_box.node {
         match storage_box::BoxPusher::from_config(&cfg.storage_box, Arc::clone(&store)) {
             Ok(pusher) => {
@@ -344,9 +257,6 @@ fn start_backend(
         }
     }
 
-    // Gap-pull (#100): hub-side — after a revival or replacement, pull
-    // the outage window from the box's export route. Gated on the push
-    // designation: a plain Node only points at the box to failover-push.
     if cfg.storage_box.node.is_some()
         && let Some(url) = &cfg.storage_box.url
     {
@@ -358,9 +268,6 @@ fn start_backend(
         );
     }
 
-    // Archive loop (#102): Node-side — inert unless `[archive]`
-    // designates a box AND the box key + pinned host keys are
-    // provisioned on this Node.
     archive::spawn_auto(cfg, Arc::clone(&store), Some(Arc::clone(&delivery)));
 
     let engines = cfg
@@ -383,12 +290,6 @@ fn start_backend(
     Ok(())
 }
 
-/// Tray icon (spec #13 + tickets #19–20): Node name and Basalt
-/// liveness lines, then Show / Settings… / Start at login / Maintenance
-/// mode / Quit. The autostart checkbox opens on the plugin's registered
-/// state (default off, ticket #20); the maintenance toggle (#95) appears
-/// only when this process owns the backend. Linux shows the tray icon
-/// only when a menu is set — the menu is set on every platform.
 fn build_tray(
     app: &tauri::App,
     resolution: &config::Resolution,
@@ -422,8 +323,6 @@ fn build_tray(
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    // The maintenance toggle controls this process's delivery; an
-    // attach-mode instance has no poller here to suppress (#95).
     let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> =
         vec![&node, &liveness, &separator, &show, &settings, &autostart];
     if local_backend {
@@ -445,8 +344,6 @@ fn build_tray(
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     } else {
-        // Packaging wires the bundle icons; without one the tray still
-        // builds and the menu remains the visibility path.
         tracing::warn!("no window icon embedded — tray icon unset");
     }
     app.manage(TrayChrome {
@@ -458,10 +355,6 @@ fn build_tray(
     builder.build(app.handle())
 }
 
-/// Tray autostart toggle (ticket #20): the plugin's registration stays
-/// the truth (ADR-0003), so the click inverts the registered state —
-/// not the checkbox, which only mirrors it. A failed toggle leaves the
-/// check alone; the refresh loop re-syncs within one tick.
 fn toggle_autostart(app: &tauri::AppHandle) {
     let manager = app.autolaunch();
     let enabled = manager.is_enabled().unwrap_or(false);
@@ -478,10 +371,6 @@ fn toggle_autostart(app: &tauri::AppHandle) {
     }
 }
 
-/// Tray maintenance-mode toggle (#95): the in-process flag is the truth
-/// (no config key — ADR-0003's autostart precedent), so the click
-/// inverts it and mirrors the checkbox. Delivery suppression only —
-/// events keep recording, the dead-man keeps pinging.
 fn toggle_maintenance(app: &tauri::AppHandle) {
     let flag = app.state::<Arc<AtomicBool>>();
     let now = !flag.load(Ordering::Relaxed);
@@ -490,9 +379,6 @@ fn toggle_maintenance(app: &tauri::AppHandle) {
     tracing::info!("maintenance mode toggled: {now}");
 }
 
-/// Tray tooltip (ADR-0003 host guardrail): app + Node name, plus the
-/// persistent exposure warning when the configured host is not loopback
-/// (an exposed bind demands HTTP Basic, #92).
 fn tray_tooltip(resolution: &config::Resolution) -> String {
     let warning = if resolution.non_loopback_host {
         format!(
@@ -508,14 +394,6 @@ fn tray_tooltip(resolution: &config::Resolution) -> String {
     )
 }
 
-/// Keep the tray chrome current (ticket #19): Node name from the
-/// resolved config, Basalt liveness from the dashboard's
-/// `/api/snapshot` — the same up/error state the dashboard reads — on a
-/// two-second tick. One code path covers owner and attach modes; a
-/// fetch failure (wizard pending, server down) reads as waiting. The
-/// autostart checkbox mirrors the plugin's registration on the same
-/// tick (ticket #20), so settings-window and wizard toggles surface
-/// here without an event channel.
 fn spawn_tray_updates(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -525,9 +403,6 @@ fn spawn_tray_updates(app: tauri::AppHandle) {
         loop {
             std::thread::sleep(Duration::from_secs(TRAY_REFRESH_S));
             let chrome = app.state::<TrayChrome>();
-            // Re-resolved each tick (flags authoritative); an edit that
-            // now refuses leaves the chrome at its last value — the
-            // refusal surfaces at the next command, not on this thread.
             let Ok(resolution) = config::load(&app.state::<ShellState>().flags) else {
                 continue;
             };
@@ -557,18 +432,13 @@ fn spawn_tray_updates(app: tauri::AppHandle) {
     });
 }
 
-/// Show and focus the main window: the single-instance handoff target
-/// and the tray "Show" action (spec #13).
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-        // Failures are non-fatal: the window may already be gone.
         let _ = window.show();
         let _ = window.set_focus();
     }
 }
 
-/// The declared Engines as a JSON payload (ticket #67): the settings and
-/// wizard pages edit the whole list, prefilled from the resolved config.
 fn engines_json(engines: &[config::EngineEntry]) -> Value {
     json!(
         engines
@@ -578,11 +448,6 @@ fn engines_json(engines: &[config::EngineEntry]) -> Value {
     )
 }
 
-/// Wizard prefill (ticket #19, #67): resolved defaults for the questions
-/// — the declared Engines (first run: the default Basalt entry), Node
-/// name (hostname), and the autostart plugin's current state (a fresh
-/// machine answers off) — plus the registry vocabulary for the engine
-/// picker.
 #[tauri::command]
 fn wizard_initial(app: tauri::AppHandle) -> Result<Value, String> {
     let resolution = config::load(&app.state::<ShellState>().flags)?;
@@ -595,9 +460,6 @@ fn wizard_initial(app: tauri::AppHandle) -> Result<Value, String> {
     }))
 }
 
-/// Probe the engine's liveness endpoint (ADR-0003; per-engine path from
-/// [`collector::liveness_path`]) so a wrong URL surfaces before the
-/// wizard finishes, not after (ticket #67: any declared Engine).
 #[tauri::command]
 fn wizard_test(app: tauri::AppHandle, engine_id: &str, url: &str) -> Result<(), String> {
     let url = url.trim();
@@ -622,11 +484,6 @@ fn wizard_test(app: tauri::AppHandle, engine_id: &str, url: &str) -> Result<(), 
         .map_err(|e| format!("{probe}: {e}"))
 }
 
-/// Finish the wizard (ticket #19, #67): write the config file — skipped
-/// or empty engine answers fall back to the resolved config — enable
-/// autostart when chosen, then take the normal launch path: probe the
-/// port, start collecting in owner mode, open the dashboard, close the
-/// wizard.
 #[tauri::command]
 fn wizard_finish(
     app: tauri::AppHandle,
@@ -648,8 +505,6 @@ fn wizard_finish(
         app.autolaunch().enable().map_err(|e| e.to_string())?;
     }
 
-    // The written file is now the source of truth: re-resolve and run
-    // the normal launch path against it.
     let resolution = config::load(&flags)?;
     let cfg = &resolution.config;
     if cfg.port == 0 {
@@ -668,8 +523,6 @@ fn wizard_finish(
         ),
         Err(e) => return Err(format!("port probe failed: {e}")),
     }
-    // Dashboard before wizard close: destroying the only window before
-    // the dashboard exists would end the app (last-window-closed exit).
     open_dashboard(&app, &resolution).map_err(|e| e.to_string())?;
     if let Some(wizard) = app.get_webview_window(WIZARD_LABEL) {
         let _ = wizard.destroy();
@@ -677,27 +530,18 @@ fn wizard_finish(
     Ok(())
 }
 
-/// Trim a user-supplied wizard answer; empty or whitespace-only becomes
-/// None so the caller falls back to the resolved default.
 fn trimmed_answer(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
-/// Settings window prefill (ticket #19, #67): current general-tier
-/// values — every declared Engine plus the registry vocabulary — the
-/// Node-name lock (DB stamp exists → disabled), autostart state, the
-/// non-loopback host guardrail, and the config's degradation warnings
-/// (a legacy config's translation warning surfaces here).
 #[tauri::command]
 fn settings_load(app: tauri::AppHandle) -> Result<Value, String> {
     let resolution = config::load(&app.state::<ShellState>().flags)?;
     let cfg = &resolution.config;
     let stamped = store::stamped_node_name(&cfg.db_path).map_err(|e| e.to_string())?;
     let autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
-    // The exposure banner owns the non-loopback warning; the list
-    // carries the rest (ticket #67).
     let warnings: Vec<&str> = resolution
         .warnings
         .iter()
@@ -716,14 +560,6 @@ fn settings_load(app: tauri::AppHandle) -> Result<Value, String> {
     }))
 }
 
-/// Merge-save the general tier into config.toml (ticket #19, ADR-0003,
-/// #67): the Engines list and Node name; hand-edited advanced keys
-/// survive verbatim (the legacy `engine`/`basalt_url` keys a save
-/// replaces are dropped). Entries are validated with the file's own
-/// rules ([`config::validate_engines`]) — errors surface in the UI. The
-/// Node name refuses to move once the DB stamp exists (rename stays a
-/// future operation). Engines and Node name apply at restart — the UI
-/// labels them.
 #[tauri::command]
 fn settings_save(
     app: tauri::AppHandle,
@@ -745,9 +581,6 @@ fn settings_save(
     config::save_general(&path, &entries, node)
 }
 
-/// Start-at-login toggle (ticket #19): the autostart plugin's state is
-/// the truth (ADR-0003 — no config key); registration takes effect at
-/// the next login.
 #[tauri::command]
 fn settings_set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let manager = app.autolaunch();
@@ -758,8 +591,6 @@ fn settings_set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), St
     }
 }
 
-/// Pairing listing for the settings window (#91): minted tokens with
-/// their Node pins (null until the first ingest pins one).
 #[tauri::command]
 fn pairing_list(app: tauri::AppHandle) -> Result<Value, String> {
     let hub = app.state::<Arc<hub::HubContext>>().inner().clone();
@@ -773,20 +604,12 @@ fn pairing_list(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!({ "tokens": tokens }))
 }
 
-/// Mint a per-Node ingest token (#91): the user pastes it into the
-/// Node's `hub_token` config; the Hub pins token ↔ Node name on first
-/// ingest and refuses mismatches.
 #[tauri::command]
 fn pairing_mint(app: tauri::AppHandle) -> Result<Value, String> {
     let hub = app.state::<Arc<hub::HubContext>>().inner().clone();
     Ok(json!({ "token": hub.registry().mint().map_err(|e| e.to_string())?.expose() }))
 }
 
-/// Basalt liveness line for the tray menu, from the `/api/snapshot`
-/// `monitor` payload — the same up/error state the dashboard reads
-/// (research: resident-tray-mechanics). Up with age while ticks flow,
-/// down with the failed pass's error (truncated) otherwise, waiting
-/// before the first pass settles.
 fn liveness_text(monitor: &serde_json::Value) -> String {
     const MAX_ERROR_CHARS: usize = 60;
     if monitor.get("up").and_then(serde_json::Value::as_bool) == Some(true) {

@@ -1,28 +1,3 @@
-//! Hub-side management API (umbrella spec #57 Family 6 §Management UI,
-//! #106): the verb/config/download orchestration the management surface
-//! (Variant A console table) drives. One seam over the services the wave
-//! landed — [`AuditedVerbs`] (#82: every verb execution records a
-//! `surface=hub-ui` row), [`ConfigHistory`] (#80: drift-check read/apply,
-//! history, rollback), [`Downloads`] (#81: the df pre-flight gates the
-//! launch), [`ModelLoads`] (#102: pull-back first, then load) — and
-//! [`BoxTransfer::cleanup_delete`](crate::archive::BoxTransfer) for the
-//! box-key cleanup-delete path.
-//!
-//! Target resolution: the designated box resolves from config
-//! (`[archive]`, falling back to `[storage_box]`); explicit targets
-//! ride [`ManageApi::with_seams`] (the test seam). Every other Node
-//! refuses honestly ([`ManageError::NoTarget`] — the
-//! [`DispError::NotPinned`](crate::dispatcher::DispError::NotPinned)
-//! precedent) until hub-assisted provisioning (#31) lands a target
-//! registry.
-//!
-//! The drill-down merges what the data path actually carries: the
-//! `list` verb's flat models-dir inventory + the `state` verb's
-//! per-Engine liveness + the Node's usage ledger (#98) for last-used.
-//! Engine uptime, per-model load state, and cross-Node recency have no
-//! Hub data path yet — they ride `null` and a docs/future-work.md note
-//! rather than a fabricated value.
-
 use serde_json::{Value, json, to_value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -38,16 +13,8 @@ use crate::secrets::HubSecrets;
 use crate::ssh::SshTarget;
 use crate::store::{AuditRow, Store, now_secs};
 
-/// Rows the recent-management-events feed carries — the same cap the
-/// `/api/snapshot` audit feed holds (#82); deeper history wants a
-/// dedicated filtered route (docs/future-work.md).
 pub const EVENTS_LIMIT: i64 = 50;
 
-/// The management surface's closed verb allowlist: the row actions the
-/// surface renders. `configure` rides the config routes, `download` the
-/// download route, `df` the download pre-flight, `list`/`state` the
-/// drill-down, `version` the provisioning handshake — none of them is
-/// an "action".
 pub const ACTION_VERBS: &[&str] = &[
     "load",
     "unload",
@@ -58,63 +25,36 @@ pub const ACTION_VERBS: &[&str] = &[
     "box-cleanup-delete",
 ];
 
-/// Why a management operation failed. Messages carry Node names, verb
-/// results, and output-encoded remote output — never key material or
-/// token material (ADR-0007).
 #[derive(Debug, thiserror::Error)]
 pub enum ManageError {
-    /// The Node has no management target: hub-assisted provisioning
-    /// (#31) has not landed in this wave, so only the designated box
-    /// (and explicitly supplied targets) resolve. The honest refusal
-    /// an unprovisioned Node gets.
     #[error(
         "node {node:?} has no management target: hub-assisted provisioning (#31) has not landed in this wave — verbs need a provisioned SSH target"
     )]
-    NoTarget {
-        /// The Node without a target.
-        node: String,
-    },
-    /// The verb is not on the management surface's closed allowlist.
+    NoTarget { node: String },
     #[error("verb {0:?} is not a management-surface verb")]
     VerbNotAllowed(String),
-    /// A required request argument is missing (or not a string).
     #[error("missing {0} argument")]
     MissingArg(&'static str),
-    /// The config-history repo is not configured.
     #[error("config history repo not configured: set [config_history] repo in config.toml")]
     RepoNotConfigured,
-    /// The action targets a Node that is not the designated storage
-    /// box: cleanup-delete exists only on the box (spec #57 §Box-full).
     #[error(
         "node {node:?} is not the designated storage box — box-cleanup-delete exists only on the box"
     )]
-    NotBox {
-        /// The Node that is not the box.
-        node: String,
-    },
-    /// The Node's verb failed (refusal, pin, version skew, transport).
+    NotBox { node: String },
     #[error(transparent)]
     Verb(#[from] DispError),
-    /// Config history failed (drift, secret leakage, the API, verbs).
     #[error(transparent)]
     History(#[from] crate::config_history::HistoryError),
-    /// The download orchestration failed (pre-flight, capacity, launch).
     #[error(transparent)]
     Download(#[from] DownloadError),
-    /// The box transfer failed (unconfigured, refused, integrity).
     #[error(transparent)]
     Archive(#[from] ArchiveError),
-    /// The Hub store failed.
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
-    /// A payload failed to serialize.
     #[error("serialization: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-/// The designated box as an SSH target: `[archive]`'s designation
-/// first, the `[storage_box]` push designation as fallback. `None` when
-/// no box is fully designated (the cleanup affordance stays inert).
 pub fn box_target(cfg: &Config) -> Option<SshTarget> {
     if let Some(target) = cfg.archive.box_target() {
         return Some(target);
@@ -127,11 +67,6 @@ pub fn box_target(cfg: &Config) -> Option<SshTarget> {
     })
 }
 
-/// The behavior class an Engine id maps to — the row's mode chip
-/// (spec #39: Basalt/llama.cpp/Ollama go dynamic; vLLM/SGLang model
-/// swap is a restart sequence). llama.cpp's single-model mode is
-/// refused by the management API (the router-mode requirement, #79),
-/// so the class never reads "single-model".
 pub fn engine_mode(engine: &str) -> &'static str {
     match engine {
         "vllm" | "sglang" => "restart-static",
@@ -139,8 +74,6 @@ pub fn engine_mode(engine: &str) -> &'static str {
     }
 }
 
-/// The port an Engine URL carries (the row's port column); `None`
-/// when the URL carries none or is malformed.
 fn port_of(url: &str) -> Option<u16> {
     let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = authority.split(['/', '?']).next().unwrap_or(authority);
@@ -149,11 +82,6 @@ fn port_of(url: &str) -> Option<u16> {
         .and_then(|(_, port)| port.parse().ok())
 }
 
-/// The Hub management API over one verb seam. The production wiring is
-/// [`ManageApi::open`] (the real [`HubDispatcher`] behind the audit
-/// seam); tests inject a fake Node through [`ManageApi::with_seams`]
-/// (the [`ConfigHistory::with_verbs`](crate::config_history::ConfigHistory::with_verbs)
-/// precedent).
 pub struct ManageApi<D: NodeVerbs + Clone = HubDispatcher> {
     verbs: D,
     store: Arc<Store>,
@@ -166,15 +94,6 @@ pub struct ManageApi<D: NodeVerbs + Clone = HubDispatcher> {
 }
 
 impl ManageApi<HubDispatcher> {
-    /// Production wiring: verbs over the real [`HubDispatcher`] behind
-    /// the audit seam (#82 — every invocation records as
-    /// [`Surface::HubUi`]), config history against the public GitHub
-    /// API, downloads and load composition on the same seam. `base`
-    /// roots the dispatcher/secrets stores (the platform config dir);
-    /// `repo` the fleet-wide config-history repo (`None` leaves the
-    /// config-history routes refusing honestly). The target registry
-    /// stays empty until provisioning (#31) lands: only the designated
-    /// box resolves.
     pub fn open(
         store: Arc<Store>,
         base: &Path,
@@ -194,11 +113,6 @@ impl ManageApi<HubDispatcher> {
 }
 
 impl<D: NodeVerbs + Clone> ManageApi<D> {
-    /// Explicit seams — the test seam: `base` roots the secrets store,
-    /// `api_base` the GitHub API endpoint (a loopback fake in tests),
-    /// `box_target` the designated box for the cleanup-delete path,
-    /// `targets` the Nodes the fake serves (what the provisioning
-    /// registry will carry).
     pub fn with_seams(
         verbs: D,
         store: Arc<Store>,
@@ -229,16 +143,10 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
         }
     }
 
-    /// One audited verb view: every invocation records a `hub-ui` row
-    /// before the result reaches the caller (#82, ADR-0004).
     fn audited(&self) -> AuditedVerbs<D> {
         AuditedVerbs::new(self.verbs.clone(), Arc::clone(&self.store), Surface::HubUi)
     }
 
-    /// The SSH target a Node resolves to: an explicitly supplied target
-    /// first (the test seam / what the provisioning registry will
-    /// carry), then the designated box; every other Node refuses
-    /// honestly until provisioning (#31) lands.
     fn target_for(&self, node: &str) -> Result<SshTarget, ManageError> {
         if let Some(target) = self
             .targets
@@ -253,11 +161,6 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
         })
     }
 
-    /// The drill-down payload for one Node (#106, spec #39 item 11):
-    /// Engine rows (id, url, mode, port, state, liveness) + the flat
-    /// models-dir inventory with last-used from the Node's ledger.
-    /// The designated box answers with its inert shape (the Dispatcher
-    /// does not run there — cleanup rides the box credential).
     pub fn drill_down(&self, node: &str) -> Result<Value, ManageError> {
         if self
             .box_target
@@ -308,7 +211,6 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
                     "port": port_of(url),
                     "state": if reachable { "running" } else { "stopped" },
                     "reachable": reachable,
-                    // No Hub data path for uptime yet (future-work).
                     "uptime_s": null,
                 });
                 if let Some(live) = live {
@@ -336,9 +238,6 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
                 json!({
                     "name": name,
                     "size_bytes": model.get("size_bytes"),
-                    // No per-model load-state feed at the Hub yet
-                    // (the state verb is per-Engine liveness) — the
-                    // column stays honest-null (future-work).
                     "state": null,
                     "last_used": usage.get(name).copied(),
                 })
@@ -357,11 +256,6 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
         Ok(payload)
     }
 
-    /// One row action: the closed allowlist gates the verb, the
-    /// composition rules follow spec #39 — load rides the pull-back
-    /// composition ([`ModelLoads`]: an archived model returns before
-    /// the Engine loads it), `box-cleanup-delete` rides the box
-    /// credential ([`BoxTransfer`], never a Node-side verb).
     pub fn action(&self, node: &str, verb: &str, args: &Value) -> Result<Value, ManageError> {
         if !ACTION_VERBS.contains(&verb) {
             return Err(ManageError::VerbNotAllowed(verb.to_owned()));
@@ -414,18 +308,10 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
                     .audited()
                     .call(&self.target_for(node)?, Verb::PullBack, &call_args)?)
             }
-            // "box-cleanup-delete" — the box-key path below.
             _ => self.box_cleanup_delete(node, args),
         }
     }
 
-    /// Delete picked rows ON THE BOX only (spec #57 §Box-full): the
-    /// box credential's `cleanup_delete` op (#102) — deletion never
-    /// exists as a Node-side verb. One audited row per model (the
-    /// box-key path rides no verb seam, so the row is written here —
-    /// the [`record_agent`](crate::audit::record_agent) precedent:
-    /// best-effort, the gap logged). Snapshot-row deletion stays
-    /// automatic rotation (#93) until the box exposes a snapshot list.
     fn box_cleanup_delete(&self, node: &str, args: &Value) -> Result<Value, ManageError> {
         let box_target = self
             .box_target
@@ -453,7 +339,6 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
         Ok(json!({ "deleted": deleted }))
     }
 
-    /// One best-effort `hub-ui` audit row for a box-key cleanup-delete.
     fn record_cleanup_row(&self, node: &str, model: &str, result: &str) {
         let row = AuditRow {
             detail: None,
@@ -469,16 +354,11 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
         }
     }
 
-    /// The Engine's current config file: drift hash + content + path
-    /// (the read-then-edit flow's read, #80).
     pub fn config_read(&self, node: &str, engine: &str) -> Result<Value, ManageError> {
         let target = self.target_for(node)?;
         Ok(to_value(self.history.read(&target, engine)?)?)
     }
 
-    /// One config edit: drift-check, write through, one history commit.
-    /// `expected_hash` is the hash the editor read; `None` falls back
-    /// to the latest recorded commit's hash (#80).
     pub fn config_apply(
         &self,
         node: &str,
@@ -496,35 +376,22 @@ impl<D: NodeVerbs + Clone> ManageApi<D> {
         )?)?)
     }
 
-    /// Past config commits for a Node (optionally one Engine), newest
-    /// first (#80). The listing rides the GitHub API only — no Node
-    /// target, no repo commit.
     pub fn config_history(&self, node: &str, engine: Option<&str>) -> Result<Value, ManageError> {
         self.require_repo()?;
         Ok(json!({ "commits": to_value(self.history.history(node, engine)?)? }))
     }
 
-    /// Re-apply a past commit: fetch, write through, one rollback
-    /// commit, restart (the config applies on restart). The drift
-    /// check is deliberately skipped — recovering a known state is the
-    /// point (#80).
     pub fn config_rollback(&self, node: &str, commit_sha: &str) -> Result<Value, ManageError> {
         self.require_repo()?;
         let target = self.target_for(node)?;
         Ok(to_value(self.history.rollback(&target, commit_sha)?)?)
     }
 
-    /// One download: the df pre-flight gates the launch inside
-    /// [`Downloads`] (#81) — a failed pre-flight refuses and the
-    /// download never launches.
     pub fn download(&self, node: &str, request: &DownloadRequest) -> Result<Value, ManageError> {
         let target = self.target_for(node)?;
         Ok(self.downloads.download(&target, request)?)
     }
 
-    /// The recent-management-events feed (#106): the newest audit rows
-    /// (same cap as the `/api/snapshot` feed) + the designated box's
-    /// Node name for the sidebar's box entry.
     pub fn events(&self) -> Result<Value, ManageError> {
         Ok(json!({
             "events": to_value(self.store.audit_events(EVENTS_LIMIT)?)?,
@@ -572,8 +439,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// The fake Node (#72/#80 precedent): records every invocation,
-    /// answers `list`/`state`/`df` with fixtures, everything else ok.
     #[derive(Clone)]
     struct FakeNode {
         calls: Arc<Mutex<Vec<(Verb, Value)>>>,
@@ -634,8 +499,6 @@ mod tests {
         }
     }
 
-    /// The API under test + its store + the tempdir that must outlive
-    /// both (the secrets store roots at `base`).
     fn api(node: FakeNode) -> (ManageApi<FakeNode>, Arc<Store>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tmp dir");
         let store = Arc::new(
@@ -662,14 +525,9 @@ mod tests {
         (api, store, dir)
     }
 
-    // --- drill-down ------------------------------------------------------
-
     #[test]
     fn drill_down_merges_list_state_and_ledger() {
         let (api, store, _dir) = api(FakeNode::new());
-        // The ledger is keyed by the Node the rows were recorded under
-        // — the store's own name ("gym-node" here), which is also the
-        // drill-down's Node: last-used rides through.
         store
             .record_model_usage(&["qwen3-1.7b.gguf".to_owned()], 1000.0)
             .expect("usage");
@@ -696,7 +554,6 @@ mod tests {
         assert_eq!(models[0]["last_used"], 1000.0);
         assert_eq!(models[1]["name"], "org/model/two.gguf");
         assert_eq!(models[1]["last_used"], Value::Null);
-        // The verbs rode the audited seam: list + state rows landed.
         let verbs: Vec<String> = store
             .audit_events(EVENTS_LIMIT)
             .expect("audit")
@@ -722,7 +579,6 @@ mod tests {
         store
             .record_model_usage(&["a.gguf".to_owned()], 20.0)
             .expect("usage");
-        // Recency, not frequency: last MAX wins, LRU-first order.
         assert_eq!(
             store.model_usage_for_node("gym-node").expect("rows"),
             vec![("b.gguf".to_owned(), 10.0), ("a.gguf".to_owned(), 20.0)]
@@ -754,8 +610,6 @@ mod tests {
         assert!(error.to_string().contains("provisioning"));
     }
 
-    // --- actions ---------------------------------------------------------
-
     #[test]
     fn action_allowlist_gates_the_verb() {
         let (api, _store, _dir) = api(FakeNode::new());
@@ -764,8 +618,6 @@ mod tests {
             .expect_err("refused");
         assert!(matches!(error, ManageError::VerbNotAllowed(_)), "{error:?}");
         for verb in ACTION_VERBS {
-            // Every allowlisted verb passes the gate (argument and
-            // target concerns are covered below).
             let refused = api
                 .action("gym-node", verb, &json!({}))
                 .expect_err("refused");
@@ -787,8 +639,6 @@ mod tests {
                 &json!({"engine": "llama.cpp", "model": "qwen3-1.7b.gguf"}),
             )
             .expect("load");
-        // The composition: pull-back first (an archived model returns),
-        // then load (#102, spec #39).
         let verbs: Vec<Verb> = node.recorded().iter().map(|(verb, _)| *verb).collect();
         assert_eq!(verbs, vec![Verb::PullBack, Verb::Load], "{verbs:?}");
         assert_eq!(result["pullback"]["ok"], true);
@@ -826,13 +676,11 @@ mod tests {
             ],
             "{verbs:?}"
         );
-        // The engine argument rides the call args.
         let kill = calls
             .iter()
             .find(|(verb, _)| *verb == Verb::Kill)
             .expect("kill call");
         assert_eq!(kill.1["engine"], "vllm");
-        // Every execution wrote a hub-ui audit row (#82).
     }
 
     #[test]
@@ -860,22 +708,17 @@ mod tests {
     #[test]
     fn box_cleanup_delete_needs_the_designated_box() {
         let (api, _store, _dir) = api(FakeNode::new());
-        // A non-box Node refuses: cleanup-delete exists only on the box.
         let error = api
             .action("gym-node", "box-cleanup-delete", &json!({"models": ["m1"]}))
             .expect_err("refused");
         assert!(matches!(error, ManageError::NotBox { .. }), "{error:?}");
     }
 
-    // --- config / download / events --------------------------------------
-
     #[test]
     fn config_read_answers_the_node_file_shape() {
         let (_api, _store, dir) = api(FakeNode::new());
-        // The fake's configure read needs a config file to read.
         let config = dir.path().join("llama.cpp.toml");
         std::fs::write(&config, "--ctx 8192\n").expect("write");
-        // Point the fake at the file through a configure-aware fake.
         #[derive(Clone)]
         struct ConfigFakeNode(std::path::PathBuf);
         impl NodeVerbs for ConfigFakeNode {

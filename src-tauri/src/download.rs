@@ -1,23 +1,3 @@
-//! Download execution + Hub-side orchestration (ticket #81, spec #57
-//! Family 6 §Verbs & semantics (Downloads); ADR-0007/0008).
-//!
-//! Node side ([`run`]): the `download` verb's per-target native
-//! execution — HF repos via `hf download` (`.incomplete` + Range resume,
-//! LFS etag = sha256 — both native to the tool), Ollama registry models
-//! via `ollama pull` (layered; Range resume + sha256 streamed during
-//! download), llama.cpp via the router's resumable `POST /models` +
-//! `/models/sse` progress. Integrity is the native tools' own — this
-//! module honors their verdicts and never re-implements hashing.
-//!
-//! HF_TOKEN (ADR-0007): Node-local, read from the 0600 store at download
-//! time, handed to the child via env only — never argv, never the
-//! envelope, never audit; tool output is redacted against the token
-//! before it rides a response.
-//!
-//! Hub side ([`Downloads`]): the df pre-flight over SSH gates the launch
-//! — a failed pre-flight refuses, the download never launches (HF's own
-//! disk check is warning-only, so this is the real gate).
-
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Command;
@@ -33,19 +13,8 @@ use crate::secrets::{NodeSecrets, Secret};
 use crate::ssh::SshTarget;
 use crate::store::Store;
 
-/// Silence budget for the router's SSE stream: a download that emits no
-/// event for this long is dead — abort there. There is no total budget
-/// (a large pack may run for hours) and cancel is out of scope for #81,
-/// so a hung router holds the verb until the stream dies.
-/// shortcut: no total budget and no cancel — add both when download cancel lands.
 const SSE_SILENCE: Duration = Duration::from_secs(120);
 
-/// Run one `download` verb execution on the Node: the per-target native
-/// tool for an allowlisted `source` (`hf` | `ollama` | `llamacpp`).
-///
-/// # Errors
-/// [`NodeError::Validation`] on an unknown source; the native tool's own
-/// verdict (exit status, router SSE terminal event) otherwise.
 pub fn run(
     agent: &ureq::Agent,
     ctx: &NodeContext,
@@ -69,9 +38,6 @@ pub fn run(
     }
 }
 
-/// HF repo: `hf download` into the models dir. Resume (`.incomplete` +
-/// Range) and integrity (LFS etag = sha256) are native to the tool; the
-/// token rides the child env when the store holds one (ADR-0007).
 fn hf_download(ctx: &NodeContext, model: &str) -> Result<Value, NodeError> {
     if ctx.models_dir.as_os_str().is_empty() {
         return Err(NodeError::Unconfigured(
@@ -91,10 +57,6 @@ fn hf_download(ctx: &NodeContext, model: &str) -> Result<Value, NodeError> {
     Ok(downloaded("hf", model))
 }
 
-/// Ollama registry model: `ollama pull` — layered fetch; blobs at or
-/// above the resume threshold keep a `.tmp` partial resumed via Range,
-/// sha256 is streamed during download and a mismatch fails the pull
-/// (all native to the tool).
 fn ollama_pull(ctx: &NodeContext, model: &str) -> Result<Value, NodeError> {
     let mut cmd = tool_command(ctx, "ollama");
     cmd.arg("pull").arg(model);
@@ -102,10 +64,6 @@ fn ollama_pull(ctx: &NodeContext, model: &str) -> Result<Value, NodeError> {
     Ok(downloaded("ollama", model))
 }
 
-/// llama.cpp router: the resumable `POST /models` — the router keeps
-/// partials, a re-post resumes, and nothing here ever DELETEs (that
-/// would drop them) — then `/models/sse` until the router's terminal
-/// event: the download's own verdict, integrity included.
 fn router_download(agent: &ureq::Agent, url: &str, model: &str) -> Result<Value, NodeError> {
     let mut resp = agent
         .post(&format!("{url}/models"))
@@ -121,15 +79,8 @@ fn router_download(agent: &ureq::Agent, url: &str, model: &str) -> Result<Value,
     Ok(downloaded("llamacpp", model))
 }
 
-/// Consume the router's SSE progress stream until its terminal event.
-/// The event names are live-verified (docs/research/engine-management-surfaces.md
-/// §3.3); the wire framing is not, so the match is loose on the event
-/// name per line. A `stopped: true` event (pause) rides the failure
-/// branch with its payload — cancel is out of scope (#81).
 fn sse_verdict(url: &str) -> Result<(), NodeError> {
     let sse_url = format!("{url}/models/sse");
-    // No total budget (a pack may run for hours); a silent stream past
-    // SSE_SILENCE is dead — abort there.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -156,8 +107,6 @@ fn sse_verdict(url: &str) -> Result<(), NodeError> {
                 )));
             }
             Ok(_) => {
-                // "data: {...}" framing or a bare JSON line; the event
-                // name is what matters.
                 let payload = line.strip_prefix("data:").unwrap_or(line.as_str()).trim();
                 if payload.contains("download_finished") {
                     return Ok(());
@@ -175,11 +124,6 @@ fn sse_verdict(url: &str) -> Result<(), NodeError> {
     }
 }
 
-/// Spawn one native tool to completion: stdout/stderr are captured (the
-/// child must never write the Dispatcher's stdout — the protocol
-/// channel) and the exit status is the tool's verdict. A failure's
-/// output rides the refusal, output-encoded and redacted against the
-/// token.
 fn run_tool(
     cmd: &mut Command,
     what: &'static str,
@@ -200,9 +144,6 @@ fn run_tool(
     Err(NodeError::Io(format!("{what} {model}: {detail}")))
 }
 
-/// The native tool command: bare name on PATH, or — the test seam — the
-/// `tools_dir` stub resolved by absolute path (std resolves a bare name
-/// through the ambient PATH; a child-env PATH cannot redirect it).
 fn tool_command(ctx: &NodeContext, tool: &str) -> Command {
     match &ctx.tools_dir {
         Some(dir) => Command::new(dir.join(tool)),
@@ -210,10 +151,6 @@ fn tool_command(ctx: &NodeContext, tool: &str) -> Command {
     }
 }
 
-/// The stored HF_TOKEN, when the Node's store holds one. An absent
-/// store (or an unresolvable platform dir) degrades to the anonymous
-/// attempt: ungated repos need no token, gated ones fail natively at
-/// the hub.
 fn hf_token(ctx: &NodeContext) -> Result<Option<Secret>, NodeError> {
     let store = match &ctx.secrets_base {
         Some(dir) => NodeSecrets::open(dir.as_path()),
@@ -230,9 +167,6 @@ fn hf_token(ctx: &NodeContext) -> Result<Option<Secret>, NodeError> {
     Ok(token)
 }
 
-/// Redact the token out of tool output before it rides a response
-/// envelope — #82's audit rows derive from these, and the token never
-/// appears in audit either (ADR-0007).
 fn redact(text: String, token: Option<&Secret>) -> String {
     match token {
         Some(token) => text.replace(token.expose(), "[redacted]"),
@@ -244,60 +178,28 @@ fn downloaded(source: &'static str, model: &str) -> Value {
     json!({ "source": source, "model": model, "status": "downloaded" })
 }
 
-// --- hub side: df pre-flight + launch ---------------------------------
-
-/// One download request: the source + model ride the verb; the expected
-/// size is the Hub-side pre-flight input when known (the download modal
-/// supplies it from the registry API — without it the df answer alone
-/// gates the launch).
 pub struct DownloadRequest {
-    /// Download source: `hf`, `ollama`, or `llamacpp`.
     pub source: String,
-    /// Model/repo identifier (the Node's charset validation gates it).
     pub model: String,
-    /// The declared engine a `llamacpp` download rides (its router);
-    /// unused for the other sources.
     pub engine: Option<String>,
-    /// Expected artifact size in bytes, when known.
     pub size_bytes: Option<u64>,
 }
 
-/// Hub-side download failure: the pre-flight gate, the capacity gate,
-/// or the launch itself.
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
-    /// The df pre-flight failed: the download is refused, never launched
-    /// (acceptance criterion 1).
     #[error("df pre-flight failed: {0}")]
     Preflight(#[source] DispError),
-    /// The pre-flight answered, but free space is below the expected
-    /// artifact size — HF's own disk check is warning-only, so this is
-    /// the real gate.
     #[error("insufficient disk space: {free_bytes} bytes free, {needed_bytes} needed")]
-    InsufficientSpace {
-        /// Free bytes the Node reported.
-        free_bytes: u64,
-        /// Bytes the caller expected the artifact to need.
-        needed_bytes: u64,
-    },
-    /// The download verb itself failed (transport, version pin, refusal).
+    InsufficientSpace { free_bytes: u64, needed_bytes: u64 },
     #[error("download failed: {0}")]
     Launch(#[source] DispError),
 }
 
-/// Hub-side download orchestration (spec #57 Family 6): the df
-/// pre-flight over SSH gates the launch, then the `download` verb
-/// executes Node-side. The Node-side verb seam is [`NodeVerbs`] (the
-/// real implementation is [`HubDispatcher`]); tests drive a fake.
 pub struct Downloads<D: NodeVerbs = HubDispatcher> {
     verbs: D,
 }
 
 impl Downloads<AuditedVerbs<HubDispatcher>> {
-    /// Store rooted at `base` (the platform config dir, like
-    /// [`HubDispatcher`]); `audit_store` is the Hub store the audit
-    /// rows ride (#82 — every invocation records as
-    /// [`Surface::HubUi`]).
     pub fn open(base: &Path, audit_store: Arc<Store>) -> Self {
         Self {
             verbs: AuditedVerbs::new(HubDispatcher::open(base), audit_store, Surface::HubUi),
@@ -306,21 +208,10 @@ impl Downloads<AuditedVerbs<HubDispatcher>> {
 }
 
 impl<D: NodeVerbs> Downloads<D> {
-    /// Composition over an explicit verb seam — the test seam (the
-    /// [`crate::config_history::ConfigHistory::with_verbs`] precedent):
-    /// the production wiring is [`Downloads::open`].
     pub fn with_verbs(verbs: D) -> Self {
         Self { verbs }
     }
 
-    /// One download: the df pre-flight first — a failed pre-flight
-    /// refuses and the download never launches — then the verb.
-    ///
-    /// # Errors
-    /// [`DownloadError::Preflight`] when the pre-flight fails,
-    /// [`DownloadError::InsufficientSpace`] when free space is below the
-    /// expected size, [`DownloadError::Launch`] when the verb itself
-    /// fails.
     pub fn download(
         &self,
         target: &SshTarget,
@@ -373,10 +264,6 @@ mod tests {
 
     const TOKEN: &str = "hf_abcdefghijklmnopqrstuvwxyz012345";
 
-    // --- node side: stub native tools ------------------------------------
-
-    /// A Node fixture: models dir, stub `hf`/`ollama` tools, and a
-    /// secrets store holding the token.
     struct Fixture {
         dir: tempfile::TempDir,
     }
@@ -390,12 +277,6 @@ mod tests {
             for tool in ["hf", "ollama"] {
                 let path = tools.join(tool);
                 write_stub(&path, &tools, dir.path());
-                // Warm the just-written stub: the real execs ride the
-                // production dispatcher — a transient ETXTBSY on the
-                // write-then-exec would surface as an opaque Io refusal
-                // (#57 review). The warm exec logs and touches the
-                // sentinel; remove both so the fixture matches the
-                // pre-warm shape the assertions count.
                 crate::testutil::warm_script(&path);
             }
             let _ = std::fs::remove_file(tools.join("tool.log"));
@@ -430,11 +311,6 @@ mod tests {
         }
     }
 
-    /// A stub native tool: records argv + the token env it received,
-    /// leaves a partial-download sentinel behind, and honours a verdict
-    /// marker (content → stderr, exit 1) when one is present. Paths are
-    /// baked in by the test — no environment scaffolding leaks into
-    /// production code.
     fn write_stub(path: &Path, tools: &Path, root: &Path) {
         let log = tools.join("tool.log");
         let verdict = tools.join("verdict");
@@ -485,8 +361,6 @@ mod tests {
     fn resume_rides_the_native_partial_never_a_reset() {
         let fx = Fixture::new();
         let ctx = fx.context();
-        // interruption + retry: each retry re-invokes the resumable tool,
-        // and the partial it left behind survives — the verb never wipes.
         for _ in 0..2 {
             let response = dispatch_download(&ctx, json!({"source": "hf", "model": "org/repo"}));
             assert!(response.ok, "{:?}", response.error);
@@ -497,7 +371,6 @@ mod tests {
         );
         let invocations = fx.log().lines().filter(|l| l.starts_with("argv:")).count();
         assert_eq!(invocations, 2, "each retry re-invokes the resumable tool");
-        // ollama: the same posture — its .tmp + Range resume is native.
         let response = dispatch_download(&ctx, json!({"source": "ollama", "model": "llama3.2:1b"}));
         assert!(response.ok, "{:?}", response.error);
     }
@@ -549,7 +422,6 @@ mod tests {
             assert!(!response.ok, "{args} must be refused");
             assert_eq!(response.error.expect("error").code, "validation", "{args}");
         }
-        // llamacpp rides a declared llama.cpp engine (the router).
         let mut routed = fx.context();
         routed.engines = vec![EngineEntry {
             id: "vllm".to_owned(),
@@ -561,7 +433,6 @@ mod tests {
         );
         assert!(!response.ok);
         assert_eq!(response.error.expect("error").code, "validation");
-        // hf needs a models dir.
         let mut no_dir = fx.context();
         no_dir.models_dir = PathBuf::new();
         let response = dispatch_download(&no_dir, json!({"source": "hf", "model": "org/repo"}));
@@ -569,10 +440,6 @@ mod tests {
         assert_eq!(response.error.expect("error").code, "unconfigured");
     }
 
-    // --- fake llama.cpp router -------------------------------------------
-
-    /// A loopback fake llama.cpp router: records POST /models bodies and
-    /// answers GET /models/sse with the queued SSE stream (then closes).
     struct FakeRouter {
         base_url: String,
         calls: Arc<Mutex<Vec<Value>>>,
@@ -711,7 +578,6 @@ mod tests {
         let args = json!({"source": "llamacpp", "engine": "llama.cpp", "model": model});
         let response = dispatch_download(&ctx, args.clone());
         assert!(response.ok, "{:?}", response.error);
-        // resume: a re-post resumes — the verb never deletes, both posts ride.
         let response = dispatch_download(&ctx, args);
         assert!(response.ok, "{:?}", response.error);
         let calls = router.calls();
@@ -735,9 +601,6 @@ mod tests {
         router.stop();
     }
 
-    // --- hub side ----------------------------------------------------------
-
-    /// The scripted df answer.
     enum DfAnswer {
         Ok(u64),
         NoField,
@@ -902,7 +765,6 @@ mod tests {
         let args = fake.calls.lock().expect("calls")[1].1.clone();
         assert_eq!(args["source"], "hf");
         assert_eq!(args["model"], "org/repo");
-        // no size hint: the df answer alone gates the launch.
         fake.set_df(DfAnswer::Ok(1));
         let data = downloads
             .download(&target("node-a"), &request(None))

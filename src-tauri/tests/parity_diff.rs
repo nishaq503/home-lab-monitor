@@ -1,24 +1,13 @@
-//! Port of `tests/parity/test_diff.py`: two real captures must be green;
-//! mutations must be caught; ADR-0002 seam divergences whitelisted.
-//!
-//! The diff tests drive the real monitor: the debug binary
-//! (`CARGO_BIN_EXE_home-lab-monitor`), captured twice into shared bundles
-//! (the Python era's `setUpClass`); each mutation test copies bundle `a`
-//! into its own directory first — test threads run in parallel, so every
-//! mutation gets a unique name.
-
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 
-#[allow(dead_code)] // each test binary uses a subset of the shared harness
+#[allow(dead_code)]
 mod common;
 use common::capture::{CaptureOptions, capture_bundle};
 use common::diff::diff_bundles;
 
-/// The diff tests drive the real monitor: tick 0.2, min_ticks 2 (the
-/// Python-era `_OPTS`).
 fn opts() -> CaptureOptions {
     CaptureOptions {
         monitor: vec![
@@ -33,8 +22,6 @@ fn opts() -> CaptureOptions {
     }
 }
 
-/// Two independent real captures (different ts, tick count, file sizes),
-/// taken once per test-binary run.
 struct Shared {
     tmp: tempfile::TempDir,
     a: PathBuf,
@@ -54,8 +41,6 @@ fn shared() -> &'static Shared {
     &SHARED
 }
 
-/// Copy bundle `a` into a uniquely named directory under the shared tempdir
-/// (the Python-era `_mutated`).
 fn mutated(name: &str) -> PathBuf {
     let p = shared().tmp.path().join(name);
     let _ = std::fs::remove_dir_all(&p);
@@ -106,19 +91,15 @@ fn two_real_captures_are_green() {
 
 #[test]
 fn db_only_diffs_rows_and_schema_without_meta() {
-    // Ticket #16: a store-only core run has no monitor — the candidate
-    // lacks meta/api.
     let p = mutated("db-only-cand");
     std::fs::remove_dir_all(p.join("api")).expect("rm api");
     std::fs::remove_file(p.join("meta.json")).expect("rm meta.json");
     assert!(diff_bundles(&shared().a, &p, true).is_empty());
-    // Full mode still requires the monitor-run metadata.
     assert!(
         diff_bundles(&shared().a, &p, false)
             .iter()
             .any(|d| d.contains("meta"))
     );
-    // Row mutations stay caught in db_only mode.
     let mut rows = load(&p.join("db/ticks.json"));
     for row in rows.as_array_mut().expect("ticks rows").iter_mut() {
         row["gpu_used"] = json!(1.0);
@@ -146,11 +127,6 @@ fn value_mutation_is_red() {
 
 #[test]
 fn seam_divergences_are_whitelisted() {
-    // ADR-0002 reserved divergences: node column, composite PKs, node_name
-    // API field, meta table; ADR-0005/spec #66: the engine-keyed `ticks`
-    // snapshot field; #82: the additive `audit` table and snapshot feed.
-    // The Rust candidate carries them all; strip them from a base copy to
-    // simulate the older bundle the whitelist was reserved against.
     let p = mutated("mut-seam");
     for file in ["db/ticks.json", "db/turns.json"] {
         let mut doc = load(&p.join(file));
@@ -215,7 +191,6 @@ fn undeclared_schema_change_is_red() {
             .and_then(Value::as_str)
             == Some("prefill_tok_s")
         {
-            // REAL → TEXT
             col.as_array_mut().expect("column row")[1] = json!("TEXT");
             found = true;
             break;

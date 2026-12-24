@@ -1,8 +1,3 @@
-//! Port of `tests/test_footprint.py`: the footprint-trend sampler
-//! (ticket #23) driven as the binary's `sample`/`measure` subcommands
-//! against a fake procfs tree and a throwaway HTTP server; nothing
-//! here touches a real process tree.
-
 use std::path::Path;
 use std::process::Command;
 
@@ -57,9 +52,6 @@ fn run_bin(args: &[&str]) -> (Option<i32>, String, String) {
     )
 }
 
-/// A throwaway server answering 200 to any GET (the Python era's
-/// `_ReadyHandler`); one request is the contract — `wait_ready`'s
-/// first probe succeeds, then the thread ends and the port closes.
 fn ready_server() -> u16 {
     let server = tiny_http::Server::http("127.0.0.1:0").expect("server");
     let port = match server.server_addr() {

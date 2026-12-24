@@ -24,7 +24,7 @@ Nothing merges to `main` or ships as a release tag on a commit with failing chec
 
 Run locally before merging; they mirror the CI job exactly:
 
-1. `prek run --all-files` — cargo fmt, cargo clippy, cargo test (full Rust suite incl. the parity harness), Biome format/lint, Prettier, shellcheck, shfmt. The format hooks rewrite files in place: re-run until clean, then commit the formatted output.
+1. `prek run --all-files` — cargo fmt, cargo clippy, cargo test (full Rust suite incl. the parity harness), ban-rust-comments, Biome format/lint, Prettier, shellcheck, shfmt. The format hooks rewrite files in place: re-run until clean, then commit the formatted output.
 
 ### Before cutting a release
 

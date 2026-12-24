@@ -1,27 +1,3 @@
-//! Alert delivery + suppression (spec #57 Family 2, ticket #95): the
-//! rule engine's delivery seam. An Alert [`crate::rules`] records rides
-//! from here to the configured channels — the tray-native notification
-//! (`tauri-plugin-notification`, bound by the desktop shell only), the
-//! webhook and ntfy endpoints over ureq POST — under one tier routing
-//! and one suppression gate.
-//!
-//! Routing (spec #57): CAREFUL reaches the tray only; WARNING and
-//! CRITICAL reach every configured channel; resolutions ride only
-//! episodes that reached WARNING/CRITICAL. Suppression — quiet hours
-//! (one recurring daily window, local time) and maintenance mode
-//! (manual tray toggle, takes precedence) — gates DELIVERY only:
-//! events are always recorded, and the dead-man ping is unaffected.
-//!
-//! The dead-man ping is the liveness heartbeat: every
-//! [`DEFAULT_DEADMAN_INTERVAL_S`] (configurable) while the poller
-//! lives, stopping when it dies — an external listener alarms on
-//! silence.
-//!
-//! Local time without a timezone database (the dependency constraint
-//! names none): [`local_offset_s`] reads the system zone file
-//! (`/etc/localtime`, TZif — Linux and macOS), falling back to UTC
-//! where no zone file is readable (Windows, minimal containers).
-
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,57 +7,31 @@ use serde_json::{Value, json};
 
 use crate::rules::Tier;
 
-/// Default dead-man cadence in seconds (spec #57: "every 60 s,
-/// configurable").
 pub const DEFAULT_DEADMAN_INTERVAL_S: f64 = 60.0;
 
-/// The tray channel: the desktop shell binds a sink raising an OS
-/// notification via `tauri-plugin-notification`; headless leaves it
-/// unbound.
 pub type TraySink = Arc<dyn Fn(&AlertEvent) + Send + Sync>;
 
-/// One delivery event: an Alert episode opening or resolving as the
-/// rule engine records it.
 #[derive(Debug, Clone)]
 pub struct AlertEvent {
-    /// The episode's tier — a resolution carries the tier the episode
-    /// opened at.
     pub tier: Tier,
-    /// The rule name in the `[alerts.<rule>]` vocabulary.
     pub rule: String,
-    /// The Engine that produced the episode.
     pub target: String,
-    /// The triggering value at open; `None` on resolutions and
-    /// signal-absent episodes.
     pub value: Option<f64>,
-    /// Wall-clock second the event happened on.
     pub ts: f64,
-    /// True when the episode resolved.
     pub resolved: bool,
 }
 
-/// One recurring daily quiet-hours window: minutes since local
-/// midnight. A window whose end precedes its start wraps past midnight;
-/// equal stops disable it (config refuses the pair).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuietHours {
-    /// `quiet_start` in minutes since local midnight.
     pub start_min: u32,
-    /// `quiet_end` in minutes since local midnight.
     pub end_min: u32,
 }
 
-/// Resolved `[delivery]` config: the HTTP endpoints, the quiet-hours
-/// window, and the dead-man cadence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeliveryConfig {
-    /// Generic webhook endpoint: one JSON POST per delivered event.
     pub webhook_url: Option<String>,
-    /// ntfy topic endpoint: the same JSON POST.
     pub ntfy_url: Option<String>,
-    /// The quiet-hours window; `None` disables quiet hours.
     pub quiet_hours: Option<QuietHours>,
-    /// Dead-man ping cadence in seconds.
     pub deadman_interval_s: f64,
 }
 
@@ -96,9 +46,6 @@ impl Default for DeliveryConfig {
     }
 }
 
-/// The suppression decision as a shareable value (#105): the routing
-/// layer rides the same maintenance + quiet-hours gate as alert
-/// delivery — it gates DELIVERY only, never recording (#95's rule).
 #[derive(Debug, Clone)]
 pub struct SuppressionGate {
     quiet_hours: Option<QuietHours>,
@@ -106,8 +53,6 @@ pub struct SuppressionGate {
 }
 
 impl SuppressionGate {
-    /// A gate over the quiet-hours window and the maintenance flag
-    /// (the tray toggle's flag; it takes precedence).
     pub fn new(quiet_hours: Option<QuietHours>, maintenance: Arc<AtomicBool>) -> Self {
         Self {
             quiet_hours,
@@ -115,19 +60,14 @@ impl SuppressionGate {
         }
     }
 
-    /// Suppressed at wall-clock second `ts`: its local minute decides
-    /// the quiet-hours window.
     pub fn suppressed_at(&self, ts: f64) -> bool {
         self.suppressed_minutes(local_minutes_of_day(ts, local_offset_s()))
     }
 
-    /// Suppressed right now (wall clock).
     pub fn suppressed_now(&self) -> bool {
         self.suppressed_at(now_epoch_s())
     }
 
-    /// The gate over a local minute: maintenance takes precedence;
-    /// otherwise the quiet-hours window decides.
     fn suppressed_minutes(&self, minute: u32) -> bool {
         if self.maintenance.load(AtomicOrdering::Relaxed) {
             return true;
@@ -136,9 +76,6 @@ impl SuppressionGate {
             .is_some_and(|window| in_quiet_window(minute, window))
     }
 }
-/// The delivery layer: one per process, shared by every Engine's rule
-/// engine. Channel failures log and drop — delivery never breaks the
-/// poll loop (the rule engine's store-failure rule).
 pub struct Delivery {
     config: DeliveryConfig,
     gate: SuppressionGate,
@@ -147,9 +84,6 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// A delivery layer for `config`, gated by `maintenance` (the tray
-    /// toggle's flag), with `tray` bound once the shell exists and
-    /// `timeout_s` bounding every HTTP call.
     pub fn new(
         config: DeliveryConfig,
         maintenance: Arc<AtomicBool>,
@@ -169,14 +103,10 @@ impl Delivery {
         }
     }
 
-    /// Bind the tray sink — the desktop shell calls this once it has an
-    /// app handle; events before the bind reach no tray.
     pub fn set_tray_sink(&self, sink: TraySink) {
         *self.tray.lock().unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
-    /// Deliver one event through the routed channels, unless suppressed
-    /// (maintenance, then quiet hours — delivery only, never recording).
     pub fn deliver(&self, event: &AlertEvent) {
         if self.suppressed(event.ts) {
             tracing::debug!(
@@ -187,9 +117,6 @@ impl Delivery {
             );
             return;
         }
-        // Tier routing: CAREFUL reaches the tray only; WARNING/CRITICAL
-        // reach every configured channel. A CAREFUL episode's resolution
-        // rides nowhere — resolutions exist only for WARNING/CRITICAL.
         if event.tier < Tier::Warning {
             if !event.resolved
                 && let Some(tray) = self.tray_sink()
@@ -210,11 +137,6 @@ impl Delivery {
         }
     }
 
-    /// Notify a management event (#102 — archive moves): one JSON POST
-    /// to each configured HTTP endpoint, under the same suppression as
-    /// alerts (maintenance, then quiet hours — delivery only, never
-    /// recording). The tray sink carries `AlertEvent` shape only;
-    /// management events ride webhook/ntfy.
     pub fn notify_management(&self, ts: f64, payload: Value) {
         if self.suppressed(ts) {
             tracing::debug!("management delivery suppressed");
@@ -228,9 +150,6 @@ impl Delivery {
         }
     }
 
-    /// Start the dead-man ping loop when at least one HTTP endpoint is
-    /// configured: a liveness heartbeat while `alive` holds, stopping
-    /// when it drops. Suppression never touches it.
     pub fn spawn_deadman(&self, alive: Arc<AtomicBool>) {
         let urls: Vec<String> = [
             self.config.webhook_url.as_deref(),
@@ -252,8 +171,6 @@ impl Delivery {
         .run();
     }
 
-    /// The suppression gate at wall-clock second `ts`: its local
-    /// minute decides the quiet-hours window.
     fn suppressed(&self, ts: f64) -> bool {
         self.gate.suppressed_at(ts)
     }
@@ -266,9 +183,6 @@ impl Delivery {
     }
 }
 
-/// The dead-man ping loop (spec #57 Family 2): pings every configured
-/// endpoint while the poller lives — an external listener alarms on
-/// silence — and ends when the poller's alive flag drops.
 struct Deadman {
     agent: ureq::Agent,
     urls: Vec<String>,
@@ -277,9 +191,6 @@ struct Deadman {
 }
 
 impl Deadman {
-    /// Spawn the loop: one ping per `interval_s`, the alive flag checked
-    /// each cycle — poller death stops the pings within one interval
-    /// (one in-flight ping may slip through).
     fn run(self) {
         std::thread::spawn(move || {
             loop {
@@ -297,24 +208,18 @@ impl Deadman {
     }
 }
 
-/// Wall-clock epoch seconds now; `0.0` when the clock predates the epoch.
 fn now_epoch_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Minutes since local midnight for UTC epoch seconds `epoch_s`, at UTC
-/// offset `offset_s` (seconds east).
 fn local_minutes_of_day(epoch_s: f64, offset_s: i32) -> u32 {
     let local = epoch_s + f64::from(offset_s);
     let secs_of_day = local.rem_euclid(86_400.0);
     (secs_of_day / 60.0) as u32
 }
 
-/// True when `minute` (minutes since local midnight) falls in the
-/// recurring daily window `[start_min, end_min)`: a window whose end
-/// precedes its start wraps past midnight.
 fn in_quiet_window(minute: u32, window: QuietHours) -> bool {
     let (start, end) = (window.start_min, window.end_min);
     match start.cmp(&end) {
@@ -324,9 +229,6 @@ fn in_quiet_window(minute: u32, window: QuietHours) -> bool {
     }
 }
 
-/// The wire payload (spec #57): `{tier, rule, target, value, ts}` plus
-/// `resolved: true` on resolutions — the one shape every HTTP endpoint
-/// (webhook, ntfy) receives.
 fn event_payload(event: &AlertEvent) -> Value {
     let mut payload = json!({
         "tier": event.tier.as_str(),
@@ -341,8 +243,6 @@ fn event_payload(event: &AlertEvent) -> Value {
     payload
 }
 
-/// POST one JSON payload to `url`; non-2xx and transport failures log
-/// and drop — delivery never breaks the poll loop.
 fn post(agent: &ureq::Agent, url: &str, payload: &Value) {
     let body = match serde_json::to_string(payload) {
         Ok(body) => body,
@@ -361,10 +261,6 @@ fn post(agent: &ureq::Agent, url: &str, payload: &Value) {
     }
 }
 
-/// Local UTC offset in seconds (east-positive) from the system zone
-/// file — `/etc/localtime` on Linux and macOS. `0` (UTC) when no zone
-/// file is readable (Windows, minimal containers): quiet hours there
-/// evaluate in UTC.
 fn local_offset_s() -> i32 {
     std::fs::read("/etc/localtime")
         .ok()
@@ -372,16 +268,10 @@ fn local_offset_s() -> i32 {
         .unwrap_or(0)
 }
 
-/// The UTC offset (seconds east) at `epoch` per the TZif bytes
-/// (RFC 8536): the v2 (64-bit `time_t`) block when the file carries
-/// one, else the v1 block. `None` when the bytes are not a readable
-/// TZif file.
 fn tzif_offset_at(bytes: &[u8], epoch: i64) -> Option<i32> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return None;
     }
-    // Header: magic (4) + version (1) + reserved (15) + six u32 BE
-    // counts — isut, isstd, leap, transitions, types, chars.
     let counts = |off: usize| -> Option<[usize; 6]> {
         let mut counts = [0usize; 6];
         for (slot, count) in counts.iter_mut().enumerate() {
@@ -394,14 +284,9 @@ fn tzif_offset_at(bytes: &[u8], epoch: i64) -> Option<i32> {
         Some(counts)
     };
     let v1 = counts(20)?;
-    // The v1 data block sits at 44: transitions (4 B each), their type
-    // indices (1 B), ttinfo records (6 B), leap records (8 B), and the
-    // character strings.
     let [_isut, _isstd, leapcnt, timecnt, typecnt, charcnt] = v1;
     let v1_len = 4 * timecnt + timecnt + 6 * typecnt + 8 * leapcnt + charcnt;
     let v2_off = 44 + v1_len;
-    // Prefer the v2 block (version '2'/'3', its own header + data) when
-    // present; the v1 block's 32-bit transitions overflow in 2038.
     let (data_off, wide, counts) = if bytes.len() >= v2_off + 44
         && matches!(bytes.get(4), Some(b'2' | b'3'))
         && &bytes[v2_off..v2_off + 4] == b"TZif"
@@ -414,8 +299,6 @@ fn tzif_offset_at(bytes: &[u8], epoch: i64) -> Option<i32> {
     if typecnt == 0 {
         return None;
     }
-    // Transitions: i64 BE (wide) or i32 BE, then one type-index byte
-    // each. The last transition at or before `epoch` wins; none → type 0.
     let width = if wide { 8 } else { 4 };
     let mut chosen: Option<(i64, usize)> = None;
     for i in 0..timecnt {
@@ -436,7 +319,6 @@ fn tzif_offset_at(bytes: &[u8], epoch: i64) -> Option<i32> {
     if type_idx >= typecnt {
         return None;
     }
-    // ttinfo: i32 BE gtcoff (seconds east of UTC), u8 isdst, u8 designator.
     let rec = data_off + width * timecnt + timecnt + 6 * type_idx;
     let raw: [u8; 4] = bytes.get(rec..rec + 4)?.try_into().ok()?;
     Some(i32::from_be_bytes(raw))
@@ -450,8 +332,6 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use tiny_http::{Response, Server};
 
-    /// A tiny ureq-callable HTTP endpoint recording every request body —
-    /// the fake webhook the delivery tests POST against.
     struct FakeEndpoint {
         url: String,
         bodies: Arc<StdMutex<Vec<String>>>,
@@ -490,7 +370,6 @@ mod tests {
         }
     }
 
-    /// The tray fake: records every event the sink receives.
     fn tray_sink() -> (TraySink, Arc<StdMutex<Vec<AlertEvent>>>) {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let logged = Arc::clone(&seen);
@@ -566,8 +445,6 @@ mod tests {
 
     #[test]
     fn management_events_reach_every_http_channel() {
-        // #102: archive moves notify through the same channels + the
-        // same suppression as alerts (the tray carries AlertEvent only).
         let webhook = fake_endpoint();
         let ntfy = fake_endpoint();
         let delivery = delivery(
@@ -593,7 +470,6 @@ mod tests {
         delivery.deliver(&event(Tier::Careful, false));
         assert!(webhook.posted().is_empty());
         assert_eq!(tray_count(&seen), 1);
-        // A CAREFUL episode's resolution rides nowhere.
         delivery.deliver(&event(Tier::Careful, true));
         assert!(webhook.posted().is_empty());
         assert_eq!(tray_count(&seen), 1);
@@ -643,7 +519,6 @@ mod tests {
         assert!(quiet.suppressed_minutes(1380), "23:00 in window");
         assert!(quiet.suppressed_minutes(300), "05:00 in window");
         assert!(!quiet.suppressed_minutes(600), "10:00 outside");
-        // Maintenance takes precedence: it suppresses outside any window.
         let maint = SuppressionGate::new(None, Arc::new(AtomicBool::new(true)));
         assert!(maint.suppressed_minutes(600));
     }
@@ -681,13 +556,9 @@ mod tests {
         assert_eq!(local_minutes_of_day(0.0, -18_000), 1_140);
     }
 
-    /// A hand-built TZif v2 file: transitions at 1000 (→ the +2 h type)
-    /// and 2000 (→ the +1 h type) — a DST zone's shape, built from the
-    /// format spec, independent of the parser under test.
     fn tzif_v2() -> Vec<u8> {
         let counts = [0u32, 0, 0, 2, 2, 0];
         let mut bytes = Vec::new();
-        // v1 header + block (the v2 block follows; v1 is the fallback).
         bytes.extend_from_slice(b"TZif");
         bytes.push(b'2');
         bytes.extend_from_slice(&[0u8; 15]);
@@ -699,7 +570,6 @@ mod tests {
         bytes.push(1);
         bytes.push(0);
         tzinfo(&mut bytes);
-        // v2 header + block.
         bytes.extend_from_slice(b"TZif");
         bytes.push(b'2');
         bytes.extend_from_slice(&[0u8; 15]);
@@ -714,7 +584,6 @@ mod tests {
         bytes
     }
 
-    /// The two ttinfo records: (+3600, standard), (+7200, daylight).
     fn tzinfo(bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&3600i32.to_be_bytes());
         bytes.push(0);
@@ -736,8 +605,6 @@ mod tests {
 
     #[test]
     fn tzif_falls_back_to_the_v1_block() {
-        // The same file minus the v2 block: version byte 0, 4-byte
-        // transitions.
         let counts = [0u32, 0, 0, 3, 2, 0];
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"TZif");
@@ -778,15 +645,12 @@ mod tests {
         assert!(pings[0]["ts"].as_f64().is_some_and(|ts| ts > 0.0));
         alive.store(false, AtomicOrdering::Relaxed);
         std::thread::sleep(Duration::from_millis(250));
-        // At most one ping may be in flight when the flag drops.
         assert!(
             endpoint.posted().len() - pings.len() <= 1,
             "pings continued after poller death"
         );
     }
 
-    /// The engine seam: a rule engine driving this delivery layer over a
-    /// real store — the recording-vs-delivery boundary.
     fn engine_fixture(
         maintenance: Arc<AtomicBool>,
     ) -> (
@@ -827,7 +691,6 @@ mod tests {
     #[test]
     fn warning_episodes_ride_webhook_and_tray_end_to_end() {
         let (store, webhook, seen, mut engine) = engine_fixture(Arc::new(AtomicBool::new(false)));
-        // 82 °C crosses the bad stop (WARNING); the 30 s hold opens at 131.
         let t = temp_tick(100.0, 82.0);
         engine.evaluate(true, Some(&t), &[], 100.0);
         engine.evaluate(true, Some(&t), &[], 131.0);
@@ -838,7 +701,6 @@ mod tests {
         );
         assert_eq!(webhook.posted().len(), 1);
         assert_eq!(tray_count(&seen), 1);
-        // Clearing resolves the episode: the resolution rides too.
         let cool = temp_tick(132.0, 65.0);
         engine.evaluate(true, Some(&cool), &[], 132.0);
         assert!(store.ongoing_alerts().expect("ongoing").is_empty());
@@ -851,7 +713,6 @@ mod tests {
     #[test]
     fn careful_episodes_stay_off_the_webhook_end_to_end() {
         let (store, webhook, seen, mut engine) = engine_fixture(Arc::new(AtomicBool::new(false)));
-        // 72 °C crosses the warn stop (CAREFUL); the hold opens at 131.
         let t = temp_tick(100.0, 72.0);
         engine.evaluate(true, Some(&t), &[], 100.0);
         engine.evaluate(true, Some(&t), &[], 131.0);
@@ -862,7 +723,6 @@ mod tests {
         );
         assert!(webhook.posted().is_empty());
         assert_eq!(tray_count(&seen), 1);
-        // The resolution rides nowhere — tray stays at the open alone.
         let cool = temp_tick(132.0, 65.0);
         engine.evaluate(true, Some(&cool), &[], 132.0);
         assert!(store.ongoing_alerts().expect("ongoing").is_empty());
@@ -883,7 +743,6 @@ mod tests {
         );
         assert!(webhook.posted().is_empty());
         assert_eq!(tray_count(&seen), 0);
-        // The resolution is recorded too — delivery stays dark.
         let cool = temp_tick(132.0, 65.0);
         engine.evaluate(true, Some(&cool), &[], 132.0);
         assert!(store.ongoing_alerts().expect("ongoing").is_empty());

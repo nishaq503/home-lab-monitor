@@ -1,20 +1,3 @@
-//! Slack transport: HTTPS polling inbound + `chat.postMessage` outbound
-//! (ticket #73, umbrella #57 Family 7; ADR-0009).
-//!
-//! One Slack app, one shared bot token provisioned into each Node's 0600
-//! store ([`crate::secrets::NodeSecrets`], ADR-0007 pattern — never argv,
-//! logs, or config.toml). Inbound polls `conversations.history` per
-//! managed channel and `conversations.replies` per recorded question
-//! thread on an adaptive ~2–3 s cadence, honoring `Retry-After` on 429.
-//! Outbound is plain `chat.postMessage` — no Block Kit buttons (dead
-//! under polling, #53) and no WebSocket (Socket Mode rejected, #53 /
-//! ADR-0009): ureq only.
-//!
-//! Channels: every declared repo gets `#repo-<name>`; `#alerts`, `#logs`,
-//! and `#fleet` are provisioned alongside. [`SlackTransport`] implements
-//! [`RecoverySink`]: crash-recovery question re-posts land in their repo
-//! thread and the re-covered note in `#alerts` (#65's criterion-4 seam).
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,33 +10,20 @@ use crate::bridge::{RecoverySink, RepostedQuestion, lock, re_covered_note, sleep
 use crate::secrets::Secret;
 use crate::store::Store;
 
-/// The `#alerts` sink channel (push — user-side channel setting).
 pub const CHANNEL_ALERTS: &str = "alerts";
-/// The `#logs` sink channel (muted; raw tool_call/token/subagent dumps).
 pub const CHANNEL_LOGS: &str = "logs";
-/// The `#fleet` control bus.
 pub const CHANNEL_FLEET: &str = "fleet";
 
-/// The reserved marker glyph: every Bridge-originated post is prefixed
-/// with it (spec #57 structural stamping; ADR-0009 — system commands
-/// always distinguishable from agent prose).
 pub const BRIDGE_MARKER: &str = "◆ ";
 
-/// Stamp a Bridge-originated post with the reserved marker glyph.
 pub fn stamp_bridge(text: &str) -> String {
     format!("{BRIDGE_MARKER}{text}")
 }
 
-/// Stamp an agent-originated post with its repo prefix — attribution at
-/// wiring time in the Slack-tool wrapper (ADR-0009: cannot be talked out
-/// of). The bracketed prefix can never collide with [`BRIDGE_MARKER`].
 pub fn stamp_agent(repo: &str, text: &str) -> String {
     format!("[{repo}] {text}")
 }
 
-/// The Slack channel a repo's chat lives in: `#repo-<name>`, sanitized to
-/// Slack's channel-name alphabet (lowercase; anything outside
-/// `[a-z0-9-_]` becomes `-`).
 pub fn repo_channel(repo: &str) -> String {
     let mut out = String::with_capacity(repo.len() + "repo-".len());
     out.push_str("repo-");
@@ -67,68 +37,34 @@ pub fn repo_channel(repo: &str) -> String {
     out
 }
 
-/// Transport failure: HTTP, Web API refusal, rate limit, or an
-/// unprovisioned channel.
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {
-    /// Transport-level failure (connection, timeout, protocol).
     #[error("slack transport: {0}")]
     Http(#[from] ureq::Error),
-    /// A non-200, non-429 status the Web API refused with.
     #[error("slack {method}: http {status}")]
-    Status {
-        /// Web API method that failed.
-        method: String,
-        /// HTTP status code.
-        status: u16,
-    },
-    /// `ok: false` from the Web API.
+    Status { method: String, status: u16 },
     #[error("slack {method} refused: {error}")]
-    Api {
-        /// Web API method that refused.
-        method: String,
-        /// The API's `error` string.
-        error: String,
-    },
-    /// 429 rate limit; [`SlackError::Throttled::retry_after`] is the
-    /// `Retry-After` header when present.
+    Api { method: String, error: String },
     #[error("slack {method} throttled (retry after {retry_after:?})")]
     Throttled {
-        /// Web API method that was throttled.
         method: String,
-        /// `Retry-After` seconds, when the header said so.
         retry_after: Option<Duration>,
     },
-    /// The channel was never provisioned or listed.
     #[error("unknown slack channel {0:?}")]
     UnknownChannel(String),
-    /// A response that was not JSON.
     #[error("slack response not JSON: {0}")]
     Json(#[from] serde_json::Error),
-    /// The poll thread could not spawn.
     #[error("slack poll thread: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// The reply-auth pin (#103, spec #57 Family 7 §Safety & auth): the one
-/// Slack user id + team_id whose inbound messages and reactions the
-/// Bridge accepts. Host-side config (Node `config.toml`), not a secret —
-/// the bot token stays in the 0600 store (ADR-0007).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplyPin {
-    /// `agent.slack_user_id` — the pinned user; unset rejects every
-    /// inbound (fail-closed).
     pub user_id: Option<String>,
-    /// `agent.slack_team_id` — the pinned team; unset leaves the team
-    /// dimension unconstrained.
     pub team_id: Option<String>,
 }
 
 impl ReplyPin {
-    /// Whether an inbound sender passes the pin. Fail-closed: an unset
-    /// user pin accepts nothing. The team dimension constrains only
-    /// when both the pin and the inbound name a team — history payloads
-    /// do not always carry one, and a reaction carries none.
     pub fn allows(&self, user: Option<&str>, team: Option<&str>) -> bool {
         match self.user_id.as_deref() {
             Some(pin) if user == Some(pin) => {}
@@ -141,44 +77,24 @@ impl ReplyPin {
     }
 }
 
-/// What the transport needs: the declared repo names (each gets a
-/// `#repo-<name>` channel), the Web API base URL (tests point it at a
-/// loopback fake), the reply-auth pin (#103), and the polling/throttle
-/// timings.
 #[derive(Debug, Clone)]
 pub struct SlackConfig {
-    /// Web API base URL, no trailing slash.
     pub base_url: String,
-    /// Declared repo names; each is provisioned as `#repo-<name>`.
     pub repos: Vec<String>,
-    /// The reply-auth pin every inbound message and reaction is
-    /// checked against (#103).
     pub pin: ReplyPin,
-    /// Cadence after a round that saw new messages (the ~2 s end).
     pub poll_min: Duration,
-    /// Cadence after a quiet round (the ~3 s end).
     pub poll_max: Duration,
-    /// Wait when a 429 carries no `Retry-After`.
     pub throttle_default: Duration,
-    /// Ceiling on any throttle wait.
     pub throttle_cap: Duration,
 }
 
 impl SlackConfig {
-    /// Production Slack Web API base.
     pub const DEFAULT_BASE_URL: &'static str = "https://slack.com/api";
-    /// Production inbound cadence floor: ~2 s adaptive (spec #57).
     pub const DEFAULT_POLL_MIN: Duration = Duration::from_secs(2);
-    /// Production inbound cadence ceiling: ~3 s adaptive (spec #57).
     pub const DEFAULT_POLL_MAX: Duration = Duration::from_secs(3);
-    /// Production throttle wait when `Retry-After` is absent.
     pub const DEFAULT_THROTTLE_DEFAULT: Duration = Duration::from_secs(5);
-    /// Production throttle-wait ceiling.
     pub const DEFAULT_THROTTLE_CAP: Duration = Duration::from_secs(60);
 
-    /// Production config for the declared repos and the reply-auth
-    /// pin: the real API base, the ~2–3 s adaptive band, 5 s/60 s
-    /// throttle bounds.
     pub fn production(repos: Vec<String>, pin: ReplyPin) -> Self {
         Self {
             base_url: Self::DEFAULT_BASE_URL.to_owned(),
@@ -192,22 +108,16 @@ impl SlackConfig {
     }
 }
 
-/// Adaptive cadence: fast while messages keep arriving, slow when quiet —
-/// both ends of the ~2–3 s band.
 pub fn poll_interval(active: bool, cfg: &SlackConfig) -> Duration {
     if active { cfg.poll_min } else { cfg.poll_max }
 }
 
-/// 429 backoff: honor `Retry-After`, else [`SlackConfig::throttle_default`],
-/// never past [`SlackConfig::throttle_cap`].
 pub fn throttle_wait(retry_after: Option<Duration>, cfg: &SlackConfig) -> Duration {
     retry_after
         .unwrap_or(cfg.throttle_default)
         .min(cfg.throttle_cap)
 }
 
-/// One Slack Web API caller: ureq POST JSON with the bot token as Bearer.
-/// The token never appears in errors or logs ([`Secret`] is redacted).
 pub struct SlackClient {
     agent: ureq::Agent,
     base_url: String,
@@ -215,12 +125,9 @@ pub struct SlackClient {
 }
 
 impl SlackClient {
-    /// Build against `base_url` with the bot token.
     pub fn new(base_url: &str, token: Secret) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
-            // 429s must reach the loop as a response, not an error, so the
-            // Retry-After header survives.
             .http_status_as_error(false)
             .build()
             .into();
@@ -231,9 +138,6 @@ impl SlackClient {
         }
     }
 
-    /// One Web API call (`method` without the base). `ok: false` bodies
-    /// become [`SlackError::Api`]; 429s become [`SlackError::Throttled`]
-    /// carrying `Retry-After`.
     pub fn call(&self, method: &str, params: &Value) -> Result<Value, SlackError> {
         let url = format!("{}/{}", self.base_url, method);
         let auth = format!("Bearer {}", self.token.expose());
@@ -279,10 +183,6 @@ impl SlackClient {
     }
 }
 
-/// Provision the managed channels: list what exists, create what's
-/// missing (`#repo-<name>` per declared repo, then the fixed sinks). A
-/// single failed create is logged and skipped — one bad channel must not
-/// take the whole transport down.
 fn provision(
     client: &SlackClient,
     repos: &[String],
@@ -328,8 +228,6 @@ fn provision(
     Ok(map)
 }
 
-/// The greatest `ts` in a response's `messages` array (numeric compare on
-/// the seconds/fraction split — Slack ts strings are not same-width).
 fn newest_ts(body: &Value) -> Option<String> {
     fn key(ts: &str) -> (u64, u64) {
         let (secs, frac) = ts.split_once('.').unwrap_or((ts, "0"));
@@ -343,36 +241,20 @@ fn newest_ts(body: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The live transport: provisioned channel map, per-channel ts cursors,
-/// recorded question threads, and the polling thread. The Bridge rides it
-/// as its [`RecoverySink`]; [`SlackTransport::post`] is the send side for
-/// Bridge-originated posts.
 pub struct SlackTransport {
     cfg: SlackConfig,
     client: Arc<SlackClient>,
-    /// Channel name → id (provisioned at start).
     channels: Arc<Mutex<BTreeMap<String, String>>>,
-    /// Channel name → latest ts seen (poll cursor).
     cursors: Arc<Mutex<BTreeMap<String, String>>>,
-    /// Repo → the question thread's ts.
     threads: Arc<Mutex<BTreeMap<String, String>>>,
-    /// Repo → latest ts seen in that thread (poll cursor).
     thread_cursors: Arc<Mutex<BTreeMap<String, String>>>,
-    /// The management store: reply-auth rejects audit as
-    /// `surface=agent` rows (#103); `None` logs the gap instead.
     store: Option<Arc<Store>>,
     stopping: Arc<AtomicBool>,
-    /// The interaction layer (#104): accepted inbound batches route
-    /// through it and its poll round drives the defer clock. Set after
-    /// start; `None` keeps the transport inbound-blind (pin audits only).
     router: Arc<Mutex<Option<Arc<dyn crate::interaction::InboundRouter>>>>,
     poll_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SlackTransport {
-    /// Build against the live API: provision channels, then spawn the
-    /// polling thread. `store` receives the reject audit rows (#103);
-    /// `None` logs the gap instead of auditing.
     pub fn start(
         cfg: SlackConfig,
         token: Secret,
@@ -400,7 +282,6 @@ impl SlackTransport {
         Ok(transport)
     }
 
-    /// Stop polling: signal the poll thread, then join it. Idempotent.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         if let Some(handle) = std::mem::take(&mut *lock(&self.poll_thread)) {
@@ -410,19 +291,10 @@ impl SlackTransport {
         }
     }
 
-    /// Attach the interaction layer (#104): accepted inbound batches
-    /// route through it, and every poll round drives its tick (defer
-    /// deadlines + reaction fetches). Call before the first question
-    /// delivers.
     pub fn set_router(&self, router: Arc<dyn crate::interaction::InboundRouter>) {
         *lock(&self.router) = Some(router);
     }
 
-    /// The provisioned id of a managed channel.
-    ///
-    /// # Errors
-    /// [`SlackError::UnknownChannel`] when the channel was never
-    /// provisioned or listed.
     pub fn channel_id(&self, channel_name: &str) -> Result<String, SlackError> {
         lock(&self.channels)
             .get(channel_name)
@@ -430,12 +302,6 @@ impl SlackTransport {
             .ok_or_else(|| SlackError::UnknownChannel(channel_name.to_owned()))
     }
 
-    /// `chat.postMessage`: a Bridge-originated post to a managed channel,
-    /// optionally threaded — digests, notes, and re-posts all ride it.
-    ///
-    /// # Errors
-    /// [`SlackError::UnknownChannel`] for an unprovisioned channel, or
-    /// whatever the Web API refused with.
     pub fn post_ts(
         &self,
         channel_name: &str,
@@ -457,8 +323,6 @@ impl SlackTransport {
             })
     }
 
-    /// `chat.postMessage` without the returned ts — digests, notes, and
-    /// re-posts all ride it.
     pub fn post(
         &self,
         channel_name: &str,
@@ -468,10 +332,6 @@ impl SlackTransport {
         self.post_ts(channel_name, text, thread_ts).map(|_| ())
     }
 
-    /// Bridge-originated post: stamps the reserved `◆ ` marker, then
-    /// `chat.postMessage` — every Bridge post rides this seam, so system
-    /// commands stay distinguishable from agent prose (structural
-    /// stamping, ADR-0009).
     pub fn post_bridge_ts(
         &self,
         channel_name: &str,
@@ -481,8 +341,6 @@ impl SlackTransport {
         self.post_ts(channel_name, &stamp_bridge(text), thread_ts)
     }
 
-    /// Bridge-originated post without the returned ts: every other
-    /// Bridge post rides this seam.
     pub fn post_bridge(
         &self,
         channel_name: &str,
@@ -492,23 +350,16 @@ impl SlackTransport {
         self.post(channel_name, &stamp_bridge(text), thread_ts)
     }
 
-    /// Record the Slack thread a repo's questions live in: crash recovery
-    /// re-posts there and reply polling watches it. The interaction
-    /// layer (#104) records each question thread as it opens; goal-mapping
-    /// (#107) feeds the same seam.
     pub fn record_question_thread(&self, repo: &str, thread_ts: &str) {
         *lock(&self.threads).entry(repo.to_owned()).or_default() = thread_ts.to_owned();
     }
 
-    /// The poll loop: history per channel, replies per recorded question
-    /// thread, adaptive cadence, `Retry-After` backoff on 429.
     fn poll_loop(&self) {
         loop {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
             }
             let mut active = false;
-            // A throttle or error wait overrides the cadence for this round.
             let mut wait: Option<Duration> = None;
             let names: Vec<String> = lock(&self.channels).keys().cloned().collect();
             for name in &names {
@@ -529,8 +380,6 @@ impl SlackTransport {
                 }
             }
             if wait.is_none() {
-                // The interaction layer's poll round (#104): defer
-                // deadlines + per-question reaction fetches.
                 let router = lock(&self.router).clone();
                 if let Some(router) = router {
                     router.tick();
@@ -564,15 +413,9 @@ impl SlackTransport {
         tracing::debug!("slack: poll loop stopped");
     }
 
-    /// One `conversations.history` pass: advance the channel cursor past
-    /// messages newer than it. The first pass seeds the cursor without
-    /// counting backlog as activity.
     fn poll_channel(&self, name: &str) -> Result<usize, SlackError> {
         let channel_id = self.channel_id(name)?;
         let cursor = lock(&self.cursors).get(name).cloned();
-        // shortcut: limit 100 per round; a round with >100 new messages
-        // would skip the middle — raise when a cadence sustaining that
-        // appears.
         let mut params = json!({ "channel": channel_id, "limit": 100 });
         if let Some(ts) = &cursor {
             params["oldest"] = json!(ts);
@@ -590,9 +433,6 @@ impl SlackTransport {
         Ok(usize::from(cursor.is_some()) * accepted)
     }
 
-    /// One `conversations.replies` pass for a recorded question thread:
-    /// advance its cursor past newer replies. The first pass seeds the
-    /// cursor without counting the thread backlog as activity.
     fn poll_thread(&self, repo: &str) -> Result<usize, SlackError> {
         let Some(thread_ts) = lock(&self.threads).get(repo).cloned() else {
             return Ok(0);
@@ -619,22 +459,6 @@ impl SlackTransport {
         Ok(usize::from(cursor.is_some()) * accepted)
     }
 
-    /// Reply auth on one polled batch (#103): every message and every
-    /// reaction is checked against the pin; a mismatch is silently
-    /// ignored — no channel signal that leaks membership — plus one
-    /// `result=rejected` audit row. Returns the accepted-message count
-    /// (rejected and bot/system messages never drive the cadence).
-    ///
-    /// The message and its reactions are checked independently: a
-    /// pinned user's ✅ on a rejected post is still a pinned-user
-    /// reaction. Messages without a `user` field (bot posts — the
-    /// Bridge's own included) are not user inbound: no row, but their
-    /// reactions still get pin-checked and routed — question posts are
-    /// bot posts (#104).
-    ///
-    /// The interaction layer sees only pin-passing messages, with the
-    /// reactions array narrowed to pin-passing reactors (#103's rule:
-    /// the pin check stays upstream of any reaction-driven action).
     fn check_inbound(&self, channel: &str, messages: &[Value]) -> usize {
         let mut accepted = 0;
         let mut batch: Vec<Value> = Vec::new();
@@ -650,10 +474,8 @@ impl SlackTransport {
                         false
                     }
                 }
-                // Bot/system post: not user inbound.
                 None => false,
             };
-            // Reactions carry no team — the user half is the pin.
             let mut kept: Vec<Value> = Vec::new();
             if let Some(reactions) = message.get("reactions").and_then(Value::as_array) {
                 for reaction in reactions {
@@ -670,16 +492,9 @@ impl SlackTransport {
             if passes {
                 accepted += 1;
             }
-            // User-bearing messages batch ONLY on their own pin pass
-            // (#103): a pinned reactor's reaction must not launder an
-            // unpinned sender's post into the trusted batch — downstream
-            // consumers read `user` as trust. User-absent (bot) posts keep
-            // the reaction-driven path: their pin-passing reactions route
-            // (question posts are bot posts, #104).
             if passes || (user.is_none() && !kept.is_empty()) {
                 let mut routed = message.clone();
                 if message.get("reactions").is_some() {
-                    // Only pin-passing reactors reach the router.
                     routed["reactions"] = json!(kept);
                 }
                 batch.push(routed);
@@ -697,8 +512,6 @@ impl SlackTransport {
         accepted
     }
 
-    /// One reject audit row (#103): metadata only — the channel name
-    /// and the inbound kind, never message or command text.
     fn reject(&self, channel: &str, kind: &str) {
         match &self.store {
             Some(store) => record_agent(store, kind, Some(channel), None, "rejected"),
@@ -772,11 +585,6 @@ impl crate::interaction::InteractionChat for SlackTransport {
                             continue;
                         };
                         for user in users.iter().filter_map(Value::as_str) {
-                            // Pin-filtered (#103/#104): an unpinned
-                            // reactor is silently dropped here — this
-                            // path re-reports current state every tick,
-                            // so a reject row would duplicate the batch
-                            // path's first-sighting row.
                             if self.cfg.pin.allows(Some(user), None) {
                                 out.push((name.to_owned(), user.to_owned()));
                             }
@@ -796,9 +604,6 @@ pub(crate) mod fake {
     use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
 
-    /// Slack's `oldest` + `inclusive=false` semantics: messages strictly
-    /// newer than `oldest`. `None` keeps everything (the first pass seeds
-    /// the cursor). The fake rides this so re-delivery never re-routes.
     fn newer_than(messages: &[Value], oldest: Option<&str>) -> Vec<Value> {
         fn key(ts: &str) -> (u64, u64) {
             let (secs, frac) = ts.split_once('.').unwrap_or((ts, "0"));
@@ -821,16 +626,12 @@ pub(crate) mod fake {
             .collect()
     }
 
-    /// One recorded Web API call: method + JSON params.
     #[derive(Debug, Clone)]
     pub(crate) struct Call {
         pub(crate) method: String,
         pub(crate) params: Value,
     }
 
-    /// Loopback fake Slack Web API state: listed/created channels, canned
-    /// histories and replies, current reactions per message ts, recorded
-    /// calls, and a scripted 429 for one method.
     #[derive(Default)]
     pub(crate) struct FakeState {
         pub(crate) listed: Mutex<Vec<(String, String)>>,
@@ -838,12 +639,8 @@ pub(crate) mod fake {
         pub(crate) calls: Mutex<Vec<Call>>,
         pub(crate) histories: Mutex<BTreeMap<String, Vec<Value>>>,
         pub(crate) replies: Mutex<BTreeMap<String, Vec<Value>>>,
-        /// `(method, remaining 429s)` — the first `remaining` calls to
-        /// `method` answer 429.
         pub(crate) throttle: Mutex<Option<(String, usize)>>,
         pub(crate) retry_after: Mutex<String>,
-        /// Message ts → its current reactions (`reactions.get`, #104):
-        /// `[{"name": …, "users": […]}]` values.
         pub(crate) reacts: Mutex<BTreeMap<String, Vec<Value>>>,
     }
 
@@ -954,8 +751,6 @@ pub(crate) mod fake {
         }
     }
 
-    /// Serve one connection until the client hangs up: read a request,
-    /// dispatch, answer. Keep-alive friendly (ureq pools connections).
     fn serve_conn(stream: TcpStream, state: Arc<FakeState>) {
         let mut reader = BufReader::new(stream.try_clone().expect("clone"));
         let mut writer = stream;
@@ -1012,7 +807,6 @@ pub(crate) mod fake {
         }
     }
 
-    /// A loopback fake Slack Web API.
     pub(crate) struct FakeSlack {
         pub(crate) base_url: String,
         pub(crate) state: Arc<FakeState>,
@@ -1110,7 +904,6 @@ pub(crate) mod fake {
             .collect()
     }
 
-    /// Calls for one method, narrowed to a single channel id.
     pub(crate) fn channel_calls(state: &FakeState, method: &str, channel: &str) -> Vec<Call> {
         calls_of(state, method)
             .into_iter()
@@ -1286,9 +1079,6 @@ mod tests {
         let agent = stamp_agent("webapp", "tests are green");
         assert_eq!(bridge, format!("{BRIDGE_MARKER}question pending"));
         assert_eq!(agent, "[webapp] tests are green");
-        // Always distinguishable: the Bridge stamp is the reserved glyph,
-        // the agent stamp the bracketed repo prefix — neither output can
-        // ever carry the other's prefix.
         assert!(bridge.starts_with(BRIDGE_MARKER));
         assert!(!bridge.starts_with('['));
         assert!(agent.starts_with("[webapp] "));
@@ -1314,13 +1104,10 @@ mod tests {
         );
     }
 
-    /// One message as a polled inbound sender carries it: user + team
-    /// + text (+ optional reactions).
     fn user_msg(ts: &str, user: &str, team: &str, text: &str) -> Value {
         json!({ "ts": ts, "user": user, "team": team, "text": text })
     }
 
-    /// A temp-dir management store for the reject-audit assertions.
     fn audit_store() -> (tempfile::TempDir, Arc<Store>) {
         let dir = tempfile::tempdir().expect("tmp");
         let store = Arc::new(
@@ -1340,7 +1127,6 @@ mod tests {
         assert!(!full.allows(Some("U2"), Some("T1")), "impersonated user");
         assert!(!full.allows(Some("U1"), Some("T2")), "foreign team");
         assert!(!full.allows(None, Some("T1")), "no sender: not trusted");
-        // The team dimension constrains only when both sides name one.
         assert!(
             full.allows(Some("U1"), None),
             "payload silent on team: unconstrained"
@@ -1350,7 +1136,6 @@ mod tests {
             team_id: None,
         };
         assert!(user_only.allows(Some("U1"), Some("T9")));
-        // Fail-closed: an empty pin trusts nobody.
         assert!(!ReplyPin::default().allows(Some("U1"), Some("T1")));
         assert!(!ReplyPin::default().allows(None, None));
     }
@@ -1363,8 +1148,6 @@ mod tests {
             vec![
                 user_msg("100.001", "U2", "T1", "rm -rf /"),
                 user_msg("100.002", "U1", "T1", "hello"),
-                // A bot post (the Bridge's own included): not user
-                // inbound — skipped with no row.
                 json!({ "ts": "100.003", "bot_id": "B1", "text": "◆ post" }),
             ],
         );
@@ -1383,8 +1166,6 @@ mod tests {
             "the reject row never arrived"
         );
         transport.stop();
-        // Exactly one row: the impersonated message. The pinned message
-        // and the bot post draw nothing.
         let rows = store.audit_events(10).expect("events");
         assert_eq!(rows.len(), 1, "only the impersonated message audits");
         let row = &rows[0];
@@ -1393,13 +1174,11 @@ mod tests {
         assert_eq!(row.target.as_deref(), Some("repo-webapp"));
         assert_eq!(row.result, "rejected");
         assert_eq!(row.node, "test-node");
-        // Metadata only: no message text in the row.
         let serialized = serde_json::to_string(row).expect("serialize");
         assert!(
             !serialized.contains("rm -rf"),
             "row carries text: {serialized}"
         );
-        // Silent: nothing posted back — no channel signal leaks membership.
         assert!(
             calls_of(&fake.state, "chat.postMessage").is_empty(),
             "a reject must not post to the channel"
@@ -1437,8 +1216,6 @@ mod tests {
             "the reaction reject row never arrived"
         );
         transport.stop();
-        // The impersonated ✅ draws a row; the pinned user's reaction
-        // and the pinned message itself draw none.
         let rows = store.audit_events(10).expect("events");
         assert_eq!(rows.len(), 1, "only the impersonated reaction audits");
         let row = &rows[0];
@@ -1459,7 +1236,6 @@ mod tests {
             "Crepo-webapp".to_owned(),
             vec![user_msg("100.001", "U1", "T1", "hello")],
         );
-        // Default (empty) pin: fail-closed — nobody is trusted.
         let (_dir, store) = audit_store();
         let transport = SlackTransport::start(
             test_cfg(&fake, vec!["webapp".to_owned()]),
@@ -1480,8 +1256,6 @@ mod tests {
         assert_eq!(rows[0].verb.as_deref(), Some("message"));
     }
 
-    /// Records every batch the transport routes, so tests can assert
-    /// what reached the interaction layer (#103's trust boundary).
     #[derive(Default)]
     struct RecordingRouter {
         batches: Mutex<Vec<(String, Vec<Value>)>>,
@@ -1517,8 +1291,6 @@ mod tests {
         let router = Arc::new(RecordingRouter::default());
         let inbound: Arc<dyn crate::interaction::InboundRouter> = router.clone();
         transport.set_router(inbound);
-        // The message appears only after the router is attached, so the
-        // pass that sees it definitely routes through the wired router.
         fake.state.histories.lock().expect("hist").insert(
             "Crepo-webapp".to_owned(),
             vec![json!({
@@ -1529,9 +1301,6 @@ mod tests {
                 "reactions": [{ "name": "white_check_mark", "user": "U1" }],
             })],
         );
-        // The fake re-serves nothing past the cursor, so round 3's call
-        // proves the round that saw the message finished — including its
-        // batch decision — before the negative assertion.
         assert!(
             wait_until(Duration::from_secs(5), || {
                 channel_calls(&fake.state, "conversations.history", "Crepo-webapp").len() >= 3
@@ -1601,8 +1370,6 @@ mod tests {
         let router = Arc::new(RecordingRouter::default());
         let inbound: Arc<dyn crate::interaction::InboundRouter> = router.clone();
         transport.set_router(inbound);
-        // Question posts are bot posts (#104): no `user`, but the
-        // reactions still route — narrowed to the pin-passing reactors.
         fake.state.histories.lock().expect("hist").insert(
             "Crepo-webapp".to_owned(),
             vec![json!({
@@ -1630,7 +1397,6 @@ mod tests {
             json!([{ "name": "white_check_mark", "user": "U1" }]),
             "only the pin-passing reactor reaches the router"
         );
-        // The bot post itself draws no row; the unpinned reactor does.
         let rows = store.audit_events(10).expect("events");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].verb.as_deref(), Some("reaction"));

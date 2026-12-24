@@ -10,8 +10,6 @@ repos:
       - id: cargo-clippy
         name: cargo clippy
         language: system
-        # shortcut: default targets only; --all-targets trips test-only expect()
-        # policy tension settled at #24 — see docs/future-work.md
         entry: cargo clippy --manifest-path src-tauri/Cargo.toml
         types: [rust]
         pass_filenames: false
