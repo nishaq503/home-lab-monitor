@@ -377,16 +377,20 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use crate::dispatcher::{NodeContext, dispatch_with};
 
     fn ctx() -> NodeContext {
         NodeContext {
             engines: Vec::new(),
-            http_timeout_s: 1.0,
+            // Generous under parallel load: a loopback ureq call can
+            // exceed 1 s on a busy machine, and a timed-out
+            // /is_sleeping GET would read as "not sleeping" and skew
+            // the wake-call counts (#57 review).
+            http_timeout_s: 5.0,
             models_dir: PathBuf::from("/nonexistent-models"),
             engine_config_paths: HashMap::new(),
             config_error: None,
@@ -582,11 +586,25 @@ mod tests {
         let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
         std::fs::set_permissions(&script, permissions).expect("chmod");
-        let mut child = Command::new(&script)
-            .args(args)
-            .spawn()
-            .expect("spawn fake engine");
+        // ETXTBSY class: the script was just written — retry the
+        // transient "Text file busy" spawn (#57 review).
+        let mut child =
+            crate::testutil::spawn_with_etxtbsy_retry(&script, args).expect("spawn fake engine");
         let pid = i32::try_from(child.id()).expect("pid fits");
+
+        // spawn→/proc visibility race: execve may not have completed
+        // when spawn returns — /proc/<pid>/cmdline transiently carries
+        // the harness argv and the basename-token scan would miss the
+        // fake engine. Wait (bounded) until the scanner sees it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let visible =
+                crate::dispatcher::find_engine_pids(&[name]).is_ok_and(|pids| pids.contains(&pid));
+            if visible || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -793,11 +811,24 @@ mod tests {
         assert_eq!(processes[0]["stopped"], true);
         let new_pid = processes[0]["new_pid"].as_i64().expect("new_pid");
         assert!(new_pid > 0);
-        let cmdline = std::fs::read(format!("/proc/{new_pid}/cmdline")).expect("new cmdline");
-        assert!(
-            String::from_utf8_lossy(&cmdline).contains("NewModel"),
-            "respawned argv carries the swapped model"
-        );
+        // The respawn rides the same spawn→/proc visibility race as
+        // spawn_fake_engine (#57 review): execve may not have completed
+        // when respawn returns, so the transient cmdline carries the
+        // harness argv. Wait (bounded, 10 ms poll) until the swapped
+        // model is visible, then assert.
+        let cmdline_path = format!("/proc/{new_pid}/cmdline");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cmdline = std::fs::read(&cmdline_path).expect("new cmdline");
+            if String::from_utf8_lossy(&cmdline).contains("NewModel") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "respawned argv never carried the swapped model: {cmdline_path}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // No wake call rode the restart path (the fresh process is up).
         assert_eq!(fake.calls_to("/wake_up").len(), 5);
         crate::dispatcher::signal_pid(new_pid as i32, "TERM").expect("kill respawn");

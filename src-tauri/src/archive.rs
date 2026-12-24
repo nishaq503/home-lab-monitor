@@ -1137,6 +1137,10 @@ esac
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod stub");
         }
+        // Warm the just-written script: the real exec rides production
+        // `BoxTransfer::spawn` — a transient ETXTBSY on the
+        // write-then-exec would panic the pull assertions (#57 review).
+        crate::testutil::warm_script(&path);
         path
     }
 

@@ -71,13 +71,19 @@ mod tests {
 
     #[test]
     fn probe_reports_owner_when_port_is_free() {
-        let holder = TcpListener::bind("127.0.0.1:0").expect("hold a port");
-        let port = holder.local_addr().expect("holder addr").port();
-        drop(holder);
-        assert_eq!(
-            probe("127.0.0.1", port).expect("probe"),
-            InstanceMode::Owner
-        );
+        // Ephemeral-port race: any socket creation on the machine can
+        // take the port in the window between the drop and the probe —
+        // retry over fresh ephemeral ports (bounded) instead of
+        // flaking (#57 review).
+        for _ in 0..5 {
+            let holder = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+            let port = holder.local_addr().expect("holder addr").port();
+            drop(holder);
+            if probe("127.0.0.1", port).expect("probe") == InstanceMode::Owner {
+                return;
+            }
+        }
+        panic!("the ephemeral port was stolen five runs in a row");
     }
 
     #[test]

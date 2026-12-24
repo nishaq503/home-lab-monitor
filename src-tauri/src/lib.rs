@@ -33,6 +33,8 @@ pub mod ssh;
 pub mod storage_box;
 pub mod store;
 pub mod stub;
+#[cfg(test)]
+mod testutil;
 pub mod verb_adapters;
 
 /// Install global logging subscriber: human-readable fmt events on

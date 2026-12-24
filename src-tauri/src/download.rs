@@ -388,8 +388,18 @@ mod tests {
             let tools = dir.path().join("tools");
             std::fs::create_dir(&tools).expect("tools dir");
             for tool in ["hf", "ollama"] {
-                write_stub(&tools.join(tool), &tools, dir.path());
+                let path = tools.join(tool);
+                write_stub(&path, &tools, dir.path());
+                // Warm the just-written stub: the real execs ride the
+                // production dispatcher — a transient ETXTBSY on the
+                // write-then-exec would surface as an opaque Io refusal
+                // (#57 review). The warm exec logs and touches the
+                // sentinel; remove both so the fixture matches the
+                // pre-warm shape the assertions count.
+                crate::testutil::warm_script(&path);
             }
+            let _ = std::fs::remove_file(tools.join("tool.log"));
+            let _ = std::fs::remove_file(dir.path().join("models").join(".incomplete"));
             NodeSecrets::open(dir.path())
                 .put_hf_token(&Secret::new(TOKEN))
                 .expect("put token");

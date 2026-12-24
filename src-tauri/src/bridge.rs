@@ -1290,8 +1290,11 @@ exit 0
             audit: None,
         };
         Bridge::new(cfg, Arc::new(LogSink)).start();
-        // Park up to 60 s; the parent kills us long before.
-        for _ in 0..2400 {
+        // Park up to 10 s; the parent kills us long before. A short
+        // park bounds the damage if the parent's kill is ever missed:
+        // an orphaned owner keeps the test binary mapped as an active
+        // text file — ETXTBSY on the next or a parallel cargo build.
+        for _ in 0..400 {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -1321,6 +1324,21 @@ exit 0
             .env("HLM_OWNER_DIR", dir.path())
             .spawn()
             .expect("owner process");
+        // The owner must not outlive this test: an orphan keeps the
+        // test binary mapped as an active text file, and the next or a
+        // parallel cargo build gets ETXTBSY replacing it. The guard
+        // kills it even if an assert below panics first.
+        struct OwnerGuard(Option<u32>);
+        impl Drop for OwnerGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    let _ = Command::new("sh")
+                        .args(["-c", &format!("kill -9 {pid}")])
+                        .status();
+                }
+            }
+        }
+        let mut guard = OwnerGuard(Some(owner.id()));
         assert!(
             wait_until(Duration::from_secs(5), || argv_log.exists()),
             "owner never spawned the fake child"
@@ -1334,6 +1352,8 @@ exit 0
         });
         let elapsed = killed_at.elapsed();
         let owner_status = owner.wait().expect("wait owner");
+        // Reaped — disarm the guard: a stale kill -9 could hit a recycled pid.
+        guard.0 = None;
         assert!(
             flushed,
             "child still up 500 ms after owner death (stdin EOF never reached it)"
