@@ -1,33 +1,3 @@
-//! Goals + spin-up: the fleet manager (#107, umbrella #57 Family 7).
-//!
-//! The fleet manager is the bridge-side half of the agent-orchestration
-//! family. It sits as the **outermost inbound router** — transport →
-//! fleet → routing (#105) → interaction (#104) — so a top-level post in
-//! a served repo's channel is read as a Goal before the routing/interaction
-//! layers ever see it, and `#fleet` commands never reach them at all.
-//!
-//! Three responsibilities, all driven off the same two seams:
-//!
-//! - **[`InboundRouter::route`]** — a top-level user post in a `#repo-*`
-//!   channel is a goal: doorbell the live session (prompt idle / steer
-//!   mid-turn), resume a spun-down one, wake the home-repo orchestrator
-//!   for an unserved repo, or spool while the session is down. A `#fleet`
-//!   message is a spin-up command: user-posted runs immediately,
-//!   agent-posted waits for the user's ✅ on a Spin-up proposal.
-//! - **[`InboundRouter::tick`]** — the idle-timeout clock (spin a served
-//!   session down past the timeout; the home repo is exempt), proposal
-//!   expiry + ✅/❌ polling, and spool attachment at wake.
-//! - **The Bridge** — session liveness, the doorbell write side, spin-up
-//!   (guarded against an in-Node double spawn), and the idle spin-down.
-//!
-//! Gating (spec §Safety): every agent-posted spin-up waits for the user's
-//! ✅ on a Bridge-proposed Spin-up proposal; a user-posted `/fleet spin`
-//! runs immediately (a takeover attacker *is* the pinned user, so a
-//! confirmation adds nothing — the command text renders before the human
-//! reacts). Idle-timeout resume is not a spin-up. Impersonation is inert:
-//! ✅ counts only on a Bridge-posted proposal, and the reaction path is
-//! pin-filtered upstream (#103).
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,16 +12,12 @@ use crate::routing::DIGEST_COMMAND;
 use crate::slack::{BRIDGE_MARKER, CHANNEL_FLEET, SlackTransport, repo_channel};
 use crate::store::Store;
 
-/// A goal: a top-level post in a repo's channel (glossary: Goal). The
-/// `ts` seeds the goal→thread mapping; spooled goals attach at wake.
 #[derive(Clone)]
 struct Goal {
     ts: String,
     text: String,
 }
 
-/// A parsed spin-up command (#107). `repo` is required; `node`, `model`,
-/// and `engine` fall back to config defaults when unnamed.
 struct SpinCommand {
     repo: String,
     node: Option<String>,
@@ -59,9 +25,6 @@ struct SpinCommand {
     engine: Option<String>,
 }
 
-/// An agent-posted spin-up awaiting the user's ✅ (glossary: Spin-up
-/// proposal). The ✅ authorizes only this proposal; past `posted_at +
-/// ttl` an expiry note posts and the proposal drops.
 struct Proposal {
     repo: String,
     model: Option<String>,
@@ -70,10 +33,6 @@ struct Proposal {
     posted_at: Instant,
 }
 
-/// The fleet manager (#107): goal doorbells, `#fleet` spin-up commands,
-/// and the idle-timeout spin-down. Holds the Bridge (the session control
-/// plane) and the transport (the post/reaction plane); delegates the
-/// messages it does not consume to the next router (routing #105).
 pub struct FleetManager {
     bridge: Arc<Bridge>,
     transport: Arc<SlackTransport>,
@@ -84,20 +43,12 @@ pub struct FleetManager {
     idle_timeout: Duration,
     proposal_ttl: Duration,
     audit: Option<Arc<Store>>,
-    /// repo → goals spooled while the session is down (attach at wake).
     spool: Mutex<BTreeMap<String, Vec<Goal>>>,
-    /// repo → the latest goal (a Spin-up proposal's excerpt source).
     last_goal: Mutex<BTreeMap<String, Goal>>,
-    /// Agent-posted spin-up proposals awaiting ✅/❌/expiry.
     proposals: Mutex<Vec<Proposal>>,
 }
 
 impl FleetManager {
-    /// Build a fleet manager: the session control plane ([`Bridge`]), the
-    /// post/reaction plane ([`SlackTransport`]), the next router to
-    /// delegate to (routing #105), the declared repos, this Node's name,
-    /// the optional home-repo orchestrator, the idle timeout, the
-    /// proposal TTL, and the audit store.
     pub fn new(
         bridge: Arc<Bridge>,
         transport: Arc<SlackTransport>,
@@ -125,7 +76,6 @@ impl FleetManager {
         }
     }
 
-    /// The declared repo a `#repo-<name>` channel belongs to.
     fn repo_of_channel(&self, channel: &str) -> Option<&str> {
         self.repos
             .iter()
@@ -133,25 +83,16 @@ impl FleetManager {
             .find(|repo| repo_channel(repo) == channel)
     }
 
-    /// The declared repo matching a (possibly mis-cased) name.
     fn declared_repo(&self, name: &str) -> Option<&RepoDecl> {
         self.repos
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(name))
     }
 
-    // ── goals ─────────────────────────────────────────────────────────
-
-    /// A top-level post in a served repo's channel is a goal (#107) —
-    /// unless it is a thread reply (an answer), the on-demand digest
-    /// trigger (#105), a bot post, or empty. Returns whether the message
-    /// was consumed as a goal.
     fn maybe_goal(&self, repo: &str, message: &Value) -> bool {
-        // Thread replies are answers/reactions, not goals.
         if message.get("thread_ts").is_some() || message.get("parent_ts").is_some() {
             return false;
         }
-        // Goals are user posts (pinned upstream); bot posts carry no user.
         if message.get("user").is_none() {
             return false;
         }
@@ -169,12 +110,7 @@ impl FleetManager {
         true
     }
 
-    /// Deliver a goal to its repo's session: doorbell a live session
-    /// (prompt idle / steer mid-turn), resume a spun-down or crashed one,
-    /// wake the home-repo orchestrator for an unserved repo, or spool
-    /// while the session is down (attach at wake).
     fn deliver_goal(&self, repo: &str, ts: &str, text: &str) {
-        // The latest goal feeds a Spin-up proposal's excerpt.
         lock(&self.last_goal).insert(
             repo.to_owned(),
             Goal {
@@ -187,11 +123,8 @@ impl FleetManager {
             text: text.to_owned(),
         };
 
-        // 1. Served: doorbell the live session directly (no home-repo hop).
         if self.bridge.has_live_session(repo) {
             if self.doorbell(repo, text) {
-                // Goal→thread mapping (#107 feeds #104's seam): the goal
-                // post is the repo's active thread.
                 self.transport.record_question_thread(repo, ts);
             } else {
                 self.spool_goal(repo, goal());
@@ -199,27 +132,18 @@ impl FleetManager {
             return;
         }
 
-        // 2. Resumable (spun down or crashed with a session): resume it —
-        //    idle-timeout resume is not a spin-up, so ungated — and spool
-        //    the goal to attach at wake.
         if let Some(session_id) = self.bridge.persisted_session(repo) {
             let _ = self.bridge.spin_up(repo, Some(session_id));
             self.spool_goal(repo, goal());
             return;
         }
 
-        // 3. Auto-start but down with no session yet: the supervisor is
-        //    bringing it back; spool (the spin-up guard refuses a
-        //    duplicate, so this is a no-op while it respawns).
         if self.declared_repo(repo).is_some_and(|decl| decl.auto_start) {
             let _ = self.bridge.spin_up(repo, None);
             self.spool_goal(repo, goal());
             return;
         }
 
-        // 4. Unserved on-demand repo: wake the home-repo orchestrator
-        //    (unless this IS the home repo), and spool the goal so it
-        //    attaches if the repo is spun up.
         if let Some(home) = self.home_repo.as_deref() {
             if home != repo && self.declared_repo(home).is_some() {
                 self.wake_home(home, repo, text);
@@ -227,13 +151,9 @@ impl FleetManager {
                 return;
             }
         }
-        // No home to wake: spool for the repo.
         self.spool_goal(repo, goal());
     }
 
-    /// Doorbell a live session: prompt when idle, steer mid-turn (#107).
-    /// Returns whether the write landed (a session that died mid-doorbell
-    /// reports false; the caller spools).
     fn doorbell(&self, repo: &str, message: &str) -> bool {
         let result = if self.bridge.turn_active(repo) {
             self.bridge.steer(repo, message)
@@ -247,9 +167,6 @@ impl FleetManager {
         true
     }
 
-    /// Wake the home-repo orchestrator about a goal in an unserved repo
-    /// (#107): doorbell its session so it decides — spin up, ask the
-    /// user for Node/Model in-channel, or answer that no work is needed.
     fn wake_home(&self, home: &str, repo: &str, goal: &str) {
         let wake = format!(
             "unserved repo `{repo}` received a goal: {goal}\n\
@@ -262,8 +179,6 @@ impl FleetManager {
         if self.bridge.has_live_session(home) {
             self.doorbell(home, &wake);
         } else {
-            // Home is auto-start: the supervisor brings it back; the wake
-            // spools to attach at wake.
             self.spool_goal(
                 home,
                 Goal {
@@ -281,11 +196,6 @@ impl FleetManager {
             .push(goal);
     }
 
-    // ── #fleet spin-up commands ───────────────────────────────────────
-
-    /// One `#fleet` message: a spin-up command (user → immediate, agent →
-    /// gated proposal) or noise (ignored + audited). The Bridge's own ◆
-    /// posts are not inbound commands.
     fn handle_fleet_message(&self, message: &Value) {
         let Some(raw) = message.get("text").and_then(Value::as_str) else {
             return;
@@ -294,19 +204,14 @@ impl FleetManager {
         if raw.starts_with(BRIDGE_MARKER) {
             return;
         }
-        // Agent posts are stamped `[repo] ` by the tool wrapper (#84);
-        // strip it before parsing. User posts are unstamped.
         let text = strip_agent_stamp(raw);
         let agent_posted = message.get("user").is_none();
 
         let Some(cmd) = parse_spinup(&text) else {
-            // Unknown command: ignored + audited (#107), never posted.
             self.audit_command("ignored");
             return;
         };
 
-        // Node: this Bridge acts only for its own Node; an undeclared
-        // Node draws an error post (#107 AC5).
         let node = cmd.node.clone().unwrap_or_else(|| self.node_name.clone());
         if !node.eq_ignore_ascii_case(&self.node_name) {
             self.post_fleet(&format!(
@@ -316,31 +221,24 @@ impl FleetManager {
             self.audit_command("rejected");
             return;
         }
-        // Repo: must be declared on this Node.
         let Some(decl) = self.declared_repo(&cmd.repo) else {
             self.post_fleet(&format!("repo `{}` is not declared on this Node", cmd.repo));
             self.audit_command("rejected");
             return;
         };
         let repo = decl.name.clone();
-        // Defaults: model/engine from the repo declaration when unnamed.
         let model = cmd.model.clone().or_else(|| decl.model.clone());
         let engine = cmd.engine.clone().or_else(|| decl.engine.clone());
 
         if agent_posted {
-            // Agent-posted spin-up: gated behind the user's ✅ (#107).
             self.propose_spinup(&repo, &node, model, engine);
             self.audit_command("ok");
         } else {
-            // User-posted spin-up: runs immediately (#107).
             self.execute_spinup(&repo, model, engine);
             self.audit_command("ok");
         }
     }
 
-    /// Post a Spin-up proposal in the repo channel (#107): repo, node,
-    /// model, goal excerpt. The user's ✅ authorizes it, ❌ declines, and
-    /// expiry posts an expiry note.
     fn propose_spinup(
         &self,
         repo: &str,
@@ -386,19 +284,13 @@ impl FleetManager {
         }
     }
 
-    /// Spin up (or resume) a repo's session (#107): user-posted
-    /// (immediate) or proposal-approved. A repo already supervised is
-    /// refused — the double spin-up is the user's doing, visible in
-    /// Slack, never a silent in-Node duplicate.
     fn execute_spinup(&self, repo: &str, _model: Option<String>, _engine: Option<String>) {
-        // Resume a persisted session if one exists; else fresh.
         let resume = self.bridge.persisted_session(repo);
         match self.bridge.spin_up(repo, resume) {
             Ok(()) => {
                 tracing::info!(repo, "fleet: spin-up executed");
             }
             Err(crate::bridge::BridgeError::Supervised { .. }) => {
-                // Already supervised: visible, not arbitrated.
                 self.post_fleet(&format!("repo `{repo}` already has a live session"));
             }
             Err(e) => {
@@ -408,11 +300,6 @@ impl FleetManager {
         }
     }
 
-    // ── tick: idle, proposals, spool ──────────────────────────────────
-
-    /// Attach spooled goals to repos whose sessions are now live (#107:
-    /// goals posted before wake attach at wake), resuming a resumable
-    /// repo that still has goals waiting.
     fn attach_spooled(&self) {
         let spool = std::mem::take(&mut *lock(&self.spool));
         let mut still: BTreeMap<String, Vec<Goal>> = BTreeMap::new();
@@ -421,34 +308,26 @@ impl FleetManager {
                 for goal in &goals {
                     self.doorbell(&repo, &goal.text);
                 }
-                // The newest goal seeds the repo's thread.
                 if let Some(newest) = goals.last() {
                     if !newest.ts.is_empty() {
                         self.transport.record_question_thread(&repo, &newest.ts);
                     }
                 }
             } else if let Some(session_id) = self.bridge.persisted_session(&repo) {
-                // Resumable (spun down / crashed): resume; keep spooled.
                 let _ = self.bridge.spin_up(&repo, Some(session_id));
                 still.insert(repo, goals);
             } else {
-                // Still down with nothing to resume: keep spooled.
                 still.insert(repo, goals);
             }
         }
         *lock(&self.spool) = still;
     }
 
-    /// Check pending proposals: ✅ approves (spin up), ❌ declines, past
-    /// the TTL an expiry note posts (#107). The reaction path is
-    /// pin-filtered upstream (#103), so ✅ counts only from the pinned
-    /// user on the Bridge-posted proposal.
     fn check_proposals(&self) {
         let now = Instant::now();
         let pending = std::mem::take(&mut *lock(&self.proposals));
         let mut keep: Vec<Proposal> = Vec::new();
         for p in pending {
-            // Expiry first: a stale proposal is dropped with a note.
             if now.duration_since(p.posted_at) > self.proposal_ttl {
                 let _ = self.transport.post_bridge(
                     &repo_channel(&p.repo),
@@ -486,8 +365,6 @@ impl FleetManager {
         *lock(&self.proposals) = keep;
     }
 
-    /// Spin down served sessions idle past the timeout (#107). The
-    /// home-repo orchestrator is exempt — the fleet manager stays up.
     fn check_idle(&self) {
         for decl in &self.repos {
             let repo = decl.name.as_str();
@@ -497,7 +374,6 @@ impl FleetManager {
             if !self.bridge.has_live_session(repo) {
                 continue;
             }
-            // No frame seen yet: not idle (the session is still coming up).
             let Some(last) = self.bridge.last_activity(repo) else {
                 continue;
             };
@@ -507,8 +383,6 @@ impl FleetManager {
             }
         }
     }
-
-    // ── posting + audit helpers ───────────────────────────────────────
 
     fn post_fleet(&self, text: &str) {
         if let Err(e) = self.transport.post_bridge(CHANNEL_FLEET, text, None) {
@@ -531,8 +405,6 @@ impl FleetManager {
 
 impl InboundRouter for FleetManager {
     fn route(&self, batch: InboundBatch<'_>) {
-        // `#fleet` is the control bus: every message is a spin-up command
-        // or noise; the Bridge's own ◆ posts are not inbound.
         if batch.channel == CHANNEL_FLEET {
             for message in batch.messages {
                 self.handle_fleet_message(message);
@@ -565,14 +437,6 @@ impl InboundRouter for FleetManager {
     }
 }
 
-/// Parse a spin-up command (#107). Two forms ride `#fleet`:
-/// - `/fleet spin <repo> [on <node>] [with <model>]` — the `#fleet` format
-///   (spec §Safety); unnamed Node/Model fill from config defaults.
-/// - `spinup repo=X node=Y model=Z engine=W` — the home orchestrator's
-///   fleet command (spec §Spin-up/spin-down); engine/model optional.
-///
-/// Returns `None` for anything else (an unknown command: ignored +
-/// audited by the caller).
 fn parse_spinup(text: &str) -> Option<SpinCommand> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("/fleet") {
@@ -587,7 +451,7 @@ fn parse_spinup(text: &str) -> Option<SpinCommand> {
                 "on" => node = tokens.next().map(str::to_owned),
                 "with" => model = tokens.next().map(str::to_owned),
                 other if repo.is_none() => repo = Some(other.to_owned()),
-                _ => return None, // an unexpected trailing token
+                _ => return None,
             }
         }
         return Some(SpinCommand {
@@ -609,7 +473,7 @@ fn parse_spinup(text: &str) -> Option<SpinCommand> {
                 "node" => node = Some(value.to_owned()),
                 "model" => model = Some(value.to_owned()),
                 "engine" => engine = Some(value.to_owned()),
-                _ => return None, // an unknown key
+                _ => return None,
             }
         }
         return Some(SpinCommand {
@@ -622,8 +486,6 @@ fn parse_spinup(text: &str) -> Option<SpinCommand> {
     None
 }
 
-/// Strip an agent post's `[repo] ` stamp (#84's wrapper) before parsing.
-/// A user post is unstamped and passes through unchanged.
 fn strip_agent_stamp(text: &str) -> &str {
     if let Some(rest) = text.strip_prefix('[') {
         if let Some((_, after)) = rest.split_once("] ") {
@@ -633,7 +495,6 @@ fn strip_agent_stamp(text: &str) -> &str {
     text
 }
 
-/// Human-readable duration for proposal + expiry notes.
 fn fmt_duration(d: Duration) -> String {
     let secs = d.as_secs();
     match secs {
@@ -659,31 +520,26 @@ mod tests {
 
     #[test]
     fn parse_spinup_handles_both_forms_and_defaults() {
-        // The #fleet positional form.
         let c = parse_spinup("/fleet spin webapp on laptop with qwen9").expect("cmd");
         assert_eq!(c.repo, "webapp");
         assert_eq!(c.node.as_deref(), Some("laptop"));
         assert_eq!(c.model.as_deref(), Some("qwen9"));
         assert_eq!(c.engine, None);
-        // Unnamed node/model → None (the caller fills config defaults).
         let c = parse_spinup("/fleet spin webapp").expect("cmd");
         assert_eq!(c.repo, "webapp");
         assert_eq!(c.node, None);
         assert_eq!(c.model, None);
-        // The orchestrator key=value form.
         let c =
             parse_spinup("spinup repo=webapp node=laptop model=qwen9 engine=ollama").expect("cmd");
         assert_eq!(c.repo, "webapp");
         assert_eq!(c.node.as_deref(), Some("laptop"));
         assert_eq!(c.model.as_deref(), Some("qwen9"));
         assert_eq!(c.engine.as_deref(), Some("ollama"));
-        // engine/model optional.
         let c = parse_spinup("spinup repo=webapp").expect("cmd");
         assert_eq!(c.repo, "webapp");
         assert_eq!(c.node, None);
         assert_eq!(c.model, None);
         assert_eq!(c.engine, None);
-        // Unknown commands → None (ignored + audited).
         assert!(parse_spinup("/fleet status").is_none());
         assert!(parse_spinup("hello there").is_none());
         assert!(parse_spinup("spinup bogus=x").is_none());
@@ -710,8 +566,6 @@ mod tests {
 
     const NODE: &str = "test-node";
 
-    /// An idle timeout / TTL too long to fire in a test that is not
-    /// exercising it.
     fn forever() -> Duration {
         Duration::from_secs(3600)
     }
@@ -729,8 +583,6 @@ mod tests {
             .collect()
     }
 
-    /// The next router's seam (#105): records passthrough batches so a
-    /// test can assert goals are consumed and non-goals pass on.
     struct MockRouter {
         routed: Mutex<Vec<(String, Vec<Value>)>>,
     }
@@ -749,14 +601,7 @@ mod tests {
         fn tick(&self) {}
     }
 
-    /// Everything one fleet test wires: the fake Slack, the transport, a
-    /// Bridge over one fake child shared by every repo (one `omp_bin`),
-    /// and the fleet manager over them. The transport's poll loop is left
-    /// router-less — tests drive `route`/`tick` by hand — so repos are
-    /// told apart by goal text in the relay log and `--cwd` path in the
-    /// argv log.
     struct Harness {
-        /// Held so the tempdir outlives the test (RAII guard, never read).
         dir: tempfile::TempDir,
         fake: FakeSlack,
         transport: Arc<SlackTransport>,
@@ -873,7 +718,6 @@ mod tests {
             );
         }
 
-        /// A top-level user goal post in a repo's channel.
         fn route_goal(&self, repo: &str, text: &str, ts: &str) {
             let msg = json!({ "user": "U1", "text": text, "ts": ts });
             let msgs = [msg];
@@ -884,8 +728,6 @@ mod tests {
             });
         }
 
-        /// One `#fleet` message; `Some(user)` is a user post, `None` an
-        /// agent (bot) post.
         fn route_fleet(&self, text: &str, user: Option<&str>) {
             let mut msg = json!({ "text": text, "ts": "1.1" });
             if let Some(u) = user {
@@ -941,10 +783,6 @@ mod tests {
             forever(),
         );
         assert!(h.wait_live("webapp"), "webapp never came up");
-        // The Hub is unreachable for the whole test: the pusher's
-        // flush fails — the chat path must not notice (spec #57
-        // Family 7: Node-direct; the Hub stays out of the agent
-        // path).
         let pusher = Pusher::new(
             Arc::clone(&h.store),
             "http://127.0.0.1:1",
@@ -961,15 +799,11 @@ mod tests {
             "the goal never reached the session: {}",
             h.relay_log()
         );
-        // A #fleet command during the outage records its row through
-        // the chat path — and gives the flush a backlog to push.
         h.route_fleet("just noise", Some("U1"));
         assert!(
             pusher.flush_once().is_err(),
             "the dead Hub must refuse the flush"
         );
-        // The agent events spool locally while the Hub is down —
-        // they replay on reconnect (the hub.rs outage test).
         let rows = h.store.agent_rows(NODE, 50).expect("rows");
         assert!(
             rows.iter().any(|r| r.verb.as_deref() == Some("spawn")),
@@ -1016,7 +850,6 @@ mod tests {
 
     #[test]
     fn a_goal_spools_while_down_and_attaches_at_spin_up() {
-        // webapp is on-demand (auto_start false): down at start.
         let h = Harness::start(&[("webapp", false)], None, &[], forever(), forever());
         h.route_goal("webapp", "ship the report feature", "333.444");
         assert!(
@@ -1024,10 +857,8 @@ mod tests {
             "a down session must not receive the goal: {}",
             h.relay_log()
         );
-        // A user-posted spin-up runs immediately.
         h.route_fleet("/fleet spin webapp", Some("U1"));
         assert!(h.wait_live("webapp"), "the spin-up never brought webapp up");
-        // The next tick attaches the spooled goal.
         assert!(
             wait_until(Duration::from_secs(5), || {
                 h.fleet.tick();
@@ -1069,9 +900,7 @@ mod tests {
     #[test]
     fn an_agent_spin_up_waits_for_the_check_then_spins_up() {
         let h = Harness::start(&[("webapp", false)], None, &[], forever(), forever());
-        // The home orchestrator posts a spin-up command to #fleet (bot post).
         h.route_fleet("spinup repo=webapp node=test-node model=qwen9", None);
-        // A Spin-up proposal posts in the repo channel — not an immediate spin-up.
         assert!(
             wait_until(Duration::from_secs(5), || h
                 .posts_to("Crepo-webapp")
@@ -1096,12 +925,10 @@ mod tests {
             proposal.starts_with(BRIDGE_MARKER),
             "Bridge posts carry the marker: {proposal}"
         );
-        // webapp is NOT up yet — the ✅ gates it.
         assert!(
             !h.bridge.has_live_session("webapp"),
             "spun up without the check"
         );
-        // The user's ✅ authorizes it.
         h.inject_reaction("0000000000.000001", "white_check_mark");
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -1165,7 +992,6 @@ mod tests {
                 .any(|t| t.contains("Spin-up proposal"))),
             "no proposal posted"
         );
-        // Past the TTL, the next tick posts an expiry note + audits.
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -1251,7 +1077,6 @@ mod tests {
             "the unknown command was not audited: {:?}",
             h.audit_rows()
         );
-        // Ignored means no post — not even an error.
         assert!(
             h.posts_to("Cfleet").is_empty(),
             "an unknown command should draw no post: {:?}",
@@ -1263,9 +1088,7 @@ mod tests {
     fn goals_are_consumed_and_non_goals_pass_to_the_next_router() {
         let h = Harness::start(&[("webapp", true)], None, &[], forever(), forever());
         assert!(h.wait_live("webapp"));
-        // A goal is consumed by the fleet manager (never passed on).
         h.route_goal("webapp", "real work", "666.777");
-        // A thread reply (an answer) and the digest trigger (#105) pass through.
         let reply =
             json!({ "user": "U1", "text": "an answer", "ts": "777.888", "thread_ts": "666.777" });
         let digest = json!({ "user": "U1", "text": "digest", "ts": "888.999" });
@@ -1293,7 +1116,6 @@ mod tests {
             Duration::from_millis(50),
             forever(),
         );
-        // Wait for the session to persist its id (the get_state response).
         assert!(
             wait_until(Duration::from_secs(5), || h
                 .bridge
@@ -1301,7 +1123,6 @@ mod tests {
                 .is_some()),
             "the session id never persisted"
         );
-        // Past the idle timeout, the tick spins the session down.
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -1319,7 +1140,6 @@ mod tests {
             "the spin-down was not audited: {:?}",
             h.audit_rows()
         );
-        // The next post resumes the saved session (--resume).
         h.route_goal("webapp", "back to work", "555.666");
         assert!(
             wait_until(Duration::from_secs(5), || {

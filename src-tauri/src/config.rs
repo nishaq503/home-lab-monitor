@@ -1,64 +1,3 @@
-//! Runtime configuration: one loader shared by desktop app and headless
-//! CLI (ADR-0003; `[[engines]]` per the ADR-0005 amendment, spec #57).
-//!
-//! `config.toml` in per-platform config dir is source of truth; CLI flags
-//! override file, file overrides defaults. Every key mirrors a CLI flag
-//! (kebab-case of key, with Python-era parity names `tick_s` → `--tick`
-//! and `db_path` → `--db`):
-//!
-//! | key | flag | default |
-//! |-----|------|---------|
-//! | `node_name` | `--node-name` | machine hostname |
-//! | `tick_s` | `--tick` | `1.0` |
-//! | `db_path` | `--db` | per-platform data dir + `monitor.db` |
-//! | `port` | `--port` | `8090` |
-//! | `host` | `--host` | `127.0.0.1` |
-//! | `cors_origin` | `--cors-origin` | unset (opt-in) |
-//! | `http_timeout_s` | `--http-timeout` | `3.0` |
-//! | `hub_url` | `--hub-url` | unset (Node-push inert) |
-//! | `hub_token` | `--hub-token` | unset |
-//! | `flush_interval_s` | — | `30.0` |
-//! | `failover_after_s` | — | `300.0` |
-//! | `failover_buffer_ticks` | — | `1000` |
-//!
-//! Engines are declared as an `[[engines]]` array of tables — `id`
-//! validated against [`crate::collector::ENGINES`], per-entry `url`, no
-//! duplicate ids:
-//!
-//! ```toml
-//! [[engines]]
-//! id = "basalt"
-//! url = "http://127.0.0.1:8080"
-//! ```
-//!
-//! The legacy `engine` (`--engine`) / `basalt_url` (`--basalt-url`) keys
-//! still load, translated to a single entry with a warning; the flags
-//! stay shorthand for a sole entry (overriding the first entry). An
-//! unknown engine id, duplicate entry, or empty url in `[[engines]]` is a
-//! hard error — the run is refused; invalid legacy/flag values still
-//! degrade per ADR-0003.
-//!
-//! The `[storage_box]` section (spec #57 §Hub, #93) carries the Storage
-//! box designation in one shape for both roles: the box side
-//! (`receive = true` + `dir`) runs the same binary receiving-enabled —
-//! a storage-only Node (`engines = []`) is legitimate — and the hub
-//! side (`node`/`addr`/`user`/`dir` + `keep`/`interval_s`) pushes
-//! consistent `VACUUM INTO` snapshots to the designated box over SFTP.
-//! `url` is the box's data-path HTTP listener: Nodes failover-push to
-//! it past `failover_after_s` and a revived Hub gap-pulls it (#100).
-//! A half-designated push section refuses.
-//!
-//! The `[delivery]` section (#95) carries alert delivery: `webhook_url`
-//! / `ntfy_url` (JSON POST endpoints), the quiet-hours window
-//! (`quiet_start` / `quiet_end`, "HH:MM" local), and `deadman_interval_s`
-//! (default 60). Maintenance mode is a tray toggle — no config key.
-//!
-//! Deliberately **no `autostart` key**: OS autostart plugin's state is truth
-//! (ADR-0003). Bad values degrade — key falls back to default, warning returned
-//! for entry point to log — instead of bricking startup. Non-loopback `host`
-//! honored but raises persistent warning signal
-//! ([`Resolution::non_loopback_host`]) for tray tooltip + settings banner.
-
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
@@ -67,255 +6,109 @@ use crate::delivery::{DEFAULT_DEADMAN_INTERVAL_S, DeliveryConfig, QuietHours};
 use crate::rules::{AlertsConfig, RULES, RuleConfig, RuleSpec};
 use std::collections::BTreeMap;
 
-/// Default Basalt base URL.
 pub const DEFAULT_BASALT_URL: &str = "http://127.0.0.1:8080";
-/// Default seconds between Basalt polls.
 pub const DEFAULT_TICK_S: f64 = 1.0;
-/// Floor for `tick_s`: polling faster than this is never useful.
 pub const MIN_TICK_S: f64 = 0.2;
-/// Default dashboard port.
 pub const DEFAULT_PORT: u16 = 8090;
-/// Default dashboard bind address: loopback — the no-Basic posture
-/// (ADR-0003); an exposed bind demands HTTP Basic (#92).
 pub const DEFAULT_HOST: &str = "127.0.0.1";
-/// Default per-request HTTP timeout toward Basalt, in seconds.
 pub const DEFAULT_HTTP_TIMEOUT_S: f64 = 3.0;
-/// Default engine id when no Engine is declared.
 pub const DEFAULT_ENGINE: &str = "basalt";
-/// Default Node-push flush interval in seconds (ADR-0005): the outage
-/// cadence and the Hub's no-presence directive value.
 pub const DEFAULT_FLUSH_INTERVAL_S: f64 = 30.0;
 
-/// Outage duration past which a Node failover-pushes to the Storage box
-/// (#100, ADR-0005): short blips stay absorbed by the bounded replay
-/// buffer instead.
 pub const DEFAULT_FAILOVER_AFTER_S: f64 = 300.0;
-/// Bound on the Hub replay backlog per Engine (#100): the newest ticks
-/// ride a flush; a longer blip's overflow drops from the replay (the
-/// local store keeps every tick).
 pub const DEFAULT_FAILOVER_BUFFER_TICKS: usize = 1000;
-/// Default harness binary for the Bridge: `omp` on PATH (pin per Node
-/// with `agent.omp_bin`, #52 §6).
 pub const DEFAULT_OMP_BIN: &str = "omp";
 
-/// Snapshots kept on the Storage box (spec #57 §Hub: "keep last N").
 pub const DEFAULT_BOX_KEEP: usize = 24;
-/// Storage-box snapshot push cadence in seconds.
 pub const DEFAULT_BOX_INTERVAL_S: f64 = 3600.0;
-/// Default archive bound (#102, spec #57 Family 6): 85% of disk used —
-/// the pct bound is the default of the exactly-one pair the user enables.
 pub const DEFAULT_ARCHIVE_BOUND_PCT: f64 = 85.0;
-/// Default idle-timeout spin-down window (#107, spec #57 Family 7):
-/// ~4 h without activity spins a served session down (session saved).
 pub const DEFAULT_IDLE_TIMEOUT_S: f64 = 4.0 * 60.0 * 60.0;
-/// Default Spin-up proposal expiry (#107): 1 hour, configurable.
 pub const DEFAULT_PROPOSAL_TTL_S: f64 = 60.0 * 60.0;
-/// One declared Engine: registry-validated id plus its base URL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineEntry {
-    /// Engine id, lowercased, member of [`crate::collector::ENGINES`].
     pub id: String,
-    /// Engine base URL, no trailing slash.
     pub url: String,
 }
 
-/// Engine entry as entered through the shell UI (ticket #67): raw id +
-/// url, validated by [`validate_engines`] into an [`EngineEntry`].
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct EngineInput {
-    /// Engine id as picked in the UI (registry vocabulary).
     pub id: String,
-    /// Engine base URL as typed.
     pub url: String,
 }
 
-/// Agent-control gate + harness pin (`[agent]`, ADR-0009). Inert by
-/// default: a Node runs the Bridge only with `enabled = true`, and only
-/// headless — the Bridge rides `--headless`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentConfig {
-    /// `agent.enabled` — run the Node-side Bridge.
     pub enabled: bool,
-    /// `agent.omp_bin` — harness binary, pinned per Node (#52 §6).
     pub omp_bin: String,
-    /// `agent.slack_user_id` — the reply-auth pin: the one Slack user
-    /// id whose inbound messages and reactions the Bridge accepts
-    /// (#103, spec #57 Family 7 §Safety & auth). Not a secret — the
-    /// bot token stays in the 0600 store. Unset: every inbound is
-    /// rejected (fail-closed).
     pub slack_user_id: Option<String>,
-    /// `agent.slack_team_id` — the pin's team half: an inbound naming
-    /// a different team is rejected. Unset: the team dimension is
-    /// unconstrained (a warned misconfiguration).
     pub slack_team_id: Option<String>,
-    /// `agent.hooks_spool` — the hooks spool JSONL path for
-    /// observe-only TUI-run sessions (#105): a pending question or
-    /// `blocked: true` line soft-pings `#alerts`. Unset: TUI sessions
-    /// stay unobserved (the Bridge cannot attach RPC to them anyway).
     pub hooks_spool: Option<PathBuf>,
-    /// `agent.home_repo` — the home-repo orchestrator: the fleet
-    /// manager (#107, spec #57 Family 7). Auto-start, exempt from the
-    /// idle timeout; a post in an unserved repo's channel wakes it.
-    /// Unset: unserved-repo posts spool only (no wake path).
     pub home_repo: Option<String>,
-    /// `agent.idle_timeout_s` — the idle-timeout spin-down window
-    /// (#107): a served session with no activity for this long is
-    /// spun down (session saved; the next post `--resume`s it). The
-    /// fleet manager is exempt. Default ~4 h.
     pub idle_timeout_s: f64,
-    /// `agent.proposal_ttl_s` — a Spin-up proposal (#107) expires
-    /// unacted after this long, with an expiry note. Default 1 h.
     pub proposal_ttl_s: f64,
 }
 
-/// One declared Repo (`[[repos]]`): the Bridge spawns or resumes its
-/// Orchestrator session from it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoDecl {
-    /// Repo name — unique, a safe single path component (it suffixes the
-    /// repo's chat channel, #73).
     pub name: String,
-    /// Submodule path under the umbrella home-repo; the session's cwd.
     pub path: PathBuf,
-    /// Spawn fresh at app start when no session id is persisted yet.
     pub auto_start: bool,
-    /// `model` — the default model a `#fleet` spin-up names for this
-    /// repo when the command leaves it unnamed (#107).
     pub model: Option<String>,
-    /// `engine` — the default Engine a spin-up names, like `model`.
     pub engine: Option<String>,
 }
 
-/// Resolved runtime configuration: every schema key with valid value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Declared Engines — never empty, unique registry-validated ids, in
-    /// file order. A single-Engine config (the common case) carries one
-    /// entry; the collector fan-out per entry lands with #85–88.
     pub engines: Vec<EngineEntry>,
-    /// Stable identifier of this Node; defaults to machine hostname.
     pub node_name: String,
-    /// Seconds between polls, clamped to ≥ [`MIN_TICK_S`].
     pub tick_s: f64,
-    /// SQLite database path.
     pub db_path: PathBuf,
-    /// Dashboard bind port.
     pub port: u16,
-    /// Dashboard bind address.
     pub host: String,
-    /// Opt-in CORS origin for six-route API; `None` disables CORS.
     pub cors_origin: Option<String>,
-    /// Per-request HTTP timeout toward an Engine, in seconds.
     pub http_timeout_s: f64,
-    /// Hub ingest base URL (`hub_url` / `--hub-url`); `None` disables
-    /// the Node-push client — inert by default (ADR-0005).
     pub hub_url: Option<String>,
-    /// Per-Node ingest token presented as `Authorization: Bearer`
-    /// (`hub_token` / `--hub-token`); #91's pairing mints it.
     pub hub_token: Option<String>,
-    /// Default Node-push flush interval in seconds: the outage cadence
-    /// and the Hub's no-presence directive.
     pub flush_interval_s: f64,
-    /// Outage duration past which flushes fail over to the Storage box
-    /// (#100); blips below it stay absorbed by the bounded replay.
     pub failover_after_s: f64,
-    /// Bound on the Hub replay backlog per Engine (#100).
     pub failover_buffer_ticks: usize,
-    /// Agent-control gate (`[agent]`); inert by default.
     pub agent: AgentConfig,
-    /// Declared repos (`[[repos]]`), in file order; may be empty.
     pub repos: Vec<RepoDecl>,
-    /// Resolved alert-rule config (`[alerts.<rule>]`): the 11-signal
-    /// registry at its defaults when no section is present.
     pub alerts: AlertsConfig,
-    /// Resolved delivery config (`[delivery]`, #95): endpoints, quiet
-    /// hours, dead-man cadence; inert by default.
     pub delivery: DeliveryConfig,
-    /// Storage box designation (`[storage_box]`); inert by default.
     pub storage_box: StorageBoxConfig,
-    /// Archive config (`[archive]`, #102): the Node-side automatic
-    /// archive bound + box designation; inert by default.
     pub archive: ArchiveConfig,
-    /// Config-history repo (`[config_history] repo`, #106): the
-    /// fleet-wide GitHub repo (owner/repo) every config change commits
-    /// to (#80); `None` leaves the config-history surface refusing
-    /// honestly until the operator sets it.
     pub config_history_repo: Option<String>,
 }
 
-/// Storage box designation (spec #57 §Hub, ADR-0005): one
-/// `[storage_box]` section, two roles. The box side (`receive = true`)
-/// runs the same binary receiving-enabled — snapshots land as SFTP
-/// file placement: no remote command, no Dispatcher — and a
-/// storage-only Node is legitimate. The hub side
-/// (`node`/`addr`/`user`/`dir`) pushes consistent `VACUUM INTO`
-/// snapshots to the designated box, keeping the last `keep`. `url` is
-/// the box's data-path HTTP listener — the Nodes' failover-push target
-/// and the Hub's gap-pull source (#100). Inert by default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StorageBoxConfig {
-    /// `storage_box.receive` — receiving enabled on this Node.
     pub receive: bool,
-    /// `storage_box.dir` — the snapshot directory: the box's local
-    /// receive directory when receiving; the remote directory on the
-    /// box (relative to the SSH user's home, or absolute) when pushing.
     pub dir: Option<String>,
-    /// `storage_box.node` — the designated box Node's name: its ssh key
-    /// and pinned host keys come from the #64 stores.
     pub node: Option<String>,
-    /// `storage_box.addr` — the box's reachable address (tailnet name,
-    /// hostname, or IP literal).
     pub addr: Option<String>,
-    /// `storage_box.user` — the dedicated ssh user on the box.
     pub user: Option<String>,
-    /// `storage_box.keep` — snapshots kept on the box.
     pub keep: usize,
-    /// `storage_box.interval_s` — push cadence in seconds.
     pub interval_s: f64,
-    /// `storage_box.url` — the box's data-path HTTP listener base URL:
-    /// the Nodes' failover-push target and the Hub's gap-pull source
-    /// (#100); `None` keeps both inert.
     pub url: Option<String>,
-    /// `storage_box.archive_dir` — box-side: the directory archived
-    /// models land in (the archive-receive endpoint and box-cleanup
-    /// delete resolve under it); default `~/archive`. The hub-side
-    /// roles ignore it.
     pub archive_dir: Option<String>,
 }
 
-/// Which of the two archive bounds is active (#102, spec #57 Family 6):
-/// the user enables EXACTLY ONE — percent of disk used or GB of disk
-/// used. The default is [`DEFAULT_ARCHIVE_BOUND_PCT`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArchiveBound {
-    /// Percent of the filesystem used (the crossing point).
     Pct(f64),
-    /// GB (decimal, 1e9 bytes) of the filesystem used.
     Gb(u64),
 }
 
-/// Archive configuration (`[archive]`, #102): the Node-side automatic
-/// archive bound + the Node-side storage-box designation the archive
-/// loop pushes to. Inert by default: the bound exists (85% pct) but the
-/// loop stays inert until a box is fully designated AND the box key +
-/// pinned host keys are provisioned on this Node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchiveConfig {
-    /// The one enabled bound (exactly one — config refuses a pair).
     pub bound: ArchiveBound,
-    /// `archive.box_node` — the storage box's Node name.
     pub box_node: Option<String>,
-    /// `archive.box_addr` — the box's reachable address.
     pub box_addr: Option<String>,
-    /// `archive.box_user` — the dedicated ssh user on the box.
     pub box_user: Option<String>,
 }
 
 impl ArchiveConfig {
-    /// The designated box as an ssh target; `None` when the designation
-    /// is absent (the loop stays inert — "only when a Storage box is
-    /// configured", spec #57). Partial designations never resolve: the
-    /// config boundary refuses them.
     pub fn box_target(&self) -> Option<crate::ssh::SshTarget> {
         Some(crate::ssh::SshTarget {
             node: self.box_node.clone()?,
@@ -325,86 +118,34 @@ impl ArchiveConfig {
     }
 }
 
-/// CLI flags overriding config file; every field mirrors [`Config`] key
-/// (see module table for flag names). Typed fields parsed at CLI boundary,
-/// so only string flags can carry invalid value.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Flags {
-    /// `--basalt-url`
     pub basalt_url: Option<String>,
-    /// `--node-name`
     pub node_name: Option<String>,
-    /// `--tick`
     pub tick_s: Option<f64>,
-    /// `--db`
     pub db_path: Option<String>,
-    /// `--port`
     pub port: Option<u16>,
-    /// `--host`
     pub host: Option<String>,
-    /// `--cors-origin`
     pub cors_origin: Option<String>,
-    /// `--http-timeout`
     pub http_timeout_s: Option<f64>,
-    /// `--hub-url`
     pub hub_url: Option<String>,
-    /// `--hub-token`
     pub hub_token: Option<String>,
-    /// `--engine`
     pub engine: Option<String>,
 }
 
-/// Platform-dependent defaults caller supplies: data-dir DB path and
-/// hostname-derived node name. Other defaults are constants.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Defaults {
-    /// Default `db_path`: per-platform data dir plus `monitor.db`.
     pub db_path: PathBuf,
-    /// Default `node_name`: machine hostname.
     pub node_name: String,
 }
 
-/// Resolved configuration plus what entry point must act on:
-/// [`Resolution::warnings`] logged at startup,
-/// [`Resolution::non_loopback_host`] persistent warning signal for tray
-/// tooltip + settings banner.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolution {
-    /// Resolved configuration.
     pub config: Config,
-    /// One human-readable line per degradation or exposure, for logging.
     pub warnings: Vec<String>,
-    /// True when `host` not loopback: the bind is exposed and the
-    /// dashboard demands HTTP Basic (#92).
     pub non_loopback_host: bool,
 }
 
-/// Resolve configuration: TOML contents (as read from platform config dir)
-/// over [`Flags`] over defaults, collecting warning for every value that
-/// degrades. Pure — no OS, GUI, or file access.
-///
-/// # Errors
-///
-/// A human-readable reason for refusing the config: an `[[engines]]` entry
-/// with an unknown id, duplicate id, or empty url, an empty engines
-/// array, or a `[[repos]]` entry with an unsafe/duplicate name or an
-/// empty/missing path, or a malformed `[storage_box]` section.
-/// Degrading values never error — they warn
-/// (ADR-0003).
-///
-/// # Examples
-///
-/// ```
-/// use home_lab_monitor::config::{resolve, Defaults, Flags};
-/// let defaults = Defaults {
-///     db_path: "/tmp/monitor.db".into(),
-///     node_name: "node-1".into(),
-/// };
-/// let r = resolve(Some("tick_s = 0.05"), &Flags::default(), &defaults)
-///     .expect("a degrading value, not a refusal");
-/// assert_eq!(r.config.tick_s, 0.2); // below the floor: clamped
-/// assert!(!r.warnings.is_empty());
-/// ```
 pub fn resolve(
     toml: Option<&str>,
     flags: &Flags,
@@ -421,13 +162,8 @@ pub fn resolve(
             }
         },
     };
-    // Storage box (#93): resolved before engines — receiving enabled
-    // admits the storage-only `engines = []` shape.
     let storage_box = resolve_storage_box(file.storage_box.as_ref(), &mut warnings)?;
-    // Archive (#102): the Node-side bound + box designation.
     let archive = resolve_archive(file.archive.as_ref(), &mut warnings)?;
-    // Config history (#80/#106): the fleet-wide repo the management
-    // surface commits config changes to.
     let config_history_repo = file
         .config_history
         .as_ref()
@@ -444,8 +180,6 @@ pub fn resolve(
         });
     let legacy_keys = file.engine.is_some() || file.basalt_url.is_some();
     let mut engines = match file.engines.as_deref() {
-        // A storage-only Node is legitimate (spec #57 §Hub Node
-        // redefinition): receiving enabled admits the empty array.
         Some([]) if storage_box.receive => Vec::new(),
         Some([]) => {
             return Err("engines: empty array; declare at least one [[engines]] entry".to_owned());
@@ -495,9 +229,6 @@ pub fn resolve(
             }]
         }
     };
-    // CLI flags stay shorthand for a sole entry (ticket #60): they override
-    // the first entry; an invalid flag value degrades to the default, not
-    // the file's (ADR-0003).
     if flags.engine.is_some() && !engines.is_empty() {
         engines[0].id = normalize_engine(
             &str_key(
@@ -585,8 +316,6 @@ pub fn resolve(
         },
     };
     if agent.enabled {
-        // Reply auth is fail-closed (#103): an unset user pin rejects
-        // every inbound; an unset team pin leaves that dimension open.
         if agent.slack_user_id.is_none() {
             warnings.push(
                 "agent enabled without agent.slack_user_id; every inbound message and reaction is rejected until the pin is set (#103)".to_owned(),
@@ -602,9 +331,6 @@ pub fn resolve(
         None => Vec::new(),
     };
     if agent.enabled {
-        // The fleet manager (#107) must name a declared repo; an
-        // undeclared one leaves the wake path inert (a warning, not a
-        // hard error — monitoring stands, the agent plane degrades).
         if let Some(home) = agent.home_repo.as_deref() {
             match repos.iter().find(|r| r.name == home) {
                 None => warnings.push(format!(
@@ -666,10 +392,6 @@ pub fn resolve(
         "(unset)",
         &mut warnings,
     );
-    // A flag-passed token rides argv: readable from /proc/<pid>/cmdline
-    // by every local reader. The config file is the quieter home — the
-    // spec's paste-into-config posture (#91/#83; ADR-0007's recorded
-    // exception).
     if flags
         .hub_token
         .as_deref()
@@ -787,11 +509,6 @@ pub fn resolve(
     })
 }
 
-/// Resolve the `[storage_box]` section (spec #57 §Hub, #93): the box-side
-/// receiving gate and the hub-side snapshot-push target. Boundary-strict:
-/// a half-designated push section would silently disable backups, and the
-/// push fields ride an ssh target and sftp batch lines, so their charsets
-/// are whitelisted here (the pusher re-checks at spawn time).
 fn resolve_storage_box(
     section: Option<&StorageBoxFileSection>,
     warnings: &mut Vec<String>,
@@ -810,9 +527,6 @@ fn resolve_storage_box(
         None => (false, None, None, None, None, None, None, None),
     };
     if let Some(dir) = &dir {
-        // The dir rides sftp batch lines (space-separated, no quoting)
-        // and the ssh target text: control characters, whitespace, glob
-        // characters, and a leading `-` can never ride it.
         let bad = dir.is_empty()
             || dir
                 .chars()
@@ -828,9 +542,6 @@ fn resolve_storage_box(
     }
 
     if let Some(archive_dir) = &archive_dir {
-        // The archive dir resolves the box-side landing path: the same
-        // charset discipline as `dir` (no control characters, whitespace,
-        // glob characters, or a leading `-`).
         let bad = archive_dir.is_empty()
             || archive_dir
                 .chars()
@@ -845,22 +556,16 @@ fn resolve_storage_box(
         }
     }
 
-    // The data-path URL (#100): the same non-empty discipline as hub_url.
     let url = non_empty_opt(url.as_deref(), "storage_box.url", "(unset)", warnings);
-    // Box side: receiving enabled requires the receive directory.
     if receive && dir.is_none() {
         return Err("storage_box.receive requires storage_box.dir".to_owned());
     }
-    // Hub side: the push role is all-or-nothing — `dir` is shared with
-    // the receive role, so the designation fields carry the check.
     let push = [node.is_some(), addr.is_some(), user.is_some()];
     if push.iter().any(|&p| p) && (!push.iter().all(|&p| p) || dir.is_none()) {
         return Err(
             "storage_box: the push role needs node, addr, user and dir together".to_owned(),
         );
     }
-    // A dir that neither receives nor pushes does nothing — say so
-    // rather than sit on it silently (the hub_token precedent).
     if dir.is_some() && !receive && node.is_none() {
         warnings.push(
             "storage_box.dir is set but neither receive nor a push designation is active; inert"
@@ -911,12 +616,6 @@ fn resolve_storage_box(
     })
 }
 
-/// Resolve the `[archive]` section (#102, spec #57 Family 6): the one
-/// enabled archive bound + the Node-side box designation. Boundary-strict
-/// on both: the user enables EXACTLY ONE bound (a pair is refused, none
-/// defaults to [`DEFAULT_ARCHIVE_BOUND_PCT`]), and the box designation
-/// is all-or-nothing (a partial designation would silently disable
-/// archiving).
 fn resolve_archive(
     section: Option<&ArchiveFileSection>,
     warnings: &mut Vec<String>,
@@ -931,7 +630,6 @@ fn resolve_archive(
         ),
         None => (None, None, None, None, None),
     };
-    // Exactly one bound (spec #57: "the user enables exactly one").
     let bound = match (bound_pct, bound_gb) {
         (Some(_), Some(_)) => {
             return Err(
@@ -954,7 +652,6 @@ fn resolve_archive(
         }
         (None, None) => ArchiveBound::Pct(DEFAULT_ARCHIVE_BOUND_PCT),
     };
-    // The box designation is all-or-nothing (the push-role precedent).
     let desig = [box_node.is_some(), box_addr.is_some(), box_user.is_some()];
     if desig.iter().any(|&p| p) && !desig.iter().all(|&p| p) {
         return Err(
@@ -980,9 +677,6 @@ fn resolve_archive(
     })
 }
 
-/// Lowercase an engine id and validate against the registry; unknown
-/// degrades to [`DEFAULT_ENGINE`] with a warning (ADR-0003 invalid-value
-/// rule).
 fn normalize_engine(raw: &str, warnings: &mut Vec<String>) -> String {
     let id = raw.to_lowercase();
     if ENGINES.contains(&id.as_str()) {
@@ -995,12 +689,6 @@ fn normalize_engine(raw: &str, warnings: &mut Vec<String>) -> String {
     }
 }
 
-/// Validate engine entries from either source — `[[engines]]` file
-/// entries or shell-UI input (ticket #67): registry ids
-/// (case-normalized), non-empty urls. A declared Engine the monitor
-/// cannot collect must not be silently dropped (ticket #60) — hence hard
-/// errors. Duplicate ids are checked separately (in [`resolve`] after
-/// flag overrides, in [`validate_engines`] for UI input).
 fn validate_engine_pairs(entries: &[(&str, &str)]) -> Result<Vec<EngineEntry>, String> {
     let mut engines = Vec::with_capacity(entries.len());
     for (i, (raw_id, raw_url)) in entries.iter().enumerate() {
@@ -1023,8 +711,6 @@ fn validate_engine_pairs(entries: &[(&str, &str)]) -> Result<Vec<EngineEntry>, S
     Ok(engines)
 }
 
-/// Refuse duplicate engine ids — the file path checks after flag
-/// overrides ([`resolve`]), the UI path right away ([`validate_engines`]).
 fn refuse_duplicate_engines(engines: &[EngineEntry]) -> Result<(), String> {
     if let Some(dup) = engines.iter().enumerate().find_map(|(i, e)| {
         engines[i + 1..]
@@ -1037,14 +723,6 @@ fn refuse_duplicate_engines(engines: &[EngineEntry]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate engine entries entered through the shell UI (settings save,
-/// wizard finish — ticket #67): the `[[engines]]` file rules, shared so
-/// the UI never grows a second validation vocabulary — at least one
-/// engine, registry ids, non-empty urls, no duplicates.
-///
-/// # Errors
-///
-/// Human-readable reason naming the offending entry, like the file path.
 pub fn validate_engines(entries: &[EngineInput]) -> Result<Vec<EngineEntry>, String> {
     if entries.is_empty() {
         return Err("engines: empty; declare at least one engine".to_owned());
@@ -1058,9 +736,6 @@ pub fn validate_engines(entries: &[EngineInput]) -> Result<Vec<EngineEntry>, Str
     Ok(engines)
 }
 
-/// First non-empty string among candidates; empty or whitespace-only value
-/// degrades to `None` with warning. `None` candidate silent — missing key
-/// falls through to default.
 fn non_empty_opt(
     v: Option<&str>,
     key: &str,
@@ -1077,7 +752,6 @@ fn non_empty_opt(
     }
 }
 
-/// String key with flag > file > default.
 fn str_key(
     flag: Option<&str>,
     file: Option<&str>,
@@ -1091,8 +765,6 @@ fn str_key(
     }
 }
 
-/// Path key with flag > file > default; leading `~` expands under home
-/// directory, degrading with warning when none known.
 fn path_key(
     flag: Option<&str>,
     file: Option<&str>,
@@ -1112,8 +784,6 @@ fn path_key(
     default.to_path_buf()
 }
 
-/// Expand leading `~` to home directory; `None` when path starts with `~`
-/// but no home directory known.
 pub(crate) fn expand_tilde(path: &str) -> Option<PathBuf> {
     if path == "~" {
         std::env::home_dir()
@@ -1124,8 +794,6 @@ pub(crate) fn expand_tilde(path: &str) -> Option<PathBuf> {
     }
 }
 
-/// f64 key with flag > file > default; value for which `check` returns reason
-/// degrades to default with warning.
 fn float_key(
     flag: Option<f64>,
     file: Option<f64>,
@@ -1146,8 +814,6 @@ fn float_key(
     }
 }
 
-/// A duration key must be a positive, finite number of seconds; anything
-/// else degrades to the default with a warning (the `float_key` rule).
 fn positive_secs(v: f64) -> Option<&'static str> {
     if v.is_finite() && v > 0.0 {
         None
@@ -1156,45 +822,31 @@ fn positive_secs(v: f64) -> Option<&'static str> {
     }
 }
 
-/// Loopback means `localhost` or IPv4/IPv6 loopback address; anything else
-/// — including host that does not parse — counts as exposed.
 pub fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
         || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Name of config file inside platform config dir.
 const CONFIG_FILE_NAME: &str = "config.toml";
-/// Application directory name under platform config/data bases.
 const APP_DIR_NAME: &str = "home-lab-monitor";
 
-/// Per-platform config dir: where `config.toml` lives (ADR-0003).
 pub fn config_dir() -> Option<PathBuf> {
     config_base().map(|base| base.join(APP_DIR_NAME))
 }
 
-/// Path to `config.toml` inside the per-platform config dir; `None` when
-/// the platform provides no config base. The first-run wizard gate and the
-/// settings merge-save both key off this file (ADR-0003).
 pub fn config_file_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(CONFIG_FILE_NAME))
 }
 
-/// Per-platform secrets dir: root of the 0600 store (ADR-0007); role
-/// subdirs (`hub/`, `node/`, `box/`) live under it.
 pub fn secrets_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("secrets"))
 }
 
-/// Per-platform data dir: where default `db_path` lives.
 pub fn data_dir() -> Option<PathBuf> {
     data_base().map(|base| base.join(APP_DIR_NAME))
 }
 
-/// Platform-dependent defaults: data-dir DB path + hostname node name.
-/// Degrades to cwd-relative `monitor.db` + `unknown` when platform
-/// provides neither.
 pub fn platform_defaults() -> Defaults {
     Defaults {
         db_path: data_dir()
@@ -1206,13 +858,6 @@ pub fn platform_defaults() -> Defaults {
     }
 }
 
-/// Shared loader both entry points use (desktop app, headless CLI):
-/// `config.toml` from per-platform config dir over [`platform_defaults`],
-/// resolved with `flags`.
-///
-/// # Errors
-///
-/// The reason [`resolve`] refused the config.
 pub fn load(flags: &Flags) -> Result<Resolution, String> {
     let defaults = platform_defaults();
     if let Some(dir) = config_dir() {
@@ -1225,13 +870,6 @@ pub fn load(flags: &Flags) -> Result<Resolution, String> {
     Ok(resolution)
 }
 
-/// Resolve `config.toml` from explicit config dir — testable seam behind
-/// [`load`]. Missing file silent defaults; unreadable file degrades with
-/// warning.
-///
-/// # Errors
-///
-/// The reason [`resolve`] refused the config.
 pub fn load_from(
     config_dir: &Path,
     flags: &Flags,
@@ -1258,23 +896,10 @@ pub fn load_from(
     })
 }
 
-/// Merge the general tier (Node name + the `[[engines]]` block) into
-/// existing `config.toml` text (ticket #19, ADR-0003: "saves merge into
-/// the file, preserving hand-edited advanced keys"; ticket #67: the
-/// `[[engines]]` block replaces the legacy `engine`/`basalt_url` keys,
-/// which a save drops — keeping them would load as "legacy keys ignored").
-/// Line-based text surgery, not a re-serialize: `node_name` is replaced in
-/// place (canonical `key = "value"` form) or inserted at the end of the
-/// top-level region — before the first table header — so advanced keys,
-/// comments, and layout survive verbatim; the `[[engines]]` block (only
-/// the canonical `[[engines]]` header form is recognized) is replaced in
-/// place or inserted the same way. Comments inside a replaced block do
-/// not survive. A missing or blank file becomes a fresh document.
 pub fn merge_general(existing: Option<&str>, engines: &[EngineEntry], node_name: &str) -> String {
     let mut lines: Vec<String> = match existing {
         Some(text) if !text.trim().is_empty() => {
             let mut v: Vec<String> = text.lines().map(str::to_owned).collect();
-            // Trailing-newline slot so joins never eat the file's last break.
             if !text.ends_with('\n') {
                 v.push(String::new());
             }
@@ -1282,12 +907,10 @@ pub fn merge_general(existing: Option<&str>, engines: &[EngineEntry], node_name:
         }
         _ => Vec::new(),
     };
-    // Top-level region ends at the first table header, else at the end.
     let mut region_end = lines
         .iter()
         .position(|l| l.trim_start().starts_with('['))
         .unwrap_or(lines.len());
-    // Legacy keys die with the [[engines]] block that replaces them.
     for key in ["engine", "basalt_url"] {
         if let Some(at) = lines
             .iter()
@@ -1310,7 +933,6 @@ pub fn merge_general(existing: Option<&str>, engines: &[EngineEntry], node_name:
         region_end += 1;
     }
     let block = engines_block(engines);
-    // An inline `engines = [...]` declaration counts as the old block too.
     let header_at = lines
         .iter()
         .position(|l| l.trim_start().starts_with("[[engines]]"));
@@ -1343,7 +965,6 @@ pub fn merge_general(existing: Option<&str>, engines: &[EngineEntry], node_name:
             region_end + block.len()
         }
     };
-    // Keep a blank line between the block and whatever follows it.
     if at < lines.len() && !lines[at].trim().is_empty() {
         lines.insert(at, String::new());
     }
@@ -1354,8 +975,6 @@ pub fn merge_general(existing: Option<&str>, engines: &[EngineEntry], node_name:
     out
 }
 
-/// The `[[engines]]` block text for `engines`: canonical table form,
-/// entries separated by a blank line.
 fn engines_block(engines: &[EngineEntry]) -> Vec<String> {
     let mut block = Vec::with_capacity(engines.len() * 4);
     for (i, e) in engines.iter().enumerate() {
@@ -1369,8 +988,6 @@ fn engines_block(engines: &[EngineEntry]) -> Vec<String> {
     block
 }
 
-/// True when `line` assigns top-level `key` (`key = ...`, any indent or
-/// spacing, comment lines never match).
 fn is_key_line(line: &str, key: &str) -> bool {
     line.trim_start()
         .strip_prefix(key)
@@ -1378,8 +995,6 @@ fn is_key_line(line: &str, key: &str) -> bool {
         .is_some()
 }
 
-/// TOML basic string: quotes and backslashes escaped, everything else
-/// verbatim (UI text fields carry no control characters).
 fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -1394,13 +1009,6 @@ fn toml_string(value: &str) -> String {
     out
 }
 
-/// Save the general tier to `config.toml` at `path`: read the existing
-/// text (missing file → fresh document), [`merge_general`], write back,
-/// creating parent directories.
-///
-/// # Errors
-///
-/// Read or write failure — message names the path and the OS error.
 pub fn save_general(path: &Path, engines: &[EngineEntry], node_name: &str) -> Result<(), String> {
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -1415,16 +1023,6 @@ pub fn save_general(path: &Path, engines: &[EngineEntry], node_name: &str) -> Re
     std::fs::write(path, merged).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Parse raw argv into [`Flags`]: `--flag value` or `--flag=value` for every
-/// key of module table. Mode flags (`--headless` and friends) belong to
-/// entry point, which strips them before this call. Unknown flags,
-/// positional arguments, missing values, unparseable typed values are hard
-/// errors: explicitly given flag honored or run rejected (argparse semantics
-/// — no default to degrade to).
-///
-/// # Errors
-///
-/// Human-readable message naming first bad argument.
 pub fn parse_flags(args: &[String]) -> Result<Flags, String> {
     let mut flags = Flags::default();
     let mut i = 0;
@@ -1472,7 +1070,6 @@ pub fn parse_flags(args: &[String]) -> Result<Flags, String> {
     Ok(flags)
 }
 
-/// Parse float-typed flag value; message names flag.
 fn parse_float(flag: &str, value: &str) -> Result<f64, String> {
     value
         .parse()
@@ -1484,7 +1081,6 @@ fn config_base() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
 }
 
-/// macOS keeps config and data in same Application Support tree.
 #[cfg(target_os = "macos")]
 fn config_base() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join("Library/Application Support"))
@@ -1510,7 +1106,6 @@ fn data_base() -> Option<PathBuf> {
     xdg_dir("XDG_DATA_HOME").or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
 }
 
-/// XDG base-dir env var when set and non-empty.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn xdg_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -1518,10 +1113,6 @@ fn xdg_dir(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// On-disk shape of `config.toml`: every key optional, unknown keys rejected
-/// (schema closed — no `autostart` key). `engines` is the spec-#57
-/// replacement for `engine`/`basalt_url` — both old keys still load,
-/// translated with a warning (ticket #60).
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -1549,9 +1140,6 @@ struct FileConfig {
     config_history: Option<ConfigHistoryFileSection>,
 }
 
-/// One `[[engines]]` table: `id` and `url` both required, unknown keys
-/// rejected. A missing field fails the parse — the whole file degrades
-/// like any malformed file.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EngineFileEntry {
@@ -1559,8 +1147,6 @@ struct EngineFileEntry {
     url: String,
 }
 
-/// One `[agent]` table: every key optional, unknown keys rejected (the
-/// whole file degrades like any malformed one).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentFileSection {
@@ -1574,9 +1160,6 @@ struct AgentFileSection {
     proposal_ttl_s: Option<f64>,
 }
 
-/// One `[[repos]]` table: `name`/`path` required (validated with a
-/// precise error, engines-style), `auto_start` defaults false, and the
-/// spin-up defaults (`model`/`engine`, #107) optional.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoFileEntry {
@@ -1587,8 +1170,6 @@ struct RepoFileEntry {
     engine: Option<String>,
 }
 
-/// One `[storage_box]` table: every key optional, unknown keys rejected
-/// (the whole file degrades like any malformed one).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StorageBoxFileSection {
@@ -1603,8 +1184,6 @@ struct StorageBoxFileSection {
     archive_dir: Option<String>,
 }
 
-/// One `[archive]` table (#102): every key optional, unknown keys
-/// rejected (the whole file degrades like any malformed one).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArchiveFileSection {
@@ -1615,17 +1194,12 @@ struct ArchiveFileSection {
     box_user: Option<String>,
 }
 
-/// One `[config_history]` table (#106): every key optional, unknown
-/// keys rejected (the whole file degrades like any malformed one).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigHistoryFileSection {
     repo: Option<String>,
 }
 
-/// One `[alerts.<rule>]` table: every key optional (a missing key takes
-/// the rule default), unknown keys rejected. `warn`/`bad`/`crit` are the
-/// ladder stops a value-ladder rule reads; fixed-tier rules ignore them.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AlertRuleFile {
@@ -1636,8 +1210,6 @@ struct AlertRuleFile {
     hold_s: Option<f64>,
 }
 
-/// One `[delivery]` table (#95): every key optional, unknown keys
-/// rejected (the whole file degrades like any malformed one).
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeliveryFileSection {
@@ -1648,18 +1220,12 @@ struct DeliveryFileSection {
     deadman_interval_s: Option<f64>,
 }
 
-/// An optional free-text value: trimmed, and empty-or-whitespace counts
-/// as unset (the `non_empty_opt` shape, without the warning — spin-up
-/// defaults are pure conveniences).
 fn optional_trimmed(v: Option<&str>) -> Option<String> {
     v.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
-/// Validate `[[repos]]` file entries: unique safe names, non-empty
-/// tilde-expanded paths. A declared repo the Bridge cannot spawn must
-/// not be silently dropped (ticket #60's engines rule) — hard errors.
 fn validate_repo_entries(entries: &[RepoFileEntry]) -> Result<Vec<RepoDecl>, String> {
     let mut repos = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
@@ -1699,13 +1265,6 @@ fn validate_repo_entries(entries: &[RepoFileEntry]) -> Result<Vec<RepoDecl>, Str
     Ok(repos)
 }
 
-/// Merge `[alerts.<rule>]` file sections over the 11-rule defaults. An
-/// unknown rule name is a hard error — a declared rule the engine does not
-/// know must not be silently dropped (the `[[engines]]` rule, ticket #60);
-/// invalid values degrade to the rule's default with a warning (ADR-0003).
-/// Fixed-tier rules (engine-down, preemptions, refusals, conv_evictions,
-/// saturation) ignore the ladder stops — their tier is inherent — but the
-/// keys still parse so the schema stays uniform.
 fn resolve_alerts(
     file: Option<&BTreeMap<String, AlertRuleFile>>,
     warnings: &mut Vec<String>,
@@ -1763,8 +1322,6 @@ fn resolve_alerts(
     Ok(config)
 }
 
-/// One optional ladder stop: absent keeps the default, a non-finite value
-/// degrades to the default with a warning.
 fn opt_stop(
     file: Option<f64>,
     default: Option<f64>,
@@ -1783,10 +1340,6 @@ fn opt_stop(
     }
 }
 
-/// Resolve the `[delivery]` section (#95): the webhook/ntfy endpoints,
-/// the quiet-hours window, and the dead-man cadence. Every invalid
-/// value degrades to its default with a warning (ADR-0003); absent keys
-/// default silently.
 fn resolve_delivery(
     section: Option<&DeliveryFileSection>,
     warnings: &mut Vec<String>,
@@ -1801,8 +1354,6 @@ fn resolve_delivery(
         warnings,
     );
     config.ntfy_url = url_key(section.ntfy_url.as_deref(), "delivery.ntfy_url", warnings);
-    // Quiet hours: one recurring daily window; a half-set, malformed, or
-    // equal-stop pair disables it with a warning.
     match (section.quiet_start.as_deref(), section.quiet_end.as_deref()) {
         (Some(start), Some(end)) => match (parse_hh_mm(start), parse_hh_mm(end)) {
             (Some(s), Some(e)) if s == e => warnings.push(format!(
@@ -1837,8 +1388,6 @@ fn resolve_delivery(
     config
 }
 
-/// A configured URL: trimmed; an empty value degrades to unset with a
-/// warning.
 fn url_key(value: Option<&str>, key: &str, warnings: &mut Vec<String>) -> Option<String> {
     let value = value?.trim();
     if value.is_empty() {
@@ -1848,8 +1397,6 @@ fn url_key(value: Option<&str>, key: &str, warnings: &mut Vec<String>) -> Option
     Some(value.to_owned())
 }
 
-/// Parse "HH:MM" (24-hour) to minutes since midnight; `None` when the
-/// shape or range is wrong.
 fn parse_hh_mm(value: &str) -> Option<u32> {
     let (hour, minute) = value.split_once(':')?;
     let (hour, minute) = (hour.parse::<u32>().ok()?, minute.parse::<u32>().ok()?);
@@ -1936,10 +1483,8 @@ mod tests {
     #[test]
     fn config_history_repo_parses_empty_drops_and_malformed_warns() {
         let d = defaults();
-        // Absent → None: the history routes refuse honestly.
         let r = resolve(Some("node_name = \"x\""), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.config_history_repo, None);
-        // Set → kept.
         let r = resolve(
             Some("[config_history]\nrepo = \"nishaq503/configs\"\n"),
             &Flags::default(),
@@ -1951,7 +1496,6 @@ mod tests {
             Some("nishaq503/configs")
         );
         assert!(r.warnings.is_empty());
-        // Whitespace-only → None (inert, not an empty repo).
         let r = resolve(
             Some("[config_history]\nrepo = \"  \"\n"),
             &Flags::default(),
@@ -1959,7 +1503,6 @@ mod tests {
         )
         .expect("resolve");
         assert_eq!(r.config.config_history_repo, None);
-        // Not owner/repo shaped → kept, with a warning.
         let r = resolve(
             Some("[config_history]\nrepo = \"justone\"\n"),
             &Flags::default(),
@@ -2057,7 +1600,6 @@ mod tests {
         assert_eq!(r.config.cors_origin.as_deref(), Some("http://hub.example"));
         assert_eq!(r.config.http_timeout_s, 5.5);
         assert_eq!(r.config.engines[0].id, "basalt");
-        // Legacy keys load translated, with their warning (ticket #60).
         assert!(r.warnings.iter().any(|w| w.contains("legacy")));
     }
 
@@ -2109,8 +1651,6 @@ mod tests {
     fn invalid_values_fall_back_to_defaults_with_warnings() {
         let d = defaults();
 
-        // Empty strings on every string key: default + warning, valid keys in
-        // same file survive.
         let toml = "basalt_url = \"\"\nnode_name = \"\"\ndb_path = \"\"\nhost = \"\"\ncors_origin = \"\"\nport = 9000\n";
         let r = resolve(Some(toml), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
@@ -2130,7 +1670,6 @@ mod tests {
             );
         }
 
-        // Invalid flag degrades to default, not to file's value.
         let r = resolve(
             Some("host = \"127.0.0.9\""),
             &Flags {
@@ -2143,7 +1682,6 @@ mod tests {
         assert_eq!(r.config.host, "127.0.0.1");
         assert!(r.warnings.iter().any(|w| w.contains("host")));
 
-        // Engine: unknown ids degrade; case normalized.
         let r = resolve(Some("engine = \"nvidia\""), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.engines[0].id, "basalt");
         assert!(r.warnings.iter().any(|w| w.contains("engine")));
@@ -2151,7 +1689,6 @@ mod tests {
         assert_eq!(r.config.engines[0].id, "basalt");
         assert!(!r.warnings.iter().any(|w| w.contains("unknown")));
 
-        // Numerics: non-positive or non-finite timeout and tick degrade.
         let r = resolve(Some("http_timeout_s = 0\n"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.http_timeout_s, 3.0);
         assert!(r.warnings.iter().any(|w| w.contains("http_timeout_s")));
@@ -2207,12 +1744,10 @@ mod tests {
     #[test]
     fn malformed_or_unschemaled_files_fall_back_entirely() {
         let d = defaults();
-        // Malformed TOML: whole file ignored.
         let r = resolve(Some("this is not [ toml"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert_eq!(r.config.tick_s, 1.0);
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
-        // Unknown keys rejected — schema closed (no autostart key).
         let r = resolve(
             Some("basalt_url = \"http://x.example\"\nautostart = true\n"),
             &Flags::default(),
@@ -2221,15 +1756,12 @@ mod tests {
         .expect("resolve");
         assert_eq!(r.config.engines[0].url, "http://127.0.0.1:8080");
         assert!(r.warnings.iter().any(|w| w.contains("autostart")));
-        // Type mismatch: whole file ignored, with serde's reason.
         let r = resolve(Some("tick_s = \"fast\"\n"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.tick_s, 1.0);
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
-        // Out-of-range port: same whole-file path.
         let r = resolve(Some("port = 99999\n"), &Flags::default(), &d).expect("resolve");
         assert_eq!(r.config.port, 8090);
         assert!(r.warnings.iter().any(|w| w.contains("config.toml")));
-        // [[engines]] entry missing `id`: parse failure, whole file degrades.
         let r = resolve(
             Some("[[engines]]\nurl = \"http://x.example\"\n"),
             &Flags::default(),
@@ -2255,7 +1787,6 @@ mod tests {
             assert!(r.non_loopback_host, "{host} should not count as loopback");
             assert!(r.warnings.iter().any(|w| w.contains("host")));
         }
-        // Flags raise signal too.
         let r = resolve(
             None,
             &Flags {
@@ -2271,7 +1802,6 @@ mod tests {
     #[test]
     fn values_are_normalized() {
         let d = defaults();
-        // Trailing slashes on the engine url stripped (Python-era parity).
         let r = resolve(
             Some("basalt_url = \"http://basalt.lan:8080/\""),
             &Flags::default(),
@@ -2289,7 +1819,6 @@ mod tests {
         )
         .expect("resolve");
         assert_eq!(r.config.engines[0].url, "http://flag.example");
-        // Leading ~ in db_path expands under home directory.
         if let Some(home) = std::env::home_dir() {
             let r = resolve(Some("db_path = \"~/monitor.db\""), &Flags::default(), &d)
                 .expect("resolve");
@@ -2344,12 +1873,10 @@ mod tests {
 
     #[test]
     fn hub_push_keys_resolve_inert_by_default_and_degrade_per_adr3() {
-        // Inert by default: no hub_url, no token, default flush interval.
         let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
         assert!(r.config.hub_url.is_none());
         assert!(r.config.hub_token.is_none());
         assert_eq!(r.config.flush_interval_s, DEFAULT_FLUSH_INTERVAL_S);
-        // File keys load; flags override the file.
         let r = resolve(
             Some("hub_url = \"http://100.1.2.3:8090\"\nhub_token = \"tok\"\nflush_interval_s = 15.0\n"),
             &Flags::default(),
@@ -2370,8 +1897,6 @@ mod tests {
         )
         .expect("resolve");
         assert_eq!(r.config.hub_url.as_deref(), Some("http://flag-host:1"));
-        // Degrades: a token without a url warns (push stays inert); a
-        // non-positive flush interval falls back to the default.
         let r = resolve(
             Some("hub_token = \"tok\"\nflush_interval_s = 0\n"),
             &Flags::default(),
@@ -2386,8 +1911,6 @@ mod tests {
 
     #[test]
     fn a_flag_passed_hub_token_warns_about_cmdline_exposure() {
-        // The flag form rides argv (/proc/<pid>/cmdline); the config file
-        // is the spec's paste-into-config home (#91/#83, ADR-0007).
         let flags = Flags {
             hub_token: Some("tok".into()),
             ..Flags::default()
@@ -2405,7 +1928,6 @@ mod tests {
             "a flag-passed token must warn about cmdline exposure: {:?}",
             r.warnings
         );
-        // The file form is the quiet home: no exposure warning.
         let r = resolve(
             Some("hub_url = \"http://100.1.2.3:8090\"\nhub_token = \"tok\"\n"),
             &Flags::default(),
@@ -2469,27 +1991,22 @@ mod tests {
 
     #[test]
     fn parse_flags_values_may_contain_equals() {
-        // Space form: value is next argument, '=' and all.
         let f = parse_flags(&args(&["--db", "a=b.db"])).expect("parse");
         assert_eq!(f.db_path.as_deref(), Some("a=b.db"));
-        // Inline form: only first '=' splits name from value.
         let f = parse_flags(&args(&["--basalt-url=http://x/v1?a=b"])).expect("parse");
         assert_eq!(f.basalt_url.as_deref(), Some("http://x/v1?a=b"));
     }
 
     #[test]
     fn parse_flags_rejects_malformed_arguments() {
-        // Mode flags belong to entry point, which strips them first.
         assert!(parse_flags(&args(&["--headless"])).is_err());
         assert!(parse_flags(&args(&["--nope", "x"])).is_err());
         assert!(parse_flags(&args(&["positional"])).is_err());
-        assert!(parse_flags(&args(&["--port"])).is_err()); // missing value
-        assert!(parse_flags(&args(&["--port", "99999"])).is_err()); // out of u16
+        assert!(parse_flags(&args(&["--port"])).is_err());
+        assert!(parse_flags(&args(&["--port", "99999"])).is_err());
         assert!(parse_flags(&args(&["--tick", "abc"])).is_err());
         assert!(parse_flags(&args(&["--http-timeout", "nan-x"])).is_err());
     }
-
-    // --- ticket #19 + #67: settings merge-save (general tier → file) ---
 
     #[test]
     fn merge_general_creates_document_when_no_file() {
@@ -2558,7 +2075,6 @@ mod tests {
         );
         assert!(!merged.contains("basalt_url"), "{merged}");
         assert!(!merged.contains("engine ="), "{merged}");
-        // The written file reads back as the declared engines, warning-free.
         let r = resolve(Some(&merged), &Flags::default(), &defaults()).expect("resolve");
         assert_eq!(
             r.config.engines,
@@ -2596,7 +2112,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("nested").join(CONFIG_FILE_NAME);
         save_general(&path, &[eng("basalt", "http://b:8080")], "n").expect("save");
-        // Second save replaces the engines block, not the file.
         let engines = vec![
             eng("basalt", "http://b2:1"),
             eng("ollama", "http://127.0.0.1:11434"),
@@ -2655,8 +2170,6 @@ mod tests {
         let e = validate_engines(&[]).expect_err("empty list refuses");
         assert!(e.contains("at least one"), "{e}");
     }
-
-    // --- ticket #60: [[engines]] array of tables ---
 
     #[test]
     fn engines_array_declares_several_engines_in_file_order() {
@@ -2750,7 +2263,6 @@ mod tests {
 
     #[test]
     fn engine_flags_are_shorthand_for_a_sole_entry() {
-        // Flags alone: one entry from flags over defaults.
         let r = resolve(
             None,
             &Flags {
@@ -2770,7 +2282,6 @@ mod tests {
         );
         assert!(r.warnings.is_empty());
 
-        // Flags override the first entry of a file-declared array.
         let toml = "[[engines]]\nid = \"basalt\"\nurl = \"http://127.0.0.1:8080\"\n[[engines]]\nid = \"ollama\"\nurl = \"http://127.0.0.1:11434\"\n";
         let r = resolve(
             Some(toml),
@@ -2784,7 +2295,6 @@ mod tests {
         assert_eq!(r.config.engines[0].url, "http://basalt.lan:9999");
         assert_eq!(r.config.engines[1].url, "http://127.0.0.1:11434");
 
-        // A flag colliding with another entry refuses like a file duplicate.
         let e = resolve(
             Some(toml),
             &Flags {
@@ -2820,7 +2330,6 @@ dir = \"snapshots\"
 
     #[test]
     fn storage_box_partial_push_section_refuses() {
-        // A half-designated push would silently disable backups.
         let toml = "[storage_box]\nnode = \"nas\"\n";
         let e = resolve(Some(toml), &Flags::default(), &defaults())
             .expect_err("half-designated push refuses");
@@ -2837,8 +2346,6 @@ dir = \"snapshots\"
 
     #[test]
     fn storage_box_receive_admits_the_storage_only_shape() {
-        // A storage-only Node is legitimate (spec #57 §Hub Node
-        // redefinition): receiving enabled admits `engines = []`.
         let toml = "engines = []\n[storage_box]\nreceive = true\ndir = \"snapshots\"\n";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
         assert!(r.config.engines.is_empty());
@@ -2847,13 +2354,10 @@ dir = \"snapshots\"
 
     #[test]
     fn storage_box_bad_values_refuse() {
-        // Shell metacharacters can never ride the ssh target...
         let toml = "[storage_box]\nnode = \"nas\"\naddr = \"10.0.0.20; rm -rf /\"\nuser = \"u\"\ndir = \"d\"\n";
         assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
-        // ...nor a newline in the dir (it rides sftp batch lines).
         let toml = "[storage_box]\nreceive = true\ndir = \"snap\\nshots\"\n";
         assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
-        // ...nor an unsafe node name.
         let toml =
             "[storage_box]\nnode = \"../etc\"\naddr = \"10.0.0.20\"\nuser = \"u\"\ndir = \"d\"\n";
         assert!(resolve(Some(toml), &Flags::default(), &defaults()).is_err());
@@ -2884,19 +2388,16 @@ dir = \"snapshots\"
 
     #[test]
     fn archive_bounds_are_exactly_one() {
-        // Both bounds refuse (spec #57: "the user enables exactly one").
         let toml = "[archive]\nbound_pct = 80.0\nbound_gb = 500\n";
         let e =
             resolve(Some(toml), &Flags::default(), &defaults()).expect_err("both bounds refuse");
         assert!(e.contains("exactly one bound"), "{e}");
-        // Neither bound: the default rides.
         let toml = "[archive]\n";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
         assert_eq!(
             r.config.archive.bound,
             ArchiveBound::Pct(DEFAULT_ARCHIVE_BOUND_PCT)
         );
-        // The GB bound + the range validation.
         let toml = "[archive]\nbound_gb = 500\n";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
         assert_eq!(r.config.archive.bound, ArchiveBound::Gb(500));
@@ -2910,12 +2411,10 @@ dir = \"snapshots\"
 
     #[test]
     fn archive_box_designation_is_all_or_nothing() {
-        // A partial designation refuses (the push-role precedent).
         let toml = "[archive]\nbox_node = \"nas\"\n";
         let e = resolve(Some(toml), &Flags::default(), &defaults())
             .expect_err("partial designation refuses");
         assert!(e.contains("box_node, box_addr and box_user"), "{e}");
-        // The full designation resolves the target.
         let toml =
             "[archive]\nbox_node = \"nas\"\nbox_addr = \"10.0.0.20\"\nbox_user = \"boxuser\"\n";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
@@ -2923,7 +2422,6 @@ dir = \"snapshots\"
         assert_eq!(target.node, "nas");
         assert_eq!(target.addr, "10.0.0.20");
         assert_eq!(target.user, "boxuser");
-        // A section without a box: the loop stays inert, with a warning.
         let toml = "[archive]\nbound_pct = 80.0\n";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
         assert!(r.config.archive.box_target().is_none());
@@ -2936,8 +2434,6 @@ dir = \"snapshots\"
 
     #[test]
     fn storage_box_archive_dir_validates_the_charset() {
-        // The archive dir resolves the box-side landing path: shell
-        // metacharacters never ride it (the #93 dir rule).
         let toml =
             "[storage_box]\nreceive = true\ndir = \"snapshots\"\narchive_dir = \"my/archive\"\n";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
@@ -3005,14 +2501,12 @@ dir = \"snapshots\"
 
     #[test]
     fn failover_keys_resolve_inert_by_default_and_degrade() {
-        // Defaults: a 300 s threshold and a 1000-tick replay bound.
         let r = resolve(None, &Flags::default(), &defaults()).expect("resolve");
         assert_eq!(r.config.failover_after_s, DEFAULT_FAILOVER_AFTER_S);
         assert_eq!(
             r.config.failover_buffer_ticks,
             DEFAULT_FAILOVER_BUFFER_TICKS
         );
-        // File keys load; invalid values degrade per ADR-0003.
         let r = resolve(
             Some("failover_after_s = 45.0\nfailover_buffer_ticks = 250\n"),
             &Flags::default(),
@@ -3047,14 +2541,11 @@ dir = \"snapshots\"
 url = \"http://100.1.2.40:8090\"
 ";
         let r = resolve(Some(toml), &Flags::default(), &defaults()).expect("resolve");
-        // A url-only section is the Node-side failover shape: neither
-        // the receive nor the push role fires, nothing warns.
         assert_eq!(
             r.config.storage_box.url.as_deref(),
             Some("http://100.1.2.40:8090")
         );
         assert!(r.warnings.is_empty());
-        // An empty url degrades to unset.
         let r = resolve(
             Some("[storage_box]\nurl = \"\"\n"),
             &Flags::default(),
@@ -3077,7 +2568,6 @@ url = \"http://100.1.2.40:8090\"
             r.config.agent.hooks_spool,
             Some(PathBuf::from("/var/spool/omp-hooks.jsonl"))
         );
-        // Unset: TUI sessions stay unobserved.
         let r = resolve(
             Some("[agent]\nenabled = true\n"),
             &Flags::default(),
@@ -3088,7 +2578,6 @@ url = \"http://100.1.2.40:8090\"
     }
     #[test]
     fn agent_reply_auth_pin_parses_and_warns_when_incomplete() {
-        // The full pin: both keys resolve, no reply-auth warning.
         let toml = r#"
             [agent]
             enabled = true
@@ -3103,7 +2592,6 @@ url = \"http://100.1.2.40:8090\"
             "a complete pin draws no warning: {:?}",
             r.warnings
         );
-        // No user pin: fail-closed — every inbound is rejected until set.
         let r = resolve(
             Some("[agent]\nenabled = true\n"),
             &Flags::default(),
@@ -3118,7 +2606,6 @@ url = \"http://100.1.2.40:8090\"
             "the fail-closed warning: {:?}",
             r.warnings
         );
-        // A user pin without the team half: the team dimension is open.
         let r = resolve(
             Some("[agent]\nenabled = true\nslack_user_id = \"U1\"\n"),
             &Flags::default(),
@@ -3130,7 +2617,6 @@ url = \"http://100.1.2.40:8090\"
             "the incomplete-pin warning: {:?}",
             r.warnings
         );
-        // An empty value degrades to unset (the warning fires on it).
         let r = resolve(
             Some("[agent]\nenabled = true\nslack_user_id = \"  \"\n"),
             &Flags::default(),
@@ -3139,7 +2625,6 @@ url = \"http://100.1.2.40:8090\"
         .expect("resolve");
         assert!(r.config.agent.slack_user_id.is_none());
         assert!(r.warnings.iter().any(|w| w.contains("slack_user_id")));
-        // Disabled: the pin keys stay inert, no warnings.
         let r = resolve(
             Some("[agent]\nenabled = false\n"),
             &Flags::default(),
@@ -3154,7 +2639,6 @@ url = \"http://100.1.2.40:8090\"
 
     #[test]
     fn fleet_manager_keys_parse_with_defaults_and_warn_on_misconfiguration() {
-        // Defaults: ~4 h idle, 1 h proposal expiry, no home repo.
         let r = resolve(
             Some("[agent]\nenabled = true\n"),
             &Flags::default(),
@@ -3164,7 +2648,6 @@ url = \"http://100.1.2.40:8090\"
         assert_eq!(r.config.agent.idle_timeout_s, DEFAULT_IDLE_TIMEOUT_S);
         assert_eq!(r.config.agent.proposal_ttl_s, DEFAULT_PROPOSAL_TTL_S);
         assert_eq!(r.config.agent.home_repo, None);
-        // Explicit values ride through.
         let toml = r#"
             [agent]
             enabled = true
@@ -3190,7 +2673,6 @@ url = \"http://100.1.2.40:8090\"
             .expect("home");
         assert_eq!(home.model.as_deref(), Some("qwen3"));
         assert_eq!(home.engine.as_deref(), Some("vllm"));
-        // A non-positive duration degrades to the default with a warning.
         let r = resolve(
             Some("[agent]\nenabled = true\nidle_timeout_s = 0\n"),
             &Flags::default(),
@@ -3203,7 +2685,6 @@ url = \"http://100.1.2.40:8090\"
             "the non-positive warning: {:?}",
             r.warnings
         );
-        // A home repo that names nothing declared draws the inert-wake warning.
         let r = resolve(
             Some("[agent]\nenabled = true\nhome_repo = \"ghost\"\n"),
             &Flags::default(),
@@ -3217,7 +2698,6 @@ url = \"http://100.1.2.40:8090\"
             "the undeclared-home warning: {:?}",
             r.warnings
         );
-        // A declared but non-auto-start home repo draws the down-when-needed warning.
         let r = resolve(
             Some("[agent]\nenabled = true\nhome_repo = \"home\"\n[[repos]]\nname = \"home\"\npath = \"/home/home\"\n"),
             &Flags::default(),

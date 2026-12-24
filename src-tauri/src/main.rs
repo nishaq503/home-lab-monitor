@@ -1,8 +1,3 @@
-//! Entry point: bare invocation starts the resident desktop shell
-//! (ticket #18); `--headless` runs the headless CLI (spec #13 story 19)
-//! for desktop-less machines. Both modes share one config loader and
-//! the core modules; the shell adds the owner/attach probe, window,
-//! tray, and single-instance handoff (`gui`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod gui;
@@ -16,10 +11,6 @@ use std::sync::atomic::AtomicBool;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Tool subcommands (the stub fixture server, the footprint sampler,
-    // the Slack MCP tool) dispatch before the config boundary and
-    // logging: an interface, not a monitor mode; the stub's URL line on
-    // stdout is the contract — mcp-slack's stdout *is* the protocol.
     match args.first().map(String::as_str) {
         Some("stub") => {
             return home_lab_monitor::stub::cmd_stub(&args[1..])
@@ -43,8 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {}
     }
-    // Mode flags belong to the entry point, not `parse_flags`; strip
-    // them before the config boundary.
     let headless = args.iter().any(|a| a == "--headless");
     let rest: Vec<String> = args.into_iter().filter(|a| a != "--headless").collect();
     let flags = config::parse_flags(&rest)?;
@@ -58,11 +47,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Headless CLI: wire config, store, collector, and server into the
-/// running monitor — one poll loop per Engine on its own thread,
-/// dashboard bound and served until the process ends. A bind failure
-/// stays a hard error; the owner/attach probe is the desktop shell's
-/// (see `gui`).
 fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>> {
     let resolution = config::load(flags)?;
     for warning in &resolution.warnings {
@@ -76,18 +60,11 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         &cfg.node_name,
         &engine_ids,
     )?);
-    // Fan-out (spec #57): one collector per configured Engine. An
-    // Engine whose collector has not landed yet (#88) refuses the
-    // run at startup — a declared Engine is never silently dropped
-    // (ticket #60's rule).
     let collectors = cfg
         .engines
         .iter()
         .map(|e| collector::create(&e.id, &e.url, cfg.http_timeout_s))
         .collect::<Result<Vec<_>, _>>()?;
-    // Alert delivery (#95): one layer per process — headless binds no
-    // tray; the dead-man pings the configured endpoints while the poller
-    // lives.
     let maintenance = Arc::new(AtomicBool::new(false));
     let delivery = Arc::new(delivery::Delivery::new(
         cfg.delivery.clone(),
@@ -103,18 +80,9 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         Some(Arc::clone(&delivery)),
     ));
 
-    // One poll thread per Engine, for the life of the process; its stop
-    // signal is process ending (Python-era `collector.start()`/`stop()`
-    // bracket). When `main` returns, runtime exits and the threads die
-    // with it.
     poller.run();
     delivery.spawn_deadman(poller.alive());
 
-    // Hub ingest context (#83, #91): presence signals + the default
-    // flush interval the ingest responses carry + the pairing registry.
-    // A receiving-enabled box validates failover pushes against the
-    // registry synced into its receive directory (#100) — prepared
-    // here, ahead of the registry that reads it.
     let registry = match (cfg.storage_box.receive, cfg.storage_box.dir.as_deref()) {
         (true, Some(dir)) => {
             let dir = storage_box::prepare_receive(dir)?;
@@ -127,12 +95,7 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         _ => hub::TokenRegistry::open_default(),
     };
     let hub_ctx = Arc::new(hub::HubContext::new(cfg.flush_interval_s, registry));
-    // Hub UI binding (#92): a non-loopback bind demands HTTP Basic; the
-    // credential loads or generates in the 0600 store (ADR-0007).
     let basic = basic_credential(&cfg.host, cfg.port)?;
-    // Management plane (#106): the verb/config/download orchestration
-    // the management surface drives; the target registry stays empty
-    // until hub-assisted provisioning (#31) lands.
     let manage = Arc::new(manage::ManageApi::open(
         Arc::clone(&store),
         &config::config_dir().ok_or("no platform config dir")?,
@@ -148,8 +111,6 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         basic,
         Some(manage),
     )?;
-    // Node-push ingest (#83): inert unless hub_url is configured —
-    // outbound-only; the pusher opens no listener.
     if let Some(url) = &cfg.hub_url {
         Arc::new(hub::Pusher::new(
             Arc::clone(&store),
@@ -167,8 +128,6 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         tracing::info!("home-lab-monitor: pushing ticks to {url}");
     }
 
-    // Storage box (#93): hub-side snapshot push — inert unless a box
-    // is designated. VACUUM INTO + SFTP, keep last N, no remote command.
     if let Some(node) = &cfg.storage_box.node {
         match storage_box::BoxPusher::from_config(&cfg.storage_box, Arc::clone(&store)) {
             Ok(pusher) => {
@@ -179,14 +138,8 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         }
     }
 
-    // Archive loop (#102): Node-side — inert unless `[archive]`
-    // designates a box AND the box key + pinned host keys are
-    // provisioned on this Node.
     archive::spawn_auto(cfg, Arc::clone(&store), Some(Arc::clone(&delivery)));
 
-    // Gap-pull (#100): hub-side — after a revival or replacement, pull
-    // the outage window from the box's export route. Gated on the push
-    // designation: a plain Node only points at the box to failover-push.
     if cfg.storage_box.node.is_some()
         && let Some(url) = &cfg.storage_box.url
     {
@@ -215,9 +168,6 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
         cfg.db_path.display()
     );
 
-    // The Bridge (ticket #65): flag-gated agent control, headless-only.
-    // Its children ride the process — exit closes the pipes and each omp
-    // takes the EOF shutdown (<0.5 s, session flushed; #52).
     let bridge = if cfg.agent.enabled {
         match headless_bridge(cfg, &store, &maintenance) {
             Ok((bridge, transport, routing)) => {
@@ -246,25 +196,12 @@ fn run_headless(flags: &config::Flags) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// The headless bridge stack: the Bridge, its transport (when the
-/// Node's 0600 store holds the shared bot token), the routing layer
-/// (#105), and the fleet manager (#107) riding as the transport's
-/// outermost router.
 type HeadlessBridge = (
     Arc<bridge::Bridge>,
     Option<Arc<slack::SlackTransport>>,
     Option<Arc<routing::Routing>>,
 );
 
-/// Build the Bridge from the resolved Node config: state file under the
-/// config dir (0600, ticket #63's convention), sessions under the data
-/// dir. The Slack transport (#73) rides as the Bridge's
-/// [`bridge::RecoverySink`] when the Node's 0600 store holds the shared
-/// bot token; without one (or when provisioning fails) the Bridge rides
-/// [`bridge::LogSink`] — sessions must not be hostage to the chat cloud.
-/// With a live transport, the routing layer (#105) rides alongside:
-/// `#alerts` soft pings, the ~30-min digest, the `#logs` raw dump, and
-/// the observe-only TUI watcher.
 fn headless_bridge(
     cfg: &config::Config,
     store: &Arc<store::Store>,
@@ -295,12 +232,6 @@ fn headless_bridge(
         },
         sink,
     ));
-    // The interaction UX (#104) + the routing layer (#105): the question
-    // surface and the routing table ride the chat transport when one is
-    // live — questions deliver through it, inbound routes back through
-    // the pin-filtered stream (the routing layer decorates #104's
-    // surface with the on-demand digest trigger), and the poll rounds
-    // drive the defer clock.
     let mut routing = None;
     if let Some(t) = &transport {
         let interaction = interaction::wire(&bridge, t, Arc::clone(store));
@@ -314,9 +245,6 @@ fn headless_bridge(
             Some(Arc::clone(store)),
         );
         bridge.attach_routing(Arc::clone(&router));
-        // The fleet manager (#107) rides as the outermost router: goals
-        // and #fleet commands are consumed here; everything else falls
-        // through to the routing layer (#105).
         let fleet = Arc::new(fleet::FleetManager::new(
             Arc::clone(&bridge),
             t.clone(),
@@ -334,9 +262,6 @@ fn headless_bridge(
     Ok((bridge, transport, routing))
 }
 
-/// The Slack transport for this Node, when its 0600 store holds the
-/// shared bot token (ADR-0009: manual per-Node provisioning; never argv,
-/// logs, or config.toml). `None` → chat stays dark and the Bridge logs.
 fn slack_transport(
     cfg: &config::Config,
     store: &Arc<store::Store>,
@@ -348,8 +273,6 @@ fn slack_transport(
         return Ok(None);
     };
     let repos: Vec<String> = cfg.repos.iter().map(|r| r.name.clone()).collect();
-    // The reply-auth pin (#103): host-side config, not a secret — the
-    // bot token stays in the 0600 store.
     let pin = slack::ReplyPin {
         user_id: cfg.agent.slack_user_id.clone(),
         team_id: cfg.agent.slack_team_id.clone(),
@@ -367,10 +290,6 @@ fn slack_transport(
     }
 }
 
-/// The dashboard Basic credential (#92): `None` for a loopback bind (no
-/// Basic demanded); for an exposed bind — tailnet IP or LAN opt-in —
-/// the load-or-generated pair from the 0600 store (ADR-0007), with its
-/// location logged, never its value.
 fn basic_credential(
     host: &str,
     port: u16,

@@ -1,20 +1,5 @@
 name: Footprint trend
 
-# Nightly idle-memory trend of the packaged Linux app (ticket #23,
-# spec #13 story 37): tree PSS (smaps_rollup summed over the process
-# tree) with main-process private RSS secondary, median of 3 samples
-# at 60 s idle, Basalt up and Basalt down, against the deb built from
-# this commit. Every run appends one JSON line per scenario to
-# footprint.jsonl on the `footprint-trend` branch.
-#
-# Recorded, never a gate (ADR-0001): the job fails only when the
-# measurement itself fails — build, launch, dashboard readiness —
-# never on the numbers; runner memory noise would make a threshold
-# flaky.
-#
-# The schedule fires from the default branch only, so the trend
-# starts recording once this lands on `main`.
-
 on:
   schedule:
     - cron: "37 3 * * *"
@@ -29,27 +14,16 @@ concurrency:
 
 jobs:
   measure:
-    # ubuntu-22.04 x86_64: the same runner the x86_64 release artifacts
-    # build on, so the trend stays comparable across releases.
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      # The ci.yml prek job's system set plus Xvfb and a session bus:
-      # the runner has no desktop session, and the app needs a display
-      # (the window) and D-Bus (single-instance plugin, linux-ksni
-      # tray). Without a StatusNotifierWatcher the tray stays
-      # invisible — that is fine; the app must survive it, and the
-      # residency protocol stays manual (spec #13: CI runners cannot
-      # host the SNI tray environment).
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb dbus
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
-      # Dependency cache, same config as ci.yml: nightly runs restore warm
-      # from the previous night's save (first run after this lands is cold).
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -63,13 +37,10 @@ jobs:
         run: |
           set -euo pipefail
           app="$RUNNER_TEMP/pkg/usr/bin/home-lab-monitor"
-          # Isolated XDG dirs: the config.toml below is what gates the
-          # first-run wizard, and the runner's own HOME stays untouched.
           export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
           export XDG_DATA_HOME="$RUNNER_TEMP/data"
           mkdir -p "$XDG_CONFIG_HOME/home-lab-monitor"
 
-          # Display + session bus: no desktop session on the runner.
           Xvfb :99 -screen 0 1280x800x24 &
           xvfb_pid=$!
           export DISPLAY=:99
@@ -77,9 +48,6 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS=$(head -1 "$RUNNER_TEMP/dbus.out")
           dbus_pid=$(tail -1 "$RUNNER_TEMP/dbus.out")
 
-          # Stub Basalt: the parity fixture server, random port, URL on
-          # stdout. It stands in for the lab's Basalt, which CI cannot
-          # reach.
           "$app" stub --fixtures src-tauri/tests/parity/fixtures >"$RUNNER_TEMP/stub.log" 2>&1 &
           stub_pid=$!
           stub_url=""
@@ -110,14 +78,11 @@ jobs:
               --wait 60 --samples 3 >"$RUNNER_TEMP/$1.json"
             kill "$app_pid" 2>/dev/null || true
             wait "$app_pid" 2>/dev/null || true
-            sleep 2 # let the single-instance D-Bus name go before relaunch
+            sleep 2
           }
 
           run_scenario basalt-up
 
-          # Basalt down: kill the stub and verify the port is closed, so
-          # the scenario measures the documented worst-case polling
-          # state (docs/research/freeze-python-backend.md §4).
           kill "$stub_pid" 2>/dev/null || true
           stub_port=${stub_url##*:}
           for _ in $(seq 20); do

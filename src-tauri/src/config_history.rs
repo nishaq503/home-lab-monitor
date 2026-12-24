@@ -1,43 +1,3 @@
-//! Hub-side config history service (ticket #80, spec #57 Family 6
-//! §Verbs & semantics (Config); ADR-0007 secrets, ADR-0008 Dispatcher).
-//!
-//! Node files are the source of truth; the Hub edits them through the
-//! Dispatcher's `configure` verb and records every change in ONE
-//! fleet-wide GitHub repo via the Contents API over ureq — no git
-//! dependency (spec §Boundaries). The mapping:
-//!
-//! - **One change = one commit.** Each applied edit (or rollback) is one
-//!   Contents API write; the commit message names the change:
-//!   `config: node=<node> engine=<engine> path=<path> sha256=<hash>`
-//!   (rollbacks add `rollback` + `to=<commit>`). The `sha256` is the
-//!   drift hash the Node reported — the digest the repo records
-//!   alongside (dispatcher.rs `sha256_hex`).
-//! - **Repo layout**: `<node>/<engine>/<basename>` — the Node's config
-//!   path's basename under a node/engine directory (one `config_path`
-//!   per Engine, dispatcher.toml). Per-Engine history is the commit
-//!   list under `<node>/<engine>`.
-//! - **Drift check before editing**: [`ConfigHistory::apply`] reads the
-//!   Node's current hash and refuses unless it matches the expected
-//!   hash — the caller-supplied one (the UI read-then-edit flow) or,
-//!   failing that, the hash recorded in the latest history commit. No
-//!   baseline (first change) means no check is possible; the change
-//!   seeds the history.
-//! - **Rollback** re-applies a past commit's content (fetched at that
-//!   commit's ref), records the rollback as a new commit, and restarts
-//!   the Engine (the `restart` verb). Rollback deliberately skips the
-//!   drift check — recovering a known state is its purpose.
-//! - **Secret non-leakage (ADR-0007)**: before any commit, the content
-//!   is checked against every secret the Hub stores (the PAT, the
-//!   per-Node private keys) and against the HF_TOKEN shape
-//!   (`hf_…`); a match refuses the commit — HF_TOKEN lives in the
-//!   Node's 0600 store, never in a config file, never in this repo.
-//!   The PAT itself is read from [`HubSecrets`] (#63 conventions) and
-//!   used for the Contents API only.
-//!
-//! The Node-side verb seam is [`NodeVerbs`] (one method, implemented by
-//! [`HubDispatcher`]); tests drive it with a file-backed fake, and the
-//! Contents API with a loopback fake GitHub — no real repo, no SSH.
-
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -52,165 +12,98 @@ use crate::secrets::{HubSecrets, Secret, SecretError};
 use crate::ssh::SshTarget;
 use crate::store::Store;
 
-/// The GitHub Contents API root.
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 
-/// User-Agent the API requires (ureq's default satisfies GitHub, but a
-/// named agent keeps the traffic identifiable).
 const USER_AGENT: &str = "home-lab-monitor/config-history";
 
-/// Commits requested per history listing.
 const COMMITS_PER_PAGE: usize = 100;
 
-/// The HF_TOKEN canary: `hf_` + at least this many alphanumeric
-/// characters (ADR-0007). The Hub never holds the value (Node-local),
-/// so the shape is the Hub-side check against a token pasted into a
-/// config file.
 const HF_TOKEN_MIN_RUN: usize = 20;
 
-/// The Node-side verb seam: the service's only view of a Node. The real
-/// implementation is [`HubDispatcher`] (one SSH session per verb); tests
-/// drive a file-backed fake.
 pub trait NodeVerbs {
-    /// Invoke one verb on `target` with JSON `args`.
     fn call(&self, target: &SshTarget, verb: Verb, args: &Args) -> Result<Value, DispError>;
 }
 
 impl NodeVerbs for HubDispatcher {
     fn call(&self, target: &SshTarget, verb: Verb, args: &Args) -> Result<Value, DispError> {
-        // UFCS: the inherent method wins method-call position; this keeps
-        // the delegation unambiguous.
         HubDispatcher::call(self, target, verb, args)
     }
 }
 
-/// The config file as the Node currently holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigRead {
-    /// The file's drift hash (sha256, lowercase hex).
     pub hash: String,
-    /// The file's content.
     pub content: String,
-    /// The Node-side config file path.
     pub path: String,
 }
 
-/// One applied config edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigWrite {
-    /// The new drift hash the Node reported.
     pub hash: String,
-    /// The Node-side config file path.
     pub path: String,
-    /// The history-repo commit message recording the change.
     pub commit: String,
 }
 
-/// One history-repo commit, parsed from its message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitEntry {
-    /// The commit sha.
     pub sha: String,
-    /// The Node the change targeted.
     pub node: String,
-    /// The Engine the change targeted.
     pub engine: String,
-    /// The Node-side config file path.
     pub path: String,
-    /// The drift hash recorded with the change.
     pub hash: String,
-    /// The commit a rollback re-applied, when it is one.
     pub rolled_back_to: Option<String>,
-    /// The commit's author date (API shape).
     pub date: String,
-    /// The raw commit message.
     pub message: String,
 }
 
-/// One rollback: what was re-applied and whether the Engine restarted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RollbackReport {
-    /// The drift hash the Node reported after the re-apply.
     pub hash: String,
-    /// The Node-side config file path.
     pub path: String,
-    /// The history-repo commit message recording the rollback.
     pub commit: String,
-    /// Whether the Engine restarted (the config applies on restart).
     pub restarted: bool,
-    /// The honest note when the restart was refused (nothing running):
-    /// the write and the commit already landed.
     pub restart_note: Option<String>,
 }
 
-/// Config-history failure: drift, secret leakage, the Contents API,
-/// the Node verbs, or a malformed answer from either.
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
-    /// The Node file drifted from the expected hash before the edit.
     #[error(
         "config drift at {node}/{engine}: the Node file hashes to {node_hash}, expected {expected}"
     )]
     Drift {
-        /// The Node whose file drifted.
         node: String,
-        /// The Engine whose config drifted.
         engine: String,
-        /// The hash the Node file carries.
         node_hash: String,
-        /// The hash the edit expected.
         expected: String,
     },
-    /// The content would leak a secret into the history repo.
     #[error(
         "config content appears to carry {what} — secrets live in the Node's 0600 store (ADR-0007), never in the config-history repo"
     )]
-    SecretInContent {
-        /// What the content resembled.
-        what: &'static str,
-    },
-    /// The Hub stores no GitHub PAT — the history repo needs one.
+    SecretInContent { what: &'static str },
     #[error("no GitHub PAT stored — the config-history repo needs one (ADR-0007)")]
     NoPat,
-    /// The Contents API answered with an error status.
     #[error("GitHub Contents API {operation}: {status} {message}")]
     Api {
-        /// The operation that failed.
         operation: &'static str,
-        /// The HTTP status.
         status: u16,
-        /// The API's error message (body `message`, truncated).
         message: String,
     },
-    /// The Contents API transport failed.
     #[error("GitHub Contents API transport: {0}")]
     Transport(#[from] ureq::Error),
-    /// A JSON payload failed to (de)serialize.
     #[error("malformed JSON: {0}")]
     Json(#[from] serde_json::Error),
-    /// An API answer carried a shape the service cannot use.
     #[error("malformed GitHub API response: {0}")]
     BadResponse(String),
-    /// A Node verb was refused or the transport failed.
     #[error("Node verb failed: {0}")]
     Node(#[from] DispError),
-    /// The secret store failed.
     #[error("secret store: {0}")]
     Secrets(#[from] SecretError),
-    /// A history commit message does not carry the recorded shape.
     #[error("history commit message does not parse: {message:?}")]
-    UnparseableMessage {
-        /// The message that did not parse.
-        message: String,
-    },
-    /// A refused shape (bad path, cross-node rollback, …).
+    UnparseableMessage { message: String },
     #[error("{0}")]
     Validation(String),
 }
 
-/// Hub-side config history: edit Node config files through the
-/// Dispatcher verbs and record every change in one fleet-wide GitHub
-/// repo (Contents API over ureq).
 pub struct ConfigHistory<D: NodeVerbs = HubDispatcher> {
     verbs: D,
     secrets: HubSecrets,
@@ -220,12 +113,6 @@ pub struct ConfigHistory<D: NodeVerbs = HubDispatcher> {
 }
 
 impl ConfigHistory<AuditedVerbs<HubDispatcher>> {
-    /// Store rooted at `base` (the config-dir-like directory the
-    /// Dispatcher and secrets stores share): verbs over the real
-    /// [`HubDispatcher`] behind the audit seam (#82 — every invocation
-    /// records as [`Surface::HubUi`]), the PAT from [`HubSecrets`], the
-    /// public GitHub API. `audit_store` is the Hub store the audit
-    /// rows ride.
     pub fn open(base: &Path, repo: &str, audit_store: Arc<Store>) -> Self {
         Self::with_verbs(
             AuditedVerbs::new(HubDispatcher::open(base), audit_store, Surface::HubUi),
@@ -237,9 +124,6 @@ impl ConfigHistory<AuditedVerbs<HubDispatcher>> {
 }
 
 impl<D: NodeVerbs> ConfigHistory<D> {
-    /// Build against injected verbs + API endpoint: the production
-    /// wiring is [`ConfigHistory::open`]; tests inject a fake Node and
-    /// a loopback fake GitHub.
     pub fn with_verbs(verbs: D, secrets: HubSecrets, repo: &str, api_base: &str) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
@@ -255,8 +139,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         }
     }
 
-    /// Read the Engine's current config from the Node: drift hash,
-    /// content, path (the read-then-edit flow's read).
     pub fn read(&self, target: &SshTarget, engine: &str) -> Result<ConfigRead, HistoryError> {
         let data = self
             .verbs
@@ -281,13 +163,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         })
     }
 
-    /// Apply one config edit: drift-check the Node file, write through
-    /// to the Node, record the change as one history-repo commit.
-    ///
-    /// `expected_hash` is the hash the editor read (the read-then-edit
-    /// flow); `None` falls back to the latest recorded commit's hash.
-    /// With no baseline at all (first change) the check cannot run and
-    /// the change seeds the history.
     pub fn apply(
         &self,
         target: &SshTarget,
@@ -302,8 +177,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
                 current.path
             ))
         })?;
-        // Drift check before editing: the Node file must still hash to
-        // the expected hash — the caller's, or the last recorded one.
         let baseline = match expected_hash {
             Some(hash) => Some(hash.to_owned()),
             None => self.last_recorded_hash(&repo_path)?,
@@ -319,7 +192,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
                 expected: expected.to_owned(),
             });
         }
-        // Secret non-leakage (ADR-0007): refuse before anything lands.
         self.guard_content(content)?;
         let (hash, commit) = self.write_and_commit(
             target,
@@ -336,7 +208,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         })
     }
 
-    /// Past commits for a Node (optionally one Engine), newest first.
     pub fn history(
         &self,
         node: &str,
@@ -349,17 +220,11 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         self.list_commits(&filter, COMMITS_PER_PAGE)
     }
 
-    /// Re-apply a past commit: fetch its content at that commit's ref,
-    /// write it through to the Node, record the rollback as a new
-    /// commit, and restart the Engine (the config applies on restart).
-    /// Deliberately skips the drift check — recovering a known state is
-    /// the point.
     pub fn rollback(
         &self,
         target: &SshTarget,
         commit_sha: &str,
     ) -> Result<RollbackReport, HistoryError> {
-        // The commit names its own node/engine/path.
         let detail = self.get_json(
             "fetch commit",
             &format!("{}/repos/{}/commits/{commit_sha}", self.api_base, self.repo),
@@ -384,8 +249,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
                 parsed.path
             ))
         })?;
-        // The content at that commit — and the recorded digest must
-        // match it, or the repo is corrupted.
         let file = self
             .get_file(&repo_path, Some(commit_sha))?
             .ok_or_else(|| HistoryError::Api {
@@ -404,7 +267,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
             )));
         }
         self.guard_content(&content)?;
-        // Current state: the restore target if the commit fails.
         let current = self.read(target, &parsed.engine)?;
         let (hash, commit) = self.write_and_commit(
             target,
@@ -414,9 +276,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
             &current.content,
             Some(commit_sha),
         )?;
-        // The config applies on engine restart: restart through the
-        // same verb path. A refusal (nothing running) is reported
-        // honestly — the write and the commit already landed.
         let (restarted, restart_note) =
             match self
                 .verbs
@@ -434,9 +293,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         })
     }
 
-    /// Write `content` through to the Node and record it as one
-    /// history commit; a commit failure restores the previous content
-    /// so Node and repo stay in step.
     fn write_and_commit(
         &self,
         target: &SshTarget,
@@ -459,10 +315,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
             .to_owned();
         let message = commit_message(&target.node, engine, path, &hash, rollback_to);
         if let Err(error) = self.put_file(&repo_path, &message, content) {
-            // The Node changed but the commit failed — restore the
-            // previous content so drift baselines stay honest. (A
-            // failed restore leaves the Node drifted; the next apply's
-            // drift check surfaces it.)
             let _ = self.verbs.call(
                 target,
                 Verb::Configure,
@@ -473,16 +325,11 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         Ok((hash, message))
     }
 
-    /// The hash recorded in the latest history commit for `repo_path`;
-    /// `None` when the path has no history yet (the first change seeds
-    /// it).
     fn last_recorded_hash(&self, repo_path: &str) -> Result<Option<String>, HistoryError> {
         let commits = self.list_commits(repo_path, 1)?;
         Ok(commits.first().map(|entry| entry.hash.clone()))
     }
 
-    /// The commit list under `path_filter` (a file or directory
-    /// prefix), newest first, capped at `per_page`.
     fn list_commits(
         &self,
         path_filter: &str,
@@ -530,8 +377,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         Ok(out)
     }
 
-    /// Create or update the file at `repo_path` — one commit. An update
-    /// carries the file's current blob sha; a create omits it.
     fn put_file(&self, repo_path: &str, message: &str, content: &str) -> Result<(), HistoryError> {
         let existing = self.get_file(repo_path, None)?;
         let mut body = json!({
@@ -559,8 +404,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         Ok(())
     }
 
-    /// The file at `repo_path`, `None` when it does not exist (404);
-    /// `at_ref` fetches the file as of that commit.
     fn get_file(
         &self,
         repo_path: &str,
@@ -573,7 +416,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
             encode_repo_path(repo_path)
         );
         if let Some(reference) = at_ref {
-            // Commit shas are hex — URL-safe as they come.
             url.push_str("?ref=");
             url.push_str(reference);
         }
@@ -590,8 +432,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         }
         let value: Value = serde_json::from_str(&body)
             .map_err(|e| HistoryError::BadResponse(format!("file response: {e}")))?;
-        // GitHub wraps the base64 in newlines; whitespace is not part
-        // of the encoding.
         let content = value
             .get("content")
             .and_then(Value::as_str)
@@ -607,7 +447,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         Ok(Some(GhFile { content, sha }))
     }
 
-    /// GET one JSON endpoint; non-2xx becomes [`HistoryError::Api`].
     fn get_json(&self, operation: &'static str, url: &str) -> Result<Value, HistoryError> {
         let (status, body) = self.request(url, None)?;
         if !(200..300).contains(&status) {
@@ -620,9 +459,6 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         Ok(serde_json::from_str(&body)?)
     }
 
-    /// One Contents API request: body present → PUT, absent → GET.
-    /// PAT as Bearer, named agent, JSON accept; the answer is
-    /// `(status, body)`.
     fn request(&self, url: &str, body: Option<&str>) -> Result<(u16, String), HistoryError> {
         let pat = self.github_pat()?;
         let auth = format!("Bearer {}", pat.expose());
@@ -648,15 +484,10 @@ impl<D: NodeVerbs> ConfigHistory<D> {
         Ok((status, text))
     }
 
-    /// The stored GitHub PAT (ADR-0007: fine-grained, Contents API
-    /// only).
     fn github_pat(&self) -> Result<Secret, HistoryError> {
         self.secrets.github_pat()?.ok_or(HistoryError::NoPat)
     }
 
-    /// Refuse content that would leak a secret into the history repo:
-    /// any value the Hub stores, or the HF_TOKEN shape (the value
-    /// itself is Node-local and can never be checked here — ADR-0007).
     fn guard_content(&self, content: &str) -> Result<(), HistoryError> {
         if self
             .secrets
@@ -687,15 +518,11 @@ impl<D: NodeVerbs> ConfigHistory<D> {
     }
 }
 
-/// The file as the Contents API returns it.
 struct GhFile {
     content: Vec<u8>,
     sha: String,
 }
 
-// One applied edit's commit message format and its parser.
-
-/// Format one change's commit message (one change = one commit).
 fn commit_message(
     node: &str,
     engine: &str,
@@ -711,9 +538,6 @@ fn commit_message(
     }
 }
 
-/// Parse a commit message back into its fields. Node names and Engine
-/// ids carry validated charsets (no whitespace); the path may carry
-/// spaces, so it runs up to the `sha256=` anchor.
 fn parse_commit_message(msg: &str) -> Option<ParsedCommit> {
     let rest = msg.strip_prefix("config")?.trim_start();
     let rest = match rest.strip_prefix("rollback:") {
@@ -722,7 +546,6 @@ fn parse_commit_message(msg: &str) -> Option<ParsedCommit> {
     };
     let (node, rest) = take_value(rest, "node=")?;
     let (engine, rest) = take_value(rest, "engine=")?;
-    // The path may contain whitespace: it runs up to the sha256 anchor.
     let anchor = " sha256=";
     let pos = rest.find(anchor)?;
     if !rest.starts_with("path=") {
@@ -754,19 +577,15 @@ fn parse_commit_message(msg: &str) -> Option<ParsedCommit> {
     })
 }
 
-/// One parsed commit message: what the change was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedCommit {
     node: String,
     engine: String,
     path: String,
     hash: String,
-    /// The commit a rollback re-applied (`to=<sha>`), when it is one.
     rolled_back_to: Option<String>,
 }
 
-/// One verb's arguments: the Engine id (+ the config content for a
-/// `configure` write).
 fn engine_args(engine: &str, content: Option<&str>) -> Args {
     let mut args = Args::new();
     args.insert("engine".to_owned(), json!(engine));
@@ -776,8 +595,6 @@ fn engine_args(engine: &str, content: Option<&str>) -> Args {
     args
 }
 
-/// Strip `key` + value from the front of `s` (whitespace-tolerant);
-/// return the value and the remainder.
 fn take_value<'a>(s: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
     let s = s.trim_start();
     let rest = s.strip_prefix(key)?;
@@ -791,8 +608,6 @@ fn take_value<'a>(s: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
     Some((value, tail))
 }
 
-/// The API's error message out of an error body (truncated), or the
-/// body itself when it carries none.
 fn api_error(body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
@@ -805,8 +620,6 @@ fn api_error(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(200).collect())
 }
 
-/// True when `content` carries an HF_TOKEN-shaped run: `hf_` + at least
-/// [`HF_TOKEN_MIN_RUN`] alphanumeric characters (ADR-0007 canary).
 fn has_hf_token_shape(content: &str) -> bool {
     let bytes = content.as_bytes();
     let mut i = 0;
@@ -827,7 +640,6 @@ fn has_hf_token_shape(content: &str) -> bool {
     false
 }
 
-/// The repo path of a Node's config file: `<node>/<engine>/<basename>`.
 fn repo_path(node: &str, engine: &str, path: &str) -> Option<String> {
     let basename = path.rsplit(['/', '\\']).next()?;
     if basename.is_empty() || basename == "." || basename == ".." {
@@ -836,23 +648,18 @@ fn repo_path(node: &str, engine: &str, path: &str) -> Option<String> {
     Some(format!("{node}/{engine}/{basename}"))
 }
 
-/// Percent-encode one URL path segment (everything outside the unreserved
-/// set; Node/Engine ids are already charset-validated, the basename is
-/// not).
 fn encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(*byte as char);
         } else {
-            // Writing to a String never fails.
             let _ = write!(out, "%{byte:02X}");
         }
     }
     out
 }
 
-/// The encoded repo path for a Contents API URL.
 fn encode_repo_path(repo_path: &str) -> String {
     repo_path
         .split('/')
@@ -871,8 +678,6 @@ mod tests {
 
     const PAT: &str = "test-pat";
     const NODE_KEY: &str = "NODEKEY-material-do-not-leak";
-
-    // --- the file-backed fake Node ------------------------------------
 
     #[derive(Clone)]
     struct FakeNode {
@@ -939,8 +744,6 @@ mod tests {
         }
     }
 
-    // --- the loopback fake GitHub -------------------------------------
-
     #[derive(Default)]
     struct GithubState {
         pat: String,
@@ -991,7 +794,6 @@ mod tests {
                 Some(stripped) => stripped,
                 None => return not_found(),
             };
-            // `<owner>/<repo>/<rest>` — the repo name carries no slash.
             let rest = match stripped
                 .split_once('/')
                 .and_then(|(_, rest)| rest.split_once('/'))
@@ -1035,7 +837,6 @@ mod tests {
                         "path": repo_path,
                         "sha": file.sha,
                         "size": file.content.len(),
-                        // GitHub wraps the base64 in newlines.
                         "content": b64_wrapped(&file.content),
                         "encoding": "base64",
                     })
@@ -1045,8 +846,6 @@ mod tests {
             }
         }
 
-        /// The file as of `reference`: the latest write to it at or
-        /// before that commit (GitHub's `?ref=` semantics).
         fn at_commit(&self, repo_path: &str, reference: &str) -> Option<GhFileRec> {
             let commits = self.commits.lock().expect("commits");
             let idx = commits.iter().position(|c| c.sha == reference)?;
@@ -1085,9 +884,6 @@ mod tests {
                 }
             };
             let requested_sha = value.get("sha").and_then(Value::as_str);
-            // The documented conflict rules: an update carries the
-            // file's current blob sha, a create omits it; a mismatch
-            // refuses.
             {
                 let files = self.files.lock().expect("files");
                 match (files.get(repo_path), requested_sha) {
@@ -1167,8 +963,6 @@ mod tests {
             self.commits.lock().expect("commits").len()
         }
 
-        /// Every commit's (message, file content) — the leak test's
-        /// view of the whole repo.
         fn all_bodies(&self) -> Vec<(String, Vec<u8>)> {
             self.commits
                 .lock()
@@ -1187,8 +981,6 @@ mod tests {
         (405, json!({ "message": "Method Not Allowed" }).to_string())
     }
 
-    /// Serve one connection until the client hangs up: read a request,
-    /// dispatch, answer (keep-alive friendly — ureq pools connections).
     fn serve_conn(stream: TcpStream, state: Arc<GithubState>) {
         let mut reader = BufReader::new(stream.try_clone().expect("clone"));
         let mut writer = stream;
@@ -1250,11 +1042,6 @@ mod tests {
         }
     }
 
-    /// A loopback fake GitHub Contents API: in-memory files + commits,
-    /// Bearer-PAT auth, the documented conflict rules. The behavior
-    /// comes from the GitHub Contents API contract: base64 content
-    /// wrapped in newlines, updates carry the current blob sha, commits
-    /// list newest first, `?ref=` serves a commit's snapshot.
     struct FakeGithub {
         base_url: String,
         state: Arc<GithubState>,
@@ -1307,8 +1094,6 @@ mod tests {
         }
     }
 
-    /// Percent-decode one URL segment (the inverse of
-    /// [`encode_segment`]).
     fn decode_segment(segment: &str) -> Option<String> {
         let bytes = segment.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -1329,7 +1114,6 @@ mod tests {
         String::from_utf8(out).ok()
     }
 
-    /// The decoded repo path out of an encoded URL path.
     fn decode_path(encoded: &str) -> Option<String> {
         let mut out = String::new();
         for (i, segment) in encoded.split('/').enumerate() {
@@ -1341,8 +1125,6 @@ mod tests {
         Some(out)
     }
 
-    /// Base64 wrapped in newlines every 60 characters — the GitHub
-    /// shape the service must tolerate.
     fn b64_wrapped(bytes: &[u8]) -> String {
         let encoded = crate::ssh::b64_encode(bytes);
         let mut wrapped = String::with_capacity(encoded.len() + encoded.len() / 60);
@@ -1354,8 +1136,6 @@ mod tests {
         }
         wrapped
     }
-
-    // --- the fixture ---------------------------------------------------
 
     struct Fixture {
         history: ConfigHistory<FakeNode>,
@@ -1407,13 +1187,10 @@ mod tests {
         }
     }
 
-    // --- acceptance criterion 1: drift check before write --------------
-
     #[test]
     fn apply_drift_checks_the_node_hash_before_writing() {
         let fixture = Fixture::new(&["vllm"]);
 
-        // Wrong expected hash: refused, nothing written, no commit.
         let error = fixture
             .history
             .apply(&fixture.target, "vllm", "v2\n", Some(&"0".repeat(64)))
@@ -1422,7 +1199,6 @@ mod tests {
         assert_eq!(fixture.node_content(), "v1\n");
         assert_eq!(fixture.github.state.commit_count(), 0);
 
-        // Right expected hash: written, and one commit names the change.
         let v1_hash = sha256_hex(b"v1\n");
         let write = fixture
             .history
@@ -1432,16 +1208,12 @@ mod tests {
         assert_eq!(write.hash, sha256_hex(b"v2\n"));
         assert_eq!(fixture.github.state.commit_count(), 1);
 
-        // No expected hash: the baseline is the last recorded commit's
-        // hash, which still matches.
         fixture
             .history
             .apply(&fixture.target, "vllm", "v3\n", None)
             .expect("apply seeded");
         assert_eq!(fixture.github.state.commit_count(), 2);
 
-        // Out-of-band edit: the Node file no longer hashes to the
-        // recorded baseline — refused.
         std::fs::write(&fixture.config_path, "out-of-band\n").expect("tamper");
         let error = fixture
             .history
@@ -1451,9 +1223,6 @@ mod tests {
         assert_eq!(fixture.node_content(), "out-of-band\n");
         assert_eq!(fixture.github.state.commit_count(), 2);
     }
-
-    // --- acceptance criterion 2: one commit per change, node/engine/path
-    // --- in the message ------------------------------------------------
 
     #[test]
     fn history_lists_one_commit_per_change_with_node_engine_path() {
@@ -1469,7 +1238,6 @@ mod tests {
 
         let entries = fixture.history.history("gym", None).expect("history");
         assert_eq!(entries.len(), 2);
-        // Newest first; each entry carries the parsed change.
         assert_eq!(entries[0].hash, sha256_hex(b"v3\n"));
         assert_eq!(entries[1].hash, sha256_hex(b"v2\n"));
         for entry in &entries {
@@ -1485,7 +1253,6 @@ mod tests {
             );
             assert!(!entry.date.is_empty());
         }
-        // Per-Engine filter; an unknown Engine is empty, not an error.
         assert_eq!(
             fixture
                 .history
@@ -1503,8 +1270,6 @@ mod tests {
         );
     }
 
-    // --- acceptance criterion 3: rollback re-applies + restarts ---------
-
     #[test]
     fn rollback_reapplies_a_past_commit_and_restarts() {
         let fixture = Fixture::new(&["vllm"]);
@@ -1517,10 +1282,8 @@ mod tests {
             .apply(&fixture.target, "vllm", "v3\n", None)
             .expect("apply v3");
         let commits = fixture.history.history("gym", None).expect("history");
-        // Oldest of the two: the commit carrying v2's content.
         let v2_sha = commits[1].sha.clone();
 
-        // Only the rollback's own verb sequence counts.
         fixture.node.calls.lock().expect("calls").clear();
 
         let report = fixture
@@ -1531,14 +1294,11 @@ mod tests {
         assert!(report.restarted);
         assert_eq!(report.hash, sha256_hex(b"v2\n"));
 
-        // The rollback lands as its own commit, naming the re-applied
-        // one.
         let entries = fixture.history.history("gym", None).expect("history");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].rolled_back_to.as_deref(), Some(v2_sha.as_str()));
         assert!(entries[0].message.starts_with("config rollback:"));
 
-        // The verb sequence: read, write, restart.
         let calls = fixture.node.calls.lock().expect("calls");
         let verbs: Vec<Verb> = calls.iter().map(|(verb, _)| *verb).collect();
         assert_eq!(verbs, [Verb::Configure, Verb::Configure, Verb::Restart]);
@@ -1546,7 +1306,7 @@ mod tests {
 
     #[test]
     fn rollback_reports_an_unrunning_engine_honestly() {
-        let fixture = Fixture::new(&[]); // nothing running
+        let fixture = Fixture::new(&[]);
         fixture
             .history
             .apply(&fixture.target, "vllm", "v2\n", None)
@@ -1556,14 +1316,12 @@ mod tests {
             .apply(&fixture.target, "vllm", "v3\n", None)
             .expect("apply v3");
         let commits = fixture.history.history("gym", None).expect("history");
-        // The commit carrying v2's content (v1 predates the history).
         let v2_sha = commits[1].sha.clone();
 
         let report = fixture
             .history
             .rollback(&fixture.target, &v2_sha)
             .expect("rollback");
-        // The write and the commit landed; the restart refused.
         assert_eq!(fixture.node_content(), "v2\n");
         assert!(!report.restarted);
         assert!(
@@ -1592,19 +1350,15 @@ mod tests {
         assert!(matches!(error, HistoryError::Validation(_)));
     }
 
-    // --- acceptance criterion 4: secrets never reach the repo -----------
-
     #[test]
     fn secrets_never_reach_the_history_repo() {
         let fixture = Fixture::new(&[]);
 
-        // The stored PAT in the content: refused, nothing lands.
         let error = fixture
             .history
             .apply(&fixture.target, "vllm", &format!("pat = {PAT}\n"), None)
             .expect_err("pat leak");
         assert!(matches!(error, HistoryError::SecretInContent { .. }));
-        // A stored Node private key: refused.
         let error = fixture
             .history
             .apply(
@@ -1615,8 +1369,6 @@ mod tests {
             )
             .expect_err("key leak");
         assert!(matches!(error, HistoryError::SecretInContent { .. }));
-        // The HF_TOKEN shape: refused (the value is Node-local; the
-        // shape is the Hub-side canary).
         let error = fixture
             .history
             .apply(
@@ -1630,8 +1382,6 @@ mod tests {
         assert_eq!(fixture.node_content(), "v1\n");
         assert_eq!(fixture.github.state.commit_count(), 0);
 
-        // Clean content commits — and no secret appears anywhere in the
-        // repo (messages or file snapshots).
         fixture
             .history
             .apply(&fixture.target, "vllm", "clean\n", None)
@@ -1646,8 +1396,6 @@ mod tests {
             assert!(!content.contains("hf_"));
         }
     }
-
-    // --- pure helpers ---------------------------------------------------
 
     #[test]
     fn commit_message_names_node_engine_path_and_hash() {
@@ -1704,7 +1452,6 @@ mod tests {
             repo_path("gym", "vllm", "/home/hlm/.config/vllm/vllm.json").as_deref(),
             Some("gym/vllm/vllm.json")
         );
-        // A path with no usable component yields None.
         assert_eq!(repo_path("gym", "vllm", "/"), None);
     }
 
@@ -1713,7 +1460,6 @@ mod tests {
         assert_eq!(encode_segment("vllm.json"), "vllm.json");
         assert_eq!(encode_segment("my config #1"), "my%20config%20%231");
         assert_eq!(encode_repo_path("gym/vllm/vllm.json"), "gym/vllm/vllm.json");
-        // The fake's decoder inverts the encoder.
         assert_eq!(
             decode_path(&encode_repo_path("gym/vllm/my config #1.json")).as_deref(),
             Some("gym/vllm/my config #1.json")
@@ -1724,7 +1470,6 @@ mod tests {
     fn hf_token_shape_needs_the_prefix_and_a_long_run() {
         assert!(has_hf_token_shape("hf_abcdefghijklmnopqrstuvwxyz012345"));
         assert!(!has_hf_token_shape("hf_short"));
-        // A run interrupted by a non-alphanumeric stops short.
         assert!(!has_hf_token_shape("hf_abcdefghijklmnop---qrstuvw"));
     }
 }

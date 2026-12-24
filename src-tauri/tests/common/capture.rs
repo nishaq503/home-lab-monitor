@@ -1,13 +1,3 @@
-//! Capture runner (port of `tests/parity/capture.py`): drives a monitor
-//! process against StubBasalt and records its observable outputs.
-//!
-//! The monitor is a black box (the parity seam of spec #13): the runner only
-//! passes the standard CLI flags, waits until the monitor has really polled
-//! Basalt, then records what the running monitor exposes — the six JSON API
-//! routes, SQLite rows, and the schema. Run-dependent artifacts (timestamps,
-//! file sizes, tick counts) stay raw here; the diff runner normalizes them
-//! when comparing bundles.
-
 use std::fs::File;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -21,29 +11,22 @@ use home_lab_monitor::stub::StubServer;
 
 use super::{fixtures_dir, repo_root};
 
-/// The fixture files `meta.json`'s `fixture_sha256` gate covers.
 const FIXTURE_FILES: &[&str] = &["metrics.prom", "status.json", "slots.json", "monitor.json"];
 
-/// How to drive the monitor for one capture.
 pub struct CaptureOptions {
-    /// The monitor to drive, e.g. `[bin, "--headless"]`; the runner appends
-    /// `--basalt-url/--db/--port/--tick`.
     pub monitor: Vec<String>,
-    /// Tick interval seconds.
+
     pub tick_s: f64,
-    /// Ticks to wait for before capturing.
+
     pub min_ticks: i64,
-    /// Readiness timeout seconds.
+
     pub timeout_s: f64,
-    /// Host for stub and monitor.
+
     pub host: String,
-    /// Isolated `XDG_CONFIG_HOME` for the monitor child, so a system
-    /// `config.toml` cannot leak into the run.
+
     pub config_home: Option<PathBuf>,
 }
 
-/// Free TCP port on `host` (bind :0, read, drop — the same race window the
-/// Python era had).
 fn free_port(host: &str) -> std::io::Result<u16> {
     Ok(TcpListener::bind((host, 0))?.local_addr()?.port())
 }
@@ -93,7 +76,7 @@ fn post_json(
 fn tick_count(db: &Path) -> i64 {
     rusqlite::Connection::open(db)
         .and_then(|c| c.query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0)))
-        .unwrap_or(0) // DB or table not created yet
+        .unwrap_or(0)
 }
 
 fn capture_api(base: &str, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -139,8 +122,6 @@ fn capture_db(db: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
     dump_schema(db, &out.join("db/schema.json"))
 }
 
-/// Dumps query rows as list of column→value dicts, mirroring the
-/// `capture.py` shape (the diff re-parses JSON, so layout is irrelevant).
 pub fn dump_rows(db: &Path, out: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
@@ -162,8 +143,6 @@ pub fn dump_rows(db: &Path, out: &Path, sql: &str) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Dumps schema in `capture.py` shape: per-table column rows plus index SQL
-/// from sqlite_master.
 pub fn dump_schema(db: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
@@ -215,8 +194,6 @@ pub fn dump_schema(db: &Path, out: &Path) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// SQLite value → JSON value, matching what `sqlite3.Row` + `json.dumps`
-/// produced in the Python era (schema has no blob columns).
 fn json_value(v: rusqlite::types::Value) -> serde_json::Value {
     match v {
         rusqlite::types::Value::Null => serde_json::Value::Null,
@@ -287,13 +264,6 @@ fn now_secs() -> f64 {
         .unwrap_or_default()
 }
 
-/// Run the monitor against StubBasalt; record its observable outputs under
-/// `out_dir`; return the `meta.json` payload.
-///
-/// # Errors
-///
-/// Strings when the monitor could not be driven or died mid-capture; I/O
-/// failures propagate.
 pub fn capture_bundle(
     out_dir: &Path,
     opts: &CaptureOptions,
@@ -337,7 +307,6 @@ pub fn capture_bundle(
         wait_ready(&mut child, &stderr_log, &base, &db_path, opts)?;
         capture_api(&base, out_dir)?;
         capture_db(&db_path, out_dir)?;
-        // prune last: it rewrites the DB (after the row dumps).
         let agent = agent(5);
         write_json(
             &out_dir.join("api/prune.json"),
@@ -350,10 +319,6 @@ pub fn capture_bundle(
         Ok(())
     })();
 
-    // Teardown always. SIGKILL, not the Python era's SIGTERM→5 s→SIGKILL:
-    // the temp-dir SQLite DB needs no graceful shutdown, and it keeps the
-    // libc dependency out. The stub's serve thread outlives the capture;
-    // the test process reclaims it at exit.
     let _ = child.kill();
     let _ = child.wait();
 

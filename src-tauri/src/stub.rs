@@ -1,19 +1,8 @@
-//! Stub-Basalt fixture server: serves the four monitored endpoints
-//! byte-for-byte from recorded fixtures.
-//!
-//! Test/CI infrastructure (issue #54 ports the Python-era `tests/parity/`
-//! stub): the parity tests run it in-process; the footprint workflow
-//! launches it as the binary's `stub` subcommand (prints the URL to
-//! stdout, runs until killed) because CI cannot reach the lab's Basalt.
-
 use std::io::Write;
 use std::path::Path;
 
 use tiny_http::{Header, Method, Response, Server};
 
-/// The four monitored endpoints: request path → (fixture file, content
-/// type). `/metrics` serves the Prometheus capture for any query — the
-/// monitor only ever asks for `?format=prometheus`.
 const ROUTES: &[(&str, &str, &str)] = &[
     ("/metrics", "metrics.prom", "text/plain; charset=utf-8"),
     ("/v1/status", "status.json", "application/json"),
@@ -21,19 +10,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("/api/monitor", "monitor.json", "application/json"),
 ];
 
-/// Bound stub server on an ephemeral port; the URL is `http://host:port`.
 pub struct StubServer {
     url: String,
 }
 
 impl StubServer {
-    /// Bind `host:0` and spawn the serve thread; the server outlives this
-    /// value (the test process reclaims it at exit).
-    ///
-    /// # Errors
-    ///
-    /// Bind failure, or a non-TCP listen address (unreachable for a
-    /// `host:port` bind).
     pub fn start(
         fixtures: &Path,
         host: &str,
@@ -45,12 +26,6 @@ impl StubServer {
         Ok(Self { url })
     }
 
-    /// Bind, print the URL to stdout, and serve until the process is killed
-    /// (the binary's `stub` subcommand).
-    ///
-    /// # Errors
-    ///
-    /// Bind failure, stdout write failure, or a non-TCP listen address.
     pub fn serve_blocking(
         fixtures: &Path,
         host: &str,
@@ -65,18 +40,11 @@ impl StubServer {
         Ok(())
     }
 
-    /// URL of the running stub.
     pub fn url(&self) -> &str {
         &self.url
     }
 }
 
-/// `stub --fixtures DIR [--host HOST]` subcommand entry: print the URL,
-/// serve until killed.
-///
-/// # Errors
-///
-/// Missing or unknown flags, or serve failure.
 pub fn cmd_stub(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut fixtures: Option<String> = None;
     let mut host = "127.0.0.1".to_owned();
@@ -123,8 +91,6 @@ fn tcp_port(server: &Server) -> Result<u16, Box<dyn std::error::Error + Send + S
 fn serve(server: &Server, fixtures: &Path) {
     for request in server.incoming_requests() {
         let response = respond(fixtures, &request);
-        // Client disconnects are noise for a fixture server: the next
-        // request carries the parity signal.
         let _ = request.respond(response);
     }
 }
@@ -145,9 +111,6 @@ fn respond(fixtures: &Path, request: &tiny_http::Request) -> Response<std::io::C
     };
     let len = body.len().to_string();
     let mut resp = Response::from_data(body);
-    // tiny_http switches to chunked encoding without an explicit
-    // Content-Length; the Python-era server sent both headers and
-    // keep-alive clients need the length.
     if let Ok(h) = Header::from_bytes("Content-Type", ctype) {
         resp = resp.with_header(h);
     }

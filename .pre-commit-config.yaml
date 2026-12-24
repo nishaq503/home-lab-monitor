@@ -10,8 +10,6 @@ repos:
       - id: cargo-clippy
         name: cargo clippy
         language: system
-        # shortcut: default targets only; --all-targets trips test-only expect()
-        # policy tension settled at #24 — see docs/future-work.md
         entry: cargo clippy --manifest-path src-tauri/Cargo.toml
         types: [rust]
         pass_filenames: false
@@ -49,3 +47,8 @@ repos:
         language: system
         entry: shfmt -w
         types: [shell]
+  - repo: https://github.com/nishaq503/prek-hooks
+    rev: v0.1.0
+    hooks:
+      - id: ban-rust-comments
+        args: ["--ban-docs"]

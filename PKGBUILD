@@ -1,7 +1,5 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC2154
-# Build from this checkout with `makepkg -si` (issue #21).
-# pkgver is single-sourced from the Cargo manifest, like the release tags.
 pkgname=home-lab-monitor
 pkgver=$(grep -m1 '^version' "$startdir/src-tauri/Cargo.toml" | cut -d'"' -f2)
 pkgrel=1
@@ -11,13 +9,7 @@ url="https://github.com/nishaq503/home-lab-monitor"
 license=(MIT)
 depends=(gcc-libs glibc webkit2gtk-4.1 libayatana-appindicator hicolor-icon-theme)
 makedepends=(cargo pkgconf)
-# makepkg's lto option injects -flto into CFLAGS/LDFLAGS; aws-lc-sys's
-# bundled AWS-LC C crypto then fails to link (undefined aws_lc_* symbols,
-# same signature as the ring issue). Per the Rust package guidelines:
-# disable lto for cross-language C crates — the binary keeps Rust's own LTO.
 options=(!lto)
-# The checkout is the source: nothing to download, build() runs against
-# $startdir (the directory holding this PKGBUILD).
 source=()
 
 prepare() {

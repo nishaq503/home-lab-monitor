@@ -1,11 +1,5 @@
 name: Release
 
-# A `v*` tag matching the single-sourced Cargo version produces every
-# release artifact: Linux deb + rpm on x86_64 and aarch64 plus a
-# bare-executable tarball on x86_64 (issue #21), the Windows x64 NSIS
-# installer and the macOS arm64 dmg (issue #22), and one SHA256SUMS.txt
-# covering everything.
-
 on:
   push:
     tags: ["v*"]
@@ -28,14 +22,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      # Mirrors the ci.yml prek job: system WebKitGTK and friends.
       - name: Install Tauri system dependencies
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
-      # Cache the release-profile dependency build (same config as ci.yml).
-      # The matrix legs key separately: the cache key embeds the rustc host.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -57,9 +48,6 @@ jobs:
           ver="${GITHUB_REF_NAME#v}"
           tar czf "home-lab-monitor_${ver}_linux-x86_64.tar.gz" \
             -C src-tauri/target/release home-lab-monitor
-      # upload-artifact stores paths relative to the common root of its
-      # matches, so one multi-directory upload would nest deb/ and rpm/
-      # inside the artifact; keep each package type a flat single-glob upload.
       - uses: actions/upload-artifact@v4
         with:
           name: linux-deb-${{ matrix.arch }}
@@ -74,8 +62,6 @@ jobs:
           name: linux-tarball
           path: home-lab-monitor_*_linux-x86_64.tar.gz
 
-  # Neither new job repeats build-linux's tag/version gate: the release
-  # job needs build-linux, so a version mismatch never produces a release.
   build-windows:
     runs-on: windows-latest
     steps:
@@ -83,7 +69,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
-      # Dependency cache, same config as ci.yml.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -97,15 +82,12 @@ jobs:
           path: src-tauri/target/release/bundle/nsis/*.exe
 
   build-macos:
-    # macos-26 is the arm64 (Apple Silicon) runner; the dmg is arm64-only.
-    # (macos-14, the first pin, was retired 2026-11-02; docs/future-work.md.)
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100"
-      # Dependency cache, same config as ci.yml.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -124,8 +106,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Checkout for the release-notes template; gh is still pointed at
-      # the repo explicitly.
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:

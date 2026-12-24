@@ -1,7 +1,3 @@
-//! Port of `tests/parity/test_stub_basalt.py`: the Stub-Basalt fixture
-//! server serves recorded Basalt responses byte-for-byte, and the fixtures
-//! cover every family the production collector consumes.
-
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -13,7 +9,6 @@ fn fixtures_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/parity/fixtures")
 }
 
-/// The shared in-process stub (the Python era's `setUpClass`).
 static STUB: LazyLock<StubServer> =
     LazyLock::new(|| StubServer::start(&fixtures_dir(), "127.0.0.1").expect("stub server"));
 
@@ -21,7 +16,6 @@ fn stub() -> &'static StubServer {
     &STUB
 }
 
-/// The four monitored endpoints (path as requested → fixture file).
 const ROUTES: &[(&str, &str)] = &[
     ("/metrics?format=prometheus", "metrics.prom"),
     ("/v1/status", "status.json"),
@@ -29,8 +23,6 @@ const ROUTES: &[(&str, &str)] = &[
     ("/api/monitor", "monitor.json"),
 ];
 
-/// The five label-sliced families the spec names
-/// (research: rewrite-backend-estimate.md).
 const SLICED: &[(&str, &str, &[&str])] = &[
     (
         "basalt_gpu_memory_part_bytes",
@@ -77,8 +69,6 @@ fn serves_the_four_monitored_endpoints_byte_for_byte() {
     }
 }
 
-/// Guards the spawned stub: killed and reaped when the test ends, even on
-/// panic.
 struct StubGuard(Child);
 
 impl Drop for StubGuard {
@@ -124,8 +114,6 @@ fn metrics_fixture_covers_every_consumed_family() {
     let collector_rs =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/collector.rs"))
             .expect("collector.rs");
-    // Production code only: the unit tests below `#[cfg(test)]` name
-    // synthetic families.
     let prod = collector_rs
         .split("#[cfg(test)]")
         .next()

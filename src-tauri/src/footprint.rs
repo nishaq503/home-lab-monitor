@@ -1,14 +1,3 @@
-//! Idle-footprint sampler (ticket #23): tree PSS via `smaps_rollup`
-//! summed over the process tree, main-process private RSS secondary.
-//! Port of `scripts/footprint.py` (issue #54) — the binary grows
-//! `sample` and `measure` subcommands that the nightly footprint trend
-//! (`.github/workflows/footprint.yml`) and the per-release checklist
-//! drive.
-//!
-//! Method (docs/research/freeze-python-backend.md, the #3/#12 spike
-//! convention): read-only against procfs (or a fake root in tests);
-//! nothing touches the monitored app's state.
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// Parse `smaps_rollup` `Key:  N kB` lines into a KiB map.
 fn parse_rollup(text: &str) -> BTreeMap<String, i64> {
     let mut fields = BTreeMap::new();
     for line in text.lines() {
@@ -38,11 +26,6 @@ fn read_rollup(root: &Path, pid: i64) -> std::io::Result<BTreeMap<String, i64>> 
     Ok(parse_rollup(&std::fs::read_to_string(path)?))
 }
 
-/// `pid` plus all descendants, via the ppid field of every stat file.
-///
-/// `comm` may contain spaces and parentheses, so the numeric fields
-/// start after the LAST `)`. Processes that exit mid-walk are skipped:
-/// the tree is a snapshot, races are noise.
 fn process_tree(root: &Path, pid: i64) -> std::io::Result<Vec<i64>> {
     let mut children: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     for entry in std::fs::read_dir(root)? {
@@ -55,7 +38,7 @@ fn process_tree(root: &Path, pid: i64) -> std::io::Result<Vec<i64>> {
             continue;
         };
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue; // exited mid-walk
+            continue;
         };
         let Some(close) = stat.rfind(')') else {
             continue;
@@ -80,12 +63,6 @@ fn process_tree(root: &Path, pid: i64) -> std::io::Result<Vec<i64>> {
     Ok(found)
 }
 
-/// One measurement: tree PSS, main-process private RSS, tree pids.
-///
-/// # Errors
-///
-/// A vanished main process (or an unreadable procfs root) is a hard
-/// error; children that exit between walk and read are skipped.
 pub fn sample(root: &Path, pid: i64) -> Result<Value, String> {
     let pids = process_tree(root, pid).map_err(|e| format!("footprint: {e}"))?;
     let main = read_rollup(root, pid).map_err(|e| format!("footprint: pid {pid}: {e}"))?;
@@ -104,11 +81,6 @@ pub fn sample(root: &Path, pid: i64) -> Result<Value, String> {
     }))
 }
 
-/// Seconds until `url` answers 200.
-///
-/// # Errors
-///
-/// The deadline passed without a 200.
 fn wait_ready(url: &str, timeout_s: f64) -> Result<f64, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
@@ -129,8 +101,6 @@ fn wait_ready(url: &str, timeout_s: f64) -> Result<f64, String> {
     }
 }
 
-/// Median of `values`, matching `statistics.median`: the middle value
-/// for odd counts, the mean of the two middle values for even counts.
 fn median(values: &[i64]) -> Value {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
@@ -138,9 +108,6 @@ fn median(values: &[i64]) -> Value {
     if n % 2 == 1 {
         json!(sorted[n / 2])
     } else {
-        // The even case is a float even when it divides evenly.
-        // i64 → f64 goes through the checked conversion: `f64::from`
-        // has no i64 impl, and tree PSS in KiB fits i32 with room.
         let mid = |v: i64| f64::from(i32::try_from(v).unwrap_or_default());
         json!((mid(sorted[n / 2 - 1]) + mid(sorted[n / 2])) / 2.0)
     }
@@ -164,12 +131,6 @@ fn summarize(samples: &[Value]) -> Value {
     })
 }
 
-/// Wait for the dashboard, idle `wait_s`, then median `samples_n`
-/// samples.
-///
-/// # Errors
-///
-/// Propagates [`wait_ready`] and [`sample`] failures.
 pub fn measure(
     root: &Path,
     pid: i64,
@@ -240,17 +201,6 @@ fn flag_usize(
     }
 }
 
-/// `sample` / `measure` subcommand entry (the Python-era argparse CLI):
-/// parse flags, run the measurement, print the JSON result.
-///
-/// Measurement failures surface through the entry point's `Result`
-/// contract (`Error: <message>` on stderr, exit 1). The `print_stdout`
-/// and `exit` lints keep this function off the printing macros, so the
-/// JSON goes out via a raw stdout write.
-///
-/// # Errors
-///
-/// Missing, unknown, or invalid flags, or a failed measurement.
 pub fn cmd_footprint(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let command = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = args.get(1..).unwrap_or(&[]);
