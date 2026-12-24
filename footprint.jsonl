@@ -1,0 +1,2 @@
+{"median_private_rss_kib":53656,"median_tree_pss_kib":498670,"pids":[13161,13218,13243],"private_rss_kib":[53728,53656,53656],"ready_s":1,"tree_pss_kib":[498693,498670,498670],"wait_s":60,"scenario":"basalt-up","ts":"2026-12-24T10:59:01Z","commit":"1942744"}
+{"median_private_rss_kib":50424,"median_tree_pss_kib":475794,"pids":[13713,13737,13763],"private_rss_kib":[50612,50424,50424],"ready_s":1,"tree_pss_kib":[475856,475794,475794],"wait_s":60,"scenario":"basalt-down","ts":"2026-12-24T10:59:01Z","commit":"1942744"}
