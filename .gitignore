@@ -10,3 +10,4 @@ src-tauri/gen/
 /pkg/
 /src/
 *.pkg.tar.zst
+.omp-plans/

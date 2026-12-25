@@ -78,8 +78,8 @@
       "sourceType": "github"
     },
     "implement-spec": {
-      "commit": "1cf577ad472585d03f8eec2c9beba6ee19ea7f85",
-      "computedHash": "aed533d8a40e62bb09a6a498e5739e0f30dd7b6ebf72249a195ba91496a7791a",
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "983bc63ce4a72365704441a9078e12e0038ed6fb3f02c19b30a8d429ede7b7dd",
       "skillPath": "skills/implement-spec/SKILL.md",
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
